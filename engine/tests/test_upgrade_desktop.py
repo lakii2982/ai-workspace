@@ -77,6 +77,65 @@ def test_stable_channel_falls_back_to_main_before_first_release(monkeypatch):
     ]
 
 
+def test_stable_channel_falls_back_when_commits_api_answers_422(monkeypatch):
+    # GitHub's commits API returns 422 (not 404) for a branch that does not
+    # exist; the branches API confirms the ref is missing before falling back.
+    seen = []
+
+    def respond(url, timeout=None):
+        seen.append(url.full_url)
+        if url.full_url.endswith('/commits/stable'):
+            raise HTTPError(url.full_url, 422, 'Unprocessable Entity', None, None)
+        if url.full_url.endswith('/branches/stable'):
+            raise HTTPError(url.full_url, 404, 'Not Found', None, None)
+        return io.BytesIO(json.dumps({'sha': 'b' * 40}).encode())
+
+    monkeypatch.delenv('AIWS_CHANNEL', raising=False)
+    monkeypatch.setattr(upgrade, 'urlopen', respond)
+    assert upgrade.resolve_channel() == ('b' * 40, 'main')
+    assert seen == [
+        'https://api.github.com/repos/lakii2982/ai-workspace/commits/stable',
+        'https://api.github.com/repos/lakii2982/ai-workspace/branches/stable',
+        'https://api.github.com/repos/lakii2982/ai-workspace/commits/main',
+    ]
+
+
+def test_stable_422_with_existing_branch_does_not_fall_back(monkeypatch):
+    seen = []
+
+    def respond(url, timeout=None):
+        seen.append(url.full_url)
+        if url.full_url.endswith('/commits/stable'):
+            raise HTTPError(url.full_url, 422, 'Unprocessable Entity', None, None)
+        return io.BytesIO(json.dumps({'name': 'stable'}).encode())
+
+    monkeypatch.delenv('AIWS_CHANNEL', raising=False)
+    monkeypatch.setattr(upgrade, 'urlopen', respond)
+    with pytest.raises(HTTPError) as failure:
+        upgrade.resolve_channel()
+    assert failure.value.code == 422
+    assert seen == [
+        'https://api.github.com/repos/lakii2982/ai-workspace/commits/stable',
+        'https://api.github.com/repos/lakii2982/ai-workspace/branches/stable',
+    ]
+
+
+@pytest.mark.parametrize('code', [403, 429, 500])
+def test_stable_api_failures_never_fall_back_silently(monkeypatch, code):
+    seen = []
+
+    def respond(url, timeout=None):
+        seen.append(url.full_url)
+        raise HTTPError(url.full_url, code, 'Error', None, None)
+
+    monkeypatch.delenv('AIWS_CHANNEL', raising=False)
+    monkeypatch.setattr(upgrade, 'urlopen', respond)
+    with pytest.raises(HTTPError) as failure:
+        upgrade.resolve_channel()
+    assert failure.value.code == code
+    assert seen == ['https://api.github.com/repos/lakii2982/ai-workspace/commits/stable']
+
+
 def test_preview_channel_reads_main(monkeypatch):
     seen = []
 

@@ -91,6 +91,19 @@ def resolve_main():
     return resolve_channel('preview')[0]
 
 
+def branch_missing(ref):
+    """Confirm a ref does not exist; any other API failure propagates."""
+    req = Request(f'https://api.github.com/repos/{REPOSITORY}/branches/{ref}',
+                  headers={'User-Agent': 'aiws-local-upgrade'})
+    try:
+        with urlopen(req, timeout=20):
+            return False
+    except HTTPError as error:
+        if error.code == 404:
+            return True
+        raise
+
+
 def resolve_channel(channel=None):
     """Resolve the release channel to a commit SHA.
 
@@ -117,6 +130,12 @@ def resolve_channel(channel=None):
                 sha = json.load(response)['sha']
         except HTTPError as error:
             if error.code == 404:
+                continue
+            # The commits API answers 422 for a branch that does not exist yet.
+            # Only fall back after the branches API confirms the ref is missing;
+            # permission, rate-limit or server errors must never silently
+            # switch the release channel.
+            if error.code == 422 and branch_missing(ref):
                 continue
             raise
         if not re.fullmatch(r'[0-9a-f]{40}', sha):
