@@ -440,3 +440,18 @@ def test_open_work_suggests_matching_scenarios_only(tmp_path):
     # 候选路径（未打开任务）不携带场景建议。
     candidates = s.call('open_work', dict(intent='报价整理'))
     assert candidates['status'] == 'candidates' and 'scenario_candidates' not in candidates
+
+
+def test_corrupt_scenario_files_never_break_open_work(tmp_path):
+    w, (p,) = workspace(tmp_path, ['采购项目'])
+    s = Service(tmp_path)
+    folder = w.path('.workspace/scenarios')
+    folder.mkdir(parents=True)
+    (folder / 'broken.json').write_text('not json at all')
+    put_json(folder / 'wrong-schema.json', {'schema_version': 99})
+    put_json(folder / 'no-versions.json', {'schema_version': 1})
+    (folder / 'stray name.json').write_text('{}')
+    opened = s.call('open_work', dict(intent='整理报价', project='采购项目',
+                                      new_task=True, request_id='req-robust'))
+    assert opened['status'] == 'opened'
+    assert 'scenario_candidates' not in opened

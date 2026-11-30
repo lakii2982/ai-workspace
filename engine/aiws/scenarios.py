@@ -47,11 +47,17 @@ class Scenarios(Desktop):
         return page(items, limit, offset)
 
     def match(self, intent, limit=3):
-        """Bounded local title match against the intent; no match, no output."""
+        """Bounded local title match against the intent; no match, no output.
+
+        Unreadable or foreign files are skipped: this runs on the open_work
+        hot path and must never break opening work."""
         text = intent.casefold()
         found = []
         for p in sorted(self.w.path('.workspace/scenarios').glob('*.json')):
-            rev = self.read_scenario(p.stem)
+            try:
+                rev = self.read_scenario(p.stem)
+            except (Error, KeyError, TypeError):
+                continue
             title = rev['title'].casefold()
             if title in text:
                 score = 100 + len(title)
