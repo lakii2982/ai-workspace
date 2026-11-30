@@ -192,6 +192,25 @@ def verify(release, workspace, expected):
         cli(release, workspace, 'job', 'resume', '--params', json.dumps({'jid': tasks['items'][0]['job_id']}))
 
 
+def rules_note(release, workspace):
+    """Explain when workspace rules predate the release and were left alone.
+
+    Upgrades never overwrite AGENTS.md: a customized copy would lose the
+    user's edits, and agents keep following stale rules silently. New
+    capabilities such as entry memory only activate once the rules mention
+    them, so the upgrade record must say so.
+    """
+    rules = workspace / 'AGENTS.md'
+    default = release / 'engine' / 'workspace_rules.md'
+    if not rules.is_file() or not default.is_file():
+        return None
+    if rules.read_bytes() == default.read_bytes():
+        return None
+    return ('工作区 AGENTS.md 与新版默认规则不同，升级未覆盖；'
+            '条目记忆（save_memory_note）等新能力要合并 engine/workspace_rules.md '
+            '的新约定后才会被 Agent 使用，或备份后重跑 install.sh 更新规则')
+
+
 def upgrade(root, workspace, state):
     previous = current(root, state)
     journal = state / 'upgrade.json'
@@ -231,6 +250,15 @@ def upgrade(root, workspace, state):
             put_json(journal, record)
             atomic(marker, sha.encode())
             verify(current(root, state), workspace, live)
+        # Backfill additive workspace structure (e.g. 记忆/条目/ and MEMORY.md
+        # for projects created before entry memory) with the active release.
+        active = current(root, state)
+        backfilled = cli(active, workspace, 'init').get('memory_backfill')
+        if backfilled:
+            record.update(memory_backfill=backfilled)
+        note = rules_note(active, workspace)
+        if note:
+            record.update(workspace_rules=note)
         record.update(phase='complete')
         put_json(journal, record)
         return record

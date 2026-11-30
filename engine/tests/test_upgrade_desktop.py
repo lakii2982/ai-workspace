@@ -59,6 +59,40 @@ def test_activation_preserves_workspace(tmp_path, monkeypatch, failure):
                     '--params', '{"jid":"JOB-0001"}')['title'] == '任务'
 
 
+def test_upgrade_backfills_memory_and_reports_custom_rules(tmp_path, monkeypatch):
+    root = tmp_path / 'core'
+    workspace = tmp_path / 'Workspace'
+    w = Workspace(workspace)
+    w.init()
+    p = w.project_create('交付')
+    pid = p['project_id']
+    project = workspace / p['path']
+    # A workspace upgraded from a core that predates entry memory: projects
+    # lack the layout, and the rules file is a local customization.
+    (project / '记忆/MEMORY.md').unlink()
+    (project / '记忆/条目').rmdir()
+    (workspace / 'AGENTS.md').write_text('旧版定制规则\n')
+    sha = 'd' * 40
+    releases, state = upgrade.directories(root, workspace)
+    state.mkdir(parents=True)
+    candidate = releases / sha
+    for release in (root, candidate):
+        runtime = release / 'engine/.venv'
+        runtime.parent.mkdir(parents=True)
+        runtime.symlink_to(engine / '.venv', target_is_directory=True)
+    (candidate / 'engine/workspace_rules.md').write_text('新版默认规则\n')
+    monkeypatch.setattr(upgrade, 'resolve_channel', lambda: (sha, 'stable'))
+    monkeypatch.setattr(upgrade, 'prepare', lambda *args: candidate)
+    record = upgrade.upgrade(root, workspace, state)
+    assert record['phase'] == 'complete'
+    assert record['memory_backfill'] == [pid]
+    assert '条目记忆' in record['workspace_rules']
+    assert (project / '记忆/条目').is_dir()
+    assert (project / '记忆/MEMORY.md').is_file()
+    # The customized rules are reported, never overwritten.
+    assert (workspace / 'AGENTS.md').read_text() == '旧版定制规则\n'
+
+
 def test_stable_channel_falls_back_to_main_before_first_release(monkeypatch):
     seen = []
 

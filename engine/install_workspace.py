@@ -147,12 +147,21 @@ def install(workspace: Path, agent: str) -> None:
         raise ValueError("Unknown desktop client")
     env = {**os.environ, "AIWS_WORKSPACE": str(workspace)}
     subprocess.run([str(launcher), "init"], check=True, stdout=subprocess.DEVNULL, env=env)
+    custom_rules = []
     for path, content in documents:
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             write_file(path, content)
-        elif path.name == "AGENTS.md" and hashlib.sha256(path.read_bytes()).hexdigest() in PREVIOUS_RULES:
-            save(path, content.encode("utf-8"))
+        elif path.read_text(encoding="utf-8") == content:
+            continue
+        elif path.name == "AGENTS.md":
+            if hashlib.sha256(path.read_bytes()).hexdigest() in PREVIOUS_RULES:
+                save(path, content.encode("utf-8"))
+            else:
+                # Customized rules are kept, but keeping them silently hides
+                # new capabilities (entry memory only activates once the
+                # rules mention save_memory_note), so the report must say so.
+                custom_rules.append(str(path))
     if "claude" in clients:
         for name, text in office_skills(source).items():
             save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"))
@@ -179,10 +188,18 @@ def install(workspace: Path, agent: str) -> None:
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             desktop_results.append(dict(client=client, status='blocked', detail=str(exc)))
     blocked = [result for result in desktop_results if result['status'] == 'blocked']
-    print(json.dumps({
+    report = {
         "core": str(source), "workspace": str(workspace), "launcher": str(launcher),
         "ok": not blocked, "agent": agent, "clients": desktop_results, "doctor": "healthy", "mcp": "verified",
-    }, ensure_ascii=False, indent=2))
+    }
+    if custom_rules:
+        default_rules = source / "engine" / "workspace_rules.md"
+        report["custom_rules"] = [
+            {"path": path,
+             "action": f"工作区规则是自定义版本，未自动更新；条目记忆（save_memory_note）等新能力要合并新规则后"
+                       f"才会被 Agent 使用。对照 {default_rules} 合并新约定，或备份后删除该文件重新安装。"}
+            for path in custom_rules]
+    print(json.dumps(report, ensure_ascii=False, indent=2))
     if blocked:
         raise SystemExit(1)
 
