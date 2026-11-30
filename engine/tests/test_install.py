@@ -16,7 +16,8 @@ def test_install_keeps_core_and_workspace_separate(tmp_path):
     core = root / "aiws_core"
     runtime = core / "engine" / ".venv" / "bin"
     runtime.mkdir(parents=True)
-    for path in ("aiws", "install.sh", "WORKSPACE.md", "engine/workspace_rules.md", "engine/install_workspace.py", "engine/desktop_install.py", "engine/upgrade.py"):
+    for path in ("aiws", "install.sh", "WORKSPACE.md", "engine/workspace_rules.md", "engine/install_workspace.py", "engine/desktop_install.py", "engine/upgrade.py", "engine/skills/docx/SKILL.md", "engine/skills/xlsx/SKILL.md"):
+        (core / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(checkout / path, core / path)
 
     # Reuse the test interpreter while exercising the real installer and launchers.
@@ -71,6 +72,9 @@ def test_install_keeps_core_and_workspace_separate(tmp_path):
     assert "先调用 `open_work` 概括本次意图" in skill
     assert "用户选定项目之前，不创建任务、不写文件" in skill
     assert "记忆/条目/" in skill
+    docx_skill = (default / "plugins" / "aiws" / "skills" / "aiws-docx" / "SKILL.md").read_text()
+    assert str(core / "engine/.venv/bin/python") in docx_skill and "{{PYTHON}}" not in docx_skill
+    assert (default / "plugins" / "aiws" / "skills" / "aiws-xlsx" / "SKILL.md").is_file()
     assert "记忆/条目/" in (default / "AGENTS.md").read_text()
     assert "先调用 `open_work` 概括本次意图" in (default / "AGENTS.md").read_text()
     assert not (default / "aiws").exists()
@@ -114,6 +118,9 @@ command = "existing"
     config = json.loads((custom / ".mcp.json").read_text())
     server["env"] = {"AIWS_WORKSPACE": str(custom)}
     assert config["mcpServers"]["aiws"] == {"type": "stdio", **server}
+    claude_docx = (custom / ".claude" / "skills" / "aiws-docx" / "SKILL.md").read_text()
+    assert str(core / "engine/.venv/bin/python") in claude_docx and "{{PYTHON}}" not in claude_docx
+    assert (custom / ".claude" / "skills" / "aiws-xlsx" / "SKILL.md").is_file()
     assert len(run("aiws", "project", "list")["result"]["items"]) == 1
     assert run("aiws", "--workspace", str(custom), "project", "list")["result"]["items"] == []
 

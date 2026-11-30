@@ -105,6 +105,14 @@ def codex_config(path, entry, legacy=False, tool_defaults=None):
     return config
 
 
+def office_skills(source):
+    """Render the bundled office skills with this installation's Python."""
+    python = shlex.quote(str(Path(source) / 'engine/.venv/bin/python'))
+    folder = Path(__file__).resolve().parent / 'skills'
+    return {f'aiws-{name}': (folder / name / 'SKILL.md').read_text(encoding='utf-8').replace('{{PYTHON}}', python)
+            for name in ('docx', 'xlsx')}
+
+
 def archive(path, files):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as bundle:
@@ -118,8 +126,10 @@ def archive(path, files):
 def configure(client, workspace, launcher, *, activate=False, source=None):
     entry = {'command': str(launcher), 'args': ['--mcp'], 'env': {'AIWS_WORKSPACE': str(workspace)}}
     directory = workspace / '.workspace' / 'desktop' / client
-    rules = ((source or launcher.parent) / 'engine/workspace_rules.md').read_text()
+    core = source or launcher.parent
+    rules = (core / 'engine/workspace_rules.md').read_text()
     skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、保存成果和复用工作场景。\n---\n\n' + rules
+    office = office_skills(core)
     result = dict(client=client, status='awaiting_host_verification')
     if client == 'codex':
         # The plugin supplies instructions; there is only one MCP registration.
@@ -127,6 +137,8 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         save(plugin / '.codex-plugin/plugin.json', encoded(dict(name='aiws', version='0.1.3',
              description='在本地工作空间接续任务、管理资料和成果', skills='./skills/')))
         save(plugin / 'skills/aiws/SKILL.md', skill.encode())
+        for name, text in office.items():
+            save(plugin / 'skills' / name / 'SKILL.md', text.encode())
         catalog = workspace / '.agents/plugins/marketplace.json'
         market = json.loads(catalog.read_text()) if catalog.exists() else {'name': 'workspace', 'plugins': []}
         source = {'source': 'local', 'path': './plugins/aiws'}
@@ -173,7 +185,9 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
     elif client == 'doubao':
         path = directory / 'AIWS-skill.zip'
         command = shlex.join([str(launcher), '--workspace', str(workspace)])
-        archive(path, {'aiws/SKILL.md': skill + '\n本机执行前缀：' + command + '\n使用 call 操作名 --params 参数。\n'})
+        files = {'aiws/SKILL.md': skill + '\n本机执行前缀：' + command + '\n使用 call 操作名 --params 参数。\n'}
+        files.update({name + '/SKILL.md': text for name, text in office.items()})
+        archive(path, files)
         result.update(package=str(path), action='豆包工作 → 技能 → 上传技能，选择本 ZIP')
         if activate and sys.platform == 'darwin':
             subprocess.run(['open', '-R', str(path)], check=True)

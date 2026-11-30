@@ -4,6 +4,7 @@
 
 ### 变更
 
+- 新增内置办公技能 `aiws-docx` / `aiws-xlsx`：Agent 用本机 python-docx / openpyxl 在受控工作副本上生成或编辑真实 Word / Excel 文件（公式、样式、中文字体），经 `checkout_draft` / `commit_draft` 保存。技能随安装分发到 Codex 插件、豆包技能 ZIP 和 Claude 工作区 `.claude/skills/`，按需加载，不用时不占上下文。
 - 移除 `feishu_stage_job` 操作与 `Feishu.stage_job`，飞书适配仅保留只读的 `feishu_query`。
 - `migrate_feishu` 新增显式 `adopt_staging` 参数；删除 `JOB-0012` 硬编码特例，未显式指定的未托管远端行一律拒绝。
 - 升级支持 `AIWS_UPGRADE_SHA=<40 位提交>` 钉住已评审版本；发布包校验 SHA-256 并限制条目数、单文件与解压总量。
