@@ -33,7 +33,7 @@ python-docx==1.2.0
 python-dotenv==1.2.4
 python-multipart==0.0.33
 referencing==0.37.0
-reportlab==4.4.4
+reportlab==5.1.2
 rpds-py==2026.9.1
 sse-starlette==3.7.0
 starlette==1.10.0
