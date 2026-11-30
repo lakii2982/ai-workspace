@@ -9,6 +9,7 @@ import hashlib
 
 from .core import Error
 from .jobs import Jobs
+from .scenarios import Scenarios
 from .workflow import Workflow
 
 CANDIDATE_LIMIT = 8
@@ -22,6 +23,7 @@ class Entry:
         self.w = w
         self.jobs = Jobs(w)
         self.flow = Workflow(w)
+        self.scenarios = Scenarios(w)
         self.resume = resume
 
     def open(self, intent, project=None, jid=None, session_id=None, query='',
@@ -167,6 +169,12 @@ class Entry:
         work = self.resume(jid, 'brief', project_id=project_id)
         result = {'status': 'opened', 'match': 'unique', 'intent': intent, 'work': work,
                   'project_id': project_id, 'created': created or {'project': False, 'task': False}}
+        bound = {b['scenario_id'] for b in work.get('scenarios', [])}
+        matched = [s for s in self.scenarios.match(intent) if s['scenario_id'] not in bound]
+        if matched:
+            result['scenario_candidates'] = {
+                'items': matched,
+                'note': '与本次意图匹配的个人场景；相关时 read_scenario 查看并 apply_scenario 固定版本，不相关则忽略'}
         if request_id is not None:
             result['request_id'] = request_id
         if session_id is not None:

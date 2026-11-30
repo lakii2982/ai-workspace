@@ -46,6 +46,25 @@ class Scenarios(Desktop):
             items.append({k: rev[k] for k in ('scenario_id', 'version', 'title')})
         return page(items, limit, offset)
 
+    def match(self, intent, limit=3):
+        """Bounded local title match against the intent; no match, no output."""
+        text = intent.casefold()
+        found = []
+        for p in sorted(self.w.path('.workspace/scenarios').glob('*.json')):
+            rev = self.read_scenario(p.stem)
+            title = rev['title'].casefold()
+            if title in text:
+                score = 100 + len(title)
+            else:
+                grams = {title[i:i + 2] for i in range(len(title) - 1)}
+                hits = sum(1 for g in grams if g in text)
+                score = hits if hits >= (1 if len(grams) <= 1 else 2) else 0
+            if score:
+                found.append((score, rev['scenario_id'], rev))
+        found.sort(key=lambda item: (-item[0], item[1]))
+        return [{k: rev[k] for k in ('scenario_id', 'version', 'title')}
+                for _, _, rev in found[:limit]]
+
     def apply_scenario(self, jid, scenario_id, version=None, lease_token=None):
         self.guard(jid, lease_token)
         path = self.w.path(Path('.workspace/scenario-bindings', jid, identifier(scenario_id) + '.json'))
