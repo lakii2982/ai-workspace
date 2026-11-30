@@ -86,7 +86,12 @@ class Workspace:
             p = self.path('.workspace/config.json')
             if not p.exists(): put_json(p, {'schema_version':1,'name':'AI WorkSpace','created_at':now()})
             else: load(p)
-        return {'workspace':str(self.root),'schema_version':1}
+        from .memories import backfill
+        backfilled = backfill(self)
+        # Backfill scanned the project list; do not leave that snapshot cached
+        # on a long-lived instance (init historically never populated it).
+        self._projects_cache = None
+        return {'workspace':str(self.root),'schema_version':1,'memory_backfill':backfilled}
 
     def projects(self):
         if self._projects_cache is not None:return self._projects_cache

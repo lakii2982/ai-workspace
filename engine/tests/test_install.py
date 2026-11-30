@@ -48,6 +48,7 @@ def test_install_keeps_core_and_workspace_separate(tmp_path):
     assert install["core"] == str(core)
     assert install["workspace"] == str(default)
     assert install["doctor"] == "healthy" and install["mcp"] == "verified"
+    assert "custom_rules" not in install
     assert install["clients"][0]["status"] == "awaiting_host_verification"
     assert install["clients"][0]["session_directories"] == [str(default), str(root)]
     assert "open_work" in (root / "AGENTS.md").read_text()
@@ -101,6 +102,9 @@ command = "existing"
     assert (root / "AGENTS.md").read_text()=="Existing root rules\n"
     assert notes.read_text() == "Existing user notes\n"
     assert rules.read_text() == "Existing custom rules\n"
+    assert [entry["path"] for entry in repeated["custom_rules"]] == [str(rules)]
+    assert "条目记忆" in repeated["custom_rules"][0]["action"]
+    assert "workspace_rules.md" in repeated["custom_rules"][0]["action"]
     upgraded = tomllib.loads(config_path.read_text())["mcp_servers"]
     assert upgraded["other"] == {"command": "existing"}
     assert upgraded["aiws"]["tools"]["resume_job"]["approval_mode"] == "prompt"

@@ -35,6 +35,29 @@ MEMORY_PATH = '记忆/MEMORY.md'
 ENTRIES_PATH = '记忆/条目'
 
 
+def backfill(w):
+    """Create the entry-memory layout for projects that predate it.
+
+    New projects get 记忆/条目/ and MEMORY.md at creation; projects created by
+    older cores have neither, so recall finds nothing and the feature stays
+    invisible after an upgrade. Additive and idempotent: existing files are
+    never rewritten, an index is only generated when it is missing.
+    """
+    memories, created = Memories(w), []
+    for project in w.projects():
+        entries = w.path(project['path'] + '/' + ENTRIES_PATH)
+        index = w.path(project['path'] + '/' + MEMORY_PATH)
+        if entries.is_dir() and index.exists():
+            continue
+        with w.lock('memory:' + project['project_id']):
+            entries.mkdir(parents=True, exist_ok=True)
+            if not index.exists():
+                _, _, _, notes, _, _, _ = memories._scan(project['project_id'])
+                atomic(index, Memories.index_text(project, notes).encode('utf-8'))
+            created.append(project['project_id'])
+    return created
+
+
 def _valid_name(name):
     return (isinstance(name, str) and 1 <= len(name) <= MAX_NAME
             and bool(NAME.fullmatch(name)))

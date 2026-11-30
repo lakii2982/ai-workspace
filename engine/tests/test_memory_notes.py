@@ -24,6 +24,34 @@ def test_project_gets_an_index_and_entries_folder(tmp_path):
     assert '记忆/条目/' in view['index_text']
 
 
+def test_init_backfills_entry_memory_for_existing_projects(tmp_path):
+    w, pid, m = setup(tmp_path)
+    project = w.project_for(pid)
+    root = w.root / project['path']
+    # Simulate a project created before entry memory: no folder, no index.
+    (root / '记忆/MEMORY.md').unlink()
+    (root / '记忆/条目').rmdir()
+    result = Workspace(tmp_path).init()
+    assert result['memory_backfill'] == [pid]
+    assert (root / '记忆/条目').is_dir()
+    assert (root / '记忆/MEMORY.md').is_file()
+    assert Memories(Workspace(tmp_path)).list(pid)['index_initialized']
+    # Idempotent: a second init has nothing left to backfill.
+    assert Workspace(tmp_path).init()['memory_backfill'] == []
+
+
+def test_init_rebuilds_a_missing_index_from_existing_entries(tmp_path):
+    w, pid, m = setup(tmp_path)
+    user_note(m, pid)
+    project = w.project_for(pid)
+    (w.root / project['path'] / '记忆/MEMORY.md').unlink()
+    fresh = Workspace(tmp_path)
+    assert fresh.init()['memory_backfill'] == [pid]
+    view = Memories(fresh).list(pid)
+    assert view['index_initialized']
+    assert [item['name'] for item in view['items']] == ['report-style']
+
+
 def test_list_read_links_and_types(tmp_path):
     w, pid, m = setup(tmp_path)
     user_note(m, pid)
