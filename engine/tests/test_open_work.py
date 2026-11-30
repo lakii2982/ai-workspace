@@ -412,3 +412,46 @@ def test_cli_call_open_work(tmp_path):
     assert out['ok'] and out['result']['status'] == 'opened'
     assert out['result']['work']['goal'] == '盘点台账'
     assert len(Jobs(w).list()) == 1
+
+
+def test_open_work_suggests_matching_scenarios_only(tmp_path):
+    w, (p,) = workspace(tmp_path, ['采购项目'])
+    s = Service(tmp_path)
+    opened = s.call('open_work', dict(intent='整理秋季报价', project='采购项目',
+                                      new_task=True, request_id='req-1'))
+    assert 'scenario_candidates' not in opened
+    jid = opened['work']['job_id']
+    scenario = s.call('save_scenario', dict(jid=jid, title='报价整理流程',
+                                            instructions='先核对税率再汇总。', reason='复用做法'))
+    match = s.call('open_work', dict(intent='帮我把这份报价整理一下', project='采购项目',
+                                     new_task=True, request_id='req-2'))
+    items = match['scenario_candidates']['items']
+    assert [x['scenario_id'] for x in items] == [scenario['scenario_id']]
+    assert items[0]['version'] == 1 and items[0]['title'] == '报价整理流程'
+    # 不相关意图零输出、零额外字段。
+    other = s.call('open_work', dict(intent='写会议纪要', project='采购项目',
+                                     new_task=True, request_id='req-3'))
+    assert 'scenario_candidates' not in other
+    # 已绑定到任务的场景不再重复建议。
+    s.call('apply_scenario', dict(jid=other['work']['job_id'], scenario_id=scenario['scenario_id']))
+    again = s.call('open_work', dict(intent='继续报价整理', jid=other['work']['job_id']))
+    assert again['status'] == 'opened'
+    assert 'scenario_candidates' not in again
+    # 候选路径（未打开任务）不携带场景建议。
+    candidates = s.call('open_work', dict(intent='报价整理'))
+    assert candidates['status'] == 'candidates' and 'scenario_candidates' not in candidates
+
+
+def test_corrupt_scenario_files_never_break_open_work(tmp_path):
+    w, (p,) = workspace(tmp_path, ['采购项目'])
+    s = Service(tmp_path)
+    folder = w.path('.workspace/scenarios')
+    folder.mkdir(parents=True)
+    (folder / 'broken.json').write_text('not json at all')
+    put_json(folder / 'wrong-schema.json', {'schema_version': 99})
+    put_json(folder / 'no-versions.json', {'schema_version': 1})
+    (folder / 'stray name.json').write_text('{}')
+    opened = s.call('open_work', dict(intent='整理报价', project='采购项目',
+                                      new_task=True, request_id='req-robust'))
+    assert opened['status'] == 'opened'
+    assert 'scenario_candidates' not in opened

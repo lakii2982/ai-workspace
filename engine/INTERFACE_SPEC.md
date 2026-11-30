@@ -17,7 +17,7 @@
 ## open_work 会话入口
 
 - open_work(intent, project?, jid?, session_id?, query='', request_id?, create_project=false, new_task=false)：聊天会话的统一工作入口。intent 必填并在每个响应中原样返回；project 接受项目 ID、名称或别名（大小写不敏感）；显式 jid 与显式 project 优先于 session 绑定。参数：intent(str)、project(str,可选)、jid(str,可选)、session_id(str,可选)、query(str,默认'')、request_id(str,可选)、create_project(bool,默认false)、new_task(bool,默认false)。
-- status=opened：显式项目/别名唯一命中、已绑定 session 或显式 jid 时返回 work（与 resume_job 相同结构的接续载荷，含 work_context/scenarios/publication_decisions/context_entry），只读取目标任务，不扫描任务列表；created 报告本次是否新建了项目或任务。显式项目下唯一进行中任务视为相关工作直接打开；多任务命中返回候选。
+- status=opened：显式项目/别名唯一命中、已绑定 session 或显式 jid 时返回 work（与 resume_job 相同结构的接续载荷，含 work_context/scenarios/publication_decisions/context_entry），只读取目标任务，不扫描任务列表；created 报告本次是否新建了项目或任务。显式项目下唯一进行中任务视为相关工作直接打开；多任务命中返回候选。intent 与未绑定到该任务的个人场景标题本地匹配（子串或字符二字组重叠，纯本地、不调用模型）时附 `scenario_candidates`（≤3 条 scenario_id/version/title 与使用说明）；无匹配或场景已绑定时省略该字段，零额外开销。
 - status=candidates：project/jid/session 均无法定位时返回有界项目候选（≤8，附 has_more_projects）、原始 intent 与 created={'project':false,'task':false}；提供 query 时附跨项目任务线索（含 project_ids 归属）。歧义（多项目/多任务/别名撞名）返回 match=ambiguous 与可区分候选；未知 project 返回 unknown_project 与近似候选。候选路径零写入：不创建项目、任务、会话文件或创建请求；即使工作区只有一个项目也不代选。
 - 创建必须显式且幂等：new_task=true 且提供 request_id 才创建任务——标题取 intent 首行（≤80 字符），goal 保存完整 intent，scope 为单项目，复用 create_job 的 request_id 契约（同参重试返回原任务并带 replayed=true；同 request_id 不同参数返回 CONFLICT）。不同 request_id 是不同工作，绝不静默挂到已活跃任务上。缺 request_id 报 INVALID_ARGUMENT，不产生部分写入。
 - create_project=true 仅在名称/别名/ID 均未命中时按名称创建项目（命中即复用；PRJ- 前缀只作查找不作创建名）。该路径属于工作区级分配，走独占 gate 锁。
