@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tomllib
 
-from desktop_install import CLIENTS, codex_config, configure, config_json, detect, save
+from desktop_install import CLIENTS, codex_config, configure, config_json, detect, office_skills, save
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -153,6 +153,9 @@ def install(workspace: Path, agent: str) -> None:
             write_file(path, content)
         elif path.name == "AGENTS.md" and hashlib.sha256(path.read_bytes()).hexdigest() in PREVIOUS_RULES:
             save(path, content.encode("utf-8"))
+    if "claude" in clients:
+        for name, text in office_skills(source).items():
+            save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"))
 
     response = subprocess.check_output([str(launcher), "doctor"], text=True, env=env)
     health = json.loads(response)

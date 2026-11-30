@@ -60,6 +60,9 @@ def test_clients_preserve_settings_and_office_binding(tmp_path, monkeypatch):
     skill = desktop.configure('doubao', workspace, launcher)
     with zipfile.ZipFile(skill['package']) as archive:
         assert str(workspace) in archive.read('aiws/SKILL.md').decode()
+        xlsx_skill = archive.read('aiws-xlsx/SKILL.md').decode()
+        assert 'checkout_draft' in xlsx_skill and '{{PYTHON}}' not in xlsx_skill
+        assert str(engine / '.venv/bin/python') in archive.read('aiws-docx/SKILL.md').decode()
     plugin = desktop.configure('dsh', workspace, launcher)
     binding = json.loads((Path(plugin['package'])/'binding.json').read_text())
     assert 'commit_draft' in {tool['name'] for tool in binding['tools']}
