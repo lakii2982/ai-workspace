@@ -21,7 +21,7 @@ _EXCLUSIVE_OPERATIONS = {
 _JOB_WRITES = {
     'checkpoint_job', 'claim_job', 'renew_claim', 'release_job', 'record_task_feedback', 'prepare_handoff', 'accept_handoff', 'acknowledge_handoff', 'mark_context_read',
     'request_publication', 'resolve_publication', 'checkout_draft', 'commit_draft',
-    'save_scenario', 'apply_scenario', 'save_work_checkpoint', 'save_artifact', 'receive_source', 'write_work_file',
+    'save_scenario', 'apply_scenario', 'save_work_checkpoint', 'save_orchestration', 'save_artifact', 'receive_source', 'write_work_file',
     'publish_file', 'move_work_file', 'delete_work_file', 'record_sent', 'recover_artifacts',
 }
 _PROJECT_OPERATIONS = {'get_project', 'update_project', 'append_timeline', 'initialize_project_git',
@@ -173,6 +173,7 @@ class Service:
                'list_memory_notes':memories.list,'read_memory_note':memories.read,
                'save_memory_note':memories.save,'delete_memory_note':memories.delete,
                'mark_context_read':context.mark_read,'save_work_checkpoint':context.save,
+               'get_orchestration':jobs.get_orchestration,'save_orchestration':jobs.save_orchestration,
                'read_project_file':retrieval.read_project_file,'compare_project_file':retrieval.compare_project_file}
         if operation=='initialize_project_git':
             return GitStore(w,args['project_id']).initialize()

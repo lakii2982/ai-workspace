@@ -144,3 +144,24 @@ def test_remote_git_context_round_trip(remote_workspace):
     restored=Service(root).call('resume_job',dict(jid=j['job_id']))
     assert restored['work_context']['task_context']['context']['working_on']=='第三章'
     assert restored['work_context']['task_context']['revision']==3
+
+
+def test_orchestration_preserved_through_remote_cutover_and_rollback(remote_workspace):
+    root, project, job, _ = remote_workspace
+    service = Service(root)
+    jid = job['job_id']
+    service.call('rollback_feishu', {})
+    directory = service.w.path(project['path'] + '/工作/' + job['directory_name'])
+    plan = dict(jid=jid, title=job['title'], workRoot=str(directory), version=1,
+                createdAt=job['updated_at'], updatedAt=job['updated_at'], nodes={}, events=[])
+    saved = service.call('save_orchestration', dict(jid=jid, revision=job['revision'], plan=plan))
+    service.call('migrate_feishu', dict(activate=True))
+    assert Service(root).call('get_orchestration', dict(jid=jid)) == saved
+
+    claim = service.call('claim_job', dict(jid=jid, revision=saved['revision'], owner='NEXT'))
+    plan = {**plan, 'version': 2, 'halt': dict(reason='停止', at=plan['updatedAt'])}
+    updated = service.call('save_orchestration', dict(jid=jid, revision=claim['revision'],
+                                                     plan=plan, lease_token=claim['lease']['token']))
+    assert Service(root).call('get_orchestration', dict(jid=jid)) == updated
+    service.call('rollback_feishu', {})
+    assert Service(root).call('get_orchestration', dict(jid=jid)) == updated

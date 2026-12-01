@@ -33,6 +33,8 @@ def test_real_stdio(tmp_path):
                 assert not job.isError and 'JOB-0001' in str(job)
                 result=await session.call_tool('resume_job',{'jid':'JOB-0001'})
                 assert not result.isError and 'Verify' in str(result)
+                before_graph=payload(await session.call_tool('get_orchestration',{'jid':'JOB-0001'}))
+                assert before_graph['result']==dict(job_id='JOB-0001',revision=1,orchestration=None)
                 # Real host failure: nested scope omitted only topic_ids. The
                 # MCP adapter restores it without altering the other bounds.
                 searched=await session.call_tool('search_sources',{'query':'采购周期',
@@ -71,6 +73,15 @@ def test_real_stdio(tmp_path):
                 assert ack['result']['revision']==5
                 saved_context=payload(await session.call_tool('save_work_checkpoint',{'jid':'JOB-0001','revision':5,'context_patch':{'working_on':'采购分析'}}))
                 assert saved_context['result']['context']['checkpoint_commit']
+                task=payload(await session.call_tool('resume_job',{'jid':'JOB-0001'}))['result']
+                plan=dict(jid=task['job_id'],title=task['title'],
+                          workRoot=str(w.path(task['directories'][0]['work'])),version=1,
+                          createdAt='2026-12-01T00:00:00Z',updatedAt='2026-12-01T00:00:00Z',nodes={},events=[])
+                request=dict(jid=task['job_id'],revision=task['revision'],plan=plan)
+                saved_graph=payload(await session.call_tool('save_orchestration',request))['result']
+                assert saved_graph==dict(job_id=request['jid'],revision=task['revision']+1,orchestration=plan)
+                assert payload(await session.call_tool('get_orchestration',{'jid':request['jid']}))['result']==saved_graph
+                assert payload(await session.call_tool('save_orchestration',request))['result']=={**saved_graph,'replayed':True}
                 overview=payload(await session.call_tool('get_project_overview',{'project_id':'PRJ-0001'}))
                 assert overview['result']['total_tasks']==1
                 preview=payload(await session.call_tool('report_issue',{'title':'MCP 预览','details':'只预览不提交'}))
