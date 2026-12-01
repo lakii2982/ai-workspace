@@ -14,6 +14,13 @@
 - save_work_checkpoint(jid,revision,context_patch?,patch?,lease_token?)：创建快照后更新任务；在此之前业务文件与记忆已保存。文件保存/提交回包的 `job_revision` 是下一步应传的 revision。context_patch 只允许 working_on/resume_note/working_files/memory_refs/reviewed_files/base_commit/checkpoint_commit/checkpoint_ref；未知字段拒绝并列出可用字段。单稿无需重复传 `primary_draft`/`draft_sha256`/`source`：可省略 context_patch，或传 `working_files:[{path:'工作/.../工作稿/报价.md',role:'主稿'}]`；path 可为项目相对路径，也可直接复用写入回包的工作区相对 path，核心从已保存清单推断版本。
 - Git快照保存refs/aiws/observations及checkpoints；不改HEAD/分支/真实index。文件变更以Git blob为版本；旧manifest和受控发布校验不因此删除。
 
+## NEXT 任务编排
+
+- `get_orchestration(jid)` 返回 `{job_id,revision,orchestration}`。已有任务尚未保存编排图时返回 `orchestration:null`，读取不改写旧记录。
+- `save_orchestration(jid,revision,plan,lease_token?)` 使用任务的当前 revision 保存整个 NEXT WorkGraph。保存成功后推进任务 revision，返回上述结构。任务的其他写入也会推进同一 revision。发生 `CONFLICT` 时，先重读再重新计算改动。任务已有认领或由飞书协调器管理时，必须传有效租约。已成功应用的同任务、同基线 revision、同租约参数和同图内容重试，返回当前权威状态并附 `replayed:true`，不再推进 revision。
+- WorkGraph 顶层包含 `jid`、`title`、`workRoot`、`version`、`createdAt`、`updatedAt`、`nodes`、`events`，可选 `delivery` 和 `halt`。`version` 是 NEXT 的图版本，CAS 参数使用回包中的任务 `revision`。Core 验证任务归属、受控目录绝对路径、节点 ID、来源及无环依赖，原样保留运行记录、历史尝试、证据和事件。工作区代理设置和未决接单由 NEXT 管理。
+- 已有任务数据沿用原 schema。需要接续旧 NEXT 本地任务图时，客户端先读取任务与当前 revision，核对原图的 jid、受控工作目录，再用同一接口保存该图。工作区搬迁后，旧绝对路径须由客户端按原任务归属确认并重新绑定；Core 不会静默替换路径。该接口只保存编排状态，成果发布、业务验收和任务状态仍由各自的 Core 接口处理。
+
 ## open_work 会话入口
 
 - open_work(intent, project?, jid?, session_id?, query='', request_id?, create_project=false, new_task=false)：聊天会话的统一工作入口。intent 必填并在每个响应中原样返回；project 接受项目 ID、名称或别名（大小写不敏感）；显式 jid 与显式 project 优先于 session 绑定。参数：intent(str)、project(str,可选)、jid(str,可选)、session_id(str,可选)、query(str,默认'')、request_id(str,可选)、create_project(bool,默认false)、new_task(bool,默认false)。

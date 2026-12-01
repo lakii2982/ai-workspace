@@ -1,4 +1,7 @@
 import hashlib
+import json
+import re
+from collections import defaultdict, deque
 from pathlib import Path
 from .core import Error, atomic, digest, load, now, put_json
 
@@ -6,6 +9,11 @@ STATES={'new','in_progress','review','completed','blocked','cancelled'}
 TEXT_LISTS=['acceptance','completed','next_steps','open_issues','decisions']
 REQUIRED=('job_id','title','goal','status','last_agent','updated_at','scope','revision',
           'acceptance','completed','next_steps','open_issues','decisions','artifacts','sources')
+GRAPH_SOURCES={'dsh','bridge','workspace','supervisor'}
+GRAPH_STATUSES={'blocked','ready','dispatching','running','stopping','stopped','succeeded','failed','superseded'}
+RUN_STATUSES={'running','succeeded','failed'}
+GRAPH_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+GRAPH_FIELDS={'jid','title','workRoot','version','createdAt','updatedAt','nodes','events','delivery','halt'}
 class Jobs:
     def __init__(self,w):self.w=w
     @staticmethod
@@ -54,6 +62,149 @@ class Jobs:
                 if not isinstance(item,dict) or any(not isinstance(item.get(f),str) for f in fields):raise Error('INVALID_DATA',f'Invalid {key} record')
                 if key=='artifacts':self.w.allowed(item['path'],j['scope'],drafts=True)
         return j
+
+    def _validate_work_root(self, job, work_root):
+        # Reuse the same directory name advertised by resume_job/job_directories.
+        name = job.get('directory_name', job['job_id'])
+        if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
+            raise Error('INVALID_DATA', 'Invalid task directory name')
+        root = Path(work_root)
+        if str(root) == work_root and root.is_relative_to(self.w.root):
+            relative = root.relative_to(self.w.root)
+            for pid in job['scope']['project_ids']:
+                project = self.w.project_for(pid)
+                if relative == Path(project['path']) / '工作' / name:
+                    if self.w.path(relative) == root and (not root.exists() or root.is_dir()):
+                        return
+        raise Error('INVALID_SCOPE', "Orchestration workRoot must be this task's owned work directory")
+
+    @staticmethod
+    def _validate_orchestration(jid, graph):
+        """Validate WorkGraph identity and structure without dropping runtime fields."""
+        def text(record, fields):
+            if any(not isinstance(record.get(field), str) for field in fields):
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration text: ' + ', '.join(fields))
+
+        def node_id(value):
+            return (isinstance(value, str) and GRAPH_ID.fullmatch(value)
+                    and value not in ('prototype', 'constructor'))
+
+        if not isinstance(graph, dict) or not set(graph) <= GRAPH_FIELDS or graph.get('jid') != jid:
+            raise Error('INVALID_ARGUMENT', 'Expected a WorkGraph belonging to this job')
+        text(graph, ('title', 'workRoot', 'createdAt', 'updatedAt'))
+        if not graph['title'] or type(graph.get('version')) is not int or graph['version'] < 1:
+            raise Error('INVALID_ARGUMENT', 'Invalid orchestration title or version')
+        nodes = graph.get('nodes')
+        if not isinstance(nodes, dict):
+            raise Error('INVALID_ARGUMENT', 'Orchestration nodes must be an object')
+        remaining = {}
+        successors = defaultdict(list)
+        for key, node in nodes.items():
+            if not node_id(key) or not isinstance(node, dict) or node.get('id') != key:
+                raise Error('INVALID_ARGUMENT', 'Orchestration node ID must match its map key')
+            text(node, ('title', 'source', 'plannedAgent', 'status', 'updatedAt'))
+            if not node['title'] or not node['plannedAgent'] or node['source'] not in GRAPH_SOURCES:
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration node title, agent, or source')
+            if node['status'] not in GRAPH_STATUSES or type(node.get('attempt')) is not int or node['attempt'] < 0:
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration node state')
+            if not isinstance(node.get('artifacts'), list):
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration artifacts')
+            for artifact in node['artifacts']:
+                if not isinstance(artifact, dict):
+                    raise Error('INVALID_ARGUMENT', 'Invalid orchestration artifact')
+                text(artifact, ('ref', 'sha256', 'name', 'mime'))
+            dependencies = node.get('dependencies')
+            if (not isinstance(dependencies, list)
+                    or any(not node_id(dep) or dep not in nodes or dep == key for dep in dependencies)
+                    or len(set(dependencies)) != len(dependencies)):
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration dependencies')
+            remaining[key] = len(dependencies)
+            for dependency in dependencies:
+                successors[dependency].append(key)
+            if 'run' in node:
+                run = node['run']
+                if not isinstance(run, dict):
+                    raise Error('INVALID_ARGUMENT', 'Invalid orchestration run')
+                text(run, ('id', 'source', 'status', 'agent', 'protocol', 'startedAt'))
+                if run['source'] not in {'dsh', 'bridge'} or run['status'] not in RUN_STATUSES:
+                    raise Error('INVALID_ARGUMENT', 'Invalid orchestration run')
+        ready = deque(key for key, count in remaining.items() if not count)
+        visited = 0
+        while ready:
+            visited += 1
+            for successor in successors[ready.popleft()]:
+                remaining[successor] -= 1
+                if not remaining[successor]:
+                    ready.append(successor)
+        if visited != len(nodes):
+            raise Error('INVALID_ARGUMENT', 'Orchestration dependencies contain a cycle')
+        events = graph.get('events')
+        if not isinstance(events, list):
+            raise Error('INVALID_ARGUMENT', 'Invalid orchestration events')
+        for event in events:
+            if not isinstance(event, dict) or ('nodeId' in event and not node_id(event['nodeId'])):
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration event')
+            # Events can refer to nodes from an earlier plan.
+            text(event, ('at', 'type', 'summary'))
+            if 'dedupeKey' in event:
+                text(event, ('dedupeKey',))
+        for field, fields in (('delivery', ('evidence', 'at')), ('halt', ('reason', 'at'))):
+            if field not in graph:
+                continue
+            record = graph[field]
+            if not isinstance(record, dict):
+                raise Error('INVALID_ARGUMENT', f'Invalid orchestration {field}')
+            if 'confirmedAt' in record:
+                text(record, ('confirmedAt',))
+            text(record, fields)
+        if 'delivery' in graph:
+            hashes = graph['delivery'].get('hashes')
+            if not isinstance(hashes, list) or any(not isinstance(value, str) for value in hashes):
+                raise Error('INVALID_ARGUMENT', 'Invalid orchestration delivery hashes')
+
+    @staticmethod
+    def _orchestration_result(job):
+        return {key: job.get(key) for key in ('job_id', 'revision', 'orchestration')}
+
+    def get_orchestration(self, jid):
+        job = self.get(jid)
+        graph = job.get('orchestration')
+        if graph is not None:
+            self._validate_orchestration(jid, graph)
+            self._validate_work_root(job, graph['workRoot'])
+        return self._orchestration_result(job)
+
+    def save_orchestration(self, jid, revision, plan, lease_token=None):
+        from .remote_store import enabled
+        from .workflow import check_lease
+
+        path = self.file(jid)
+        if type(revision) is not int or revision < 1 or (lease_token is not None and not isinstance(lease_token, str)):
+            raise Error('INVALID_ARGUMENT', 'Expected a positive job revision and optional lease token')
+        with self.w.lock('job:' + jid):
+            job = self.get(jid)
+            check_lease(job, lease_token, require=enabled(self.w))
+            self._validate_orchestration(jid, plan)
+            self._validate_work_root(job, plan['workRoot'])
+            try:
+                request = json.dumps([lease_token, plan], sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise Error('INVALID_ARGUMENT', 'Orchestration plan must be finite JSON data') from exc
+            receipt = {'revision': revision + 1, 'hash': hashlib.sha256(request).hexdigest()}
+            if revision < job['revision']:
+                if job.get('orchestration_receipt') != receipt:
+                    # The job record is the commit point; a snapshot of a future
+                    # revision alone cannot authorize replay of an interrupted write.
+                    checkpoint = path.parent / 'checkpoints' / f'{revision + 1:08}.json'
+                    prior = load(checkpoint) if checkpoint.is_file() else {}
+                    if prior.get('orchestration_receipt') != receipt:
+                        raise Error('CONFLICT', 'Job revision changed')
+                return {**self._orchestration_result(job), 'replayed': True}
+            if revision != job['revision']:
+                raise Error('CONFLICT', 'Job revision changed')
+            job.update(orchestration=plan, orchestration_receipt=receipt, revision=revision + 1, updated_at=now())
+            return self._orchestration_result(self.persist(job))
+
     def scan(self):
         """Load every job, isolating unreadable records instead of failing the caller."""
         jobs, issues = [], []
@@ -89,7 +240,6 @@ class Jobs:
         self.handoff(j)
         return j
     def handoff(self,j):
-        import json
         view={k:j[k] for k in ('job_id','title','status','revision')}
         view['next_steps']=[x[:500] for x in j['next_steps'][:5]]
         view['open_issues']=[x[:500] for x in j['open_issues'][:5]]
@@ -217,7 +367,9 @@ class Jobs:
             except FileNotFoundError:
                 matches=False
             verified.append({**a,'integrity':'ok' if matches else 'changed_or_missing'})
-        return {**j,'artifact_integrity':verified}
+        result = dict(j, artifact_integrity=verified)
+        result.pop('orchestration_receipt', None)
+        return result
 
     def brief(self,jid):
         return self.brief_record(self.get(jid))

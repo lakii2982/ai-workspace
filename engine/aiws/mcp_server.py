@@ -42,7 +42,7 @@ class ContextPatch(TypedDict, total=False):
     checkpoint_commit: str
     checkpoint_ref: str
 READ_OPERATIONS = {
-    'list_projects', 'get_project', 'get_project_overview', 'list_jobs', 'list_jobs_full',
+    'list_projects', 'get_project', 'get_project_overview', 'get_orchestration', 'list_jobs', 'list_jobs_full',
     'resolve_job', 'list_project_memory', 'read_project_memory', 'read_scenario',
     'list_scenarios', 'list_decisions', 'read_project_file', 'compare_project_file',
     'search_sources', 'read_source', 'doctor', 'verify_desktop_binding',
@@ -130,6 +130,16 @@ def create_job(title:str,goal:str,scope:dict,acceptance:list[str]|None=None,agen
 def resume_job(jid:str,detail:str='brief')->dict:
     """Read authoritative checkpoint and verify saved artifacts."""
     return invoke('resume_job',dict(jid=jid,detail=detail))
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+def get_orchestration(jid:str)->dict:
+    """Read the task revision and NEXT WorkGraph. Older tasks return orchestration=null."""
+    return invoke('get_orchestration',dict(jid=jid))
+
+@server.tool()
+def save_orchestration(jid:str,revision:int,plan:dict,lease_token:str|None=None)->dict:
+    """Save the original NEXT WorkGraph with task revision CAS and the current lease when required."""
+    return invoke('save_orchestration',dict(jid=jid,revision=revision,plan=plan,lease_token=lease_token))
+
 @server.tool()
 def checkpoint_job(jid:str,revision:int,patch:dict,reopen:bool=False,lease_token:str|None=None)->dict:
     """Compare revision and persist checkpoint; explicit reopen required for completed work."""
