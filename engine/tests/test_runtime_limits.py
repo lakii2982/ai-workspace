@@ -1,4 +1,7 @@
+import json
+import os
 import subprocess
+import sys
 
 import pytest
 
@@ -11,6 +14,9 @@ from aiws.service import Service
 
 def test_timeout_is_reported_as_timeout(monkeypatch):
     monkeypatch.setenv('AIWS_WORKSPACE', '/tmp/aiws-timeout-probe')
+    # A stale public launcher must remain on the original, killable subprocess
+    # path rather than constructing a worker for a workspace it cannot own.
+    monkeypatch.setenv('AIWS_LAUNCHER', '/missing/aiws')
 
     def expired(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd='aiws', timeout=1)
@@ -20,6 +26,133 @@ def test_timeout_is_reported_as_timeout(monkeypatch):
     assert result['ok'] is False
     assert result['error']['code'] == 'TIMEOUT'
     assert 'exceeded' in result['error']['message']
+
+
+def test_local_hot_paths_do_not_invoke_the_launcher(tmp_path, monkeypatch):
+    w = Workspace(tmp_path); w.init()
+    project = w.project_create('热路径')
+    scope = dict(project_ids=[project['project_id']], include_company=False,
+                 include_professional=False, topic_ids=[])
+    job = Jobs(w).create('编排', '验证热路径', scope, ['验收'])
+    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
+    monkeypatch.delenv('AIWS_LAUNCHER', raising=False)
+
+    def launcher_must_not_run(*args, **kwargs):
+        raise AssertionError('hot local call unexpectedly invoked the launcher')
+
+    monkeypatch.setattr(subprocess, 'run', launcher_must_not_run)
+    assert mcp_server.invoke('list_projects', {})['ok']
+    before = mcp_server.invoke('get_orchestration', {'jid': job['job_id']})
+    assert before == {'ok': True, 'result': {
+        'job_id': job['job_id'], 'revision': 1, 'orchestration': None,
+    }}
+    plan = dict(jid=job['job_id'], title=job['title'],
+                workRoot=str(w.path(project['path'] + '/工作/' + job['directory_name'])),
+                version=1, createdAt='2026-12-01T00:00:00Z',
+                updatedAt='2026-12-01T00:00:00Z', nodes={}, events=[])
+    saved = mcp_server.invoke('save_orchestration', {
+        'jid': job['job_id'], 'revision': 1, 'plan': plan,
+    })
+    assert saved == {'ok': True, 'result': {
+        'job_id': job['job_id'], 'revision': 2, 'orchestration': plan,
+    }}
+    mcp_server.warm_worker.close()
+
+
+def test_warm_worker_restarts_after_a_crash(tmp_path, monkeypatch):
+    w = Workspace(tmp_path); w.init(); w.project_create('重启')
+    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
+    monkeypatch.delenv('AIWS_LAUNCHER', raising=False)
+    first = mcp_server.invoke('list_projects', {})
+    assert first['ok']
+    old = mcp_server.warm_worker.process
+    old.terminate(); old.wait(timeout=5)
+    second = mcp_server.invoke('list_projects', {})
+    assert second['ok']
+    assert mcp_server.warm_worker.process.pid != old.pid
+    mcp_server.warm_worker.close()
+
+
+def test_release_mismatch_uses_the_existing_launcher(tmp_path, monkeypatch):
+    w = Workspace(tmp_path); w.init()
+    launcher = tmp_path / 'other-core' / 'aiws'
+    launcher.parent.mkdir()
+    launcher.write_text('#!/bin/sh\n')
+    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
+    monkeypatch.setenv('AIWS_LAUNCHER', str(launcher))
+
+    class Completed:
+        stdout = json.dumps({'ok': True, 'result': {'via': 'launcher'}})
+
+    calls = []
+    def launched(argv, **kwargs):
+        calls.append(argv)
+        return Completed()
+
+    monkeypatch.setattr(subprocess, 'run', launched)
+    assert mcp_server.invoke('list_projects', {}) == {
+        'ok': True, 'result': {'via': 'launcher'},
+    }
+    assert calls and calls[0][0] == str(launcher)
+
+
+def test_warm_worker_timeout_stops_the_process(tmp_path):
+    worker = mcp_server.WarmWorker()
+
+    class WaitingConnection:
+        def write(self, request):
+            pass
+        def flush(self):
+            pass
+        def close(self):
+            pass
+
+    class AliveProcess:
+        stdout = object()
+        def poll(self): return None
+        def wait(self, timeout=None):
+            if not getattr(self, 'terminated', False):
+                raise subprocess.TimeoutExpired('worker', timeout)
+        def terminate(self):
+            self.terminated = True
+        def kill(self):
+            self.killed = True
+
+    process = AliveProcess()
+    worker.workspace, worker.connection, worker.process = str(tmp_path), WaitingConnection(), process
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(mcp_server.select, 'select', lambda *args: ([], [], []))
+    result = worker.call(str(tmp_path), 'list_projects', {}, 0)
+    monkeypatch.undo()
+    assert result['error']['code'] == 'TIMEOUT'
+    assert process.terminated is True
+    assert worker.process is None
+
+
+def test_two_warm_processes_preserve_orchestration_cas(tmp_path):
+    w = Workspace(tmp_path); w.init()
+    project = w.project_create('并发')
+    scope = dict(project_ids=[project['project_id']], include_company=False,
+                 include_professional=False, topic_ids=[])
+    job = Jobs(w).create('并发保存', 'CAS', scope, ['验收'])
+    root = str(w.path(project['path'] + '/工作/' + job['directory_name']))
+    script = (
+        'import json, os; from aiws.mcp_server import invoke; '
+        'print(json.dumps(invoke("save_orchestration", json.loads(os.environ["REQUEST"]))))'
+    )
+    processes = []
+    for title in ('甲', '乙'):
+        plan = dict(jid=job['job_id'], title=title, workRoot=root, version=1,
+                    createdAt='2026-12-01T00:00:00Z', updatedAt='2026-12-01T00:00:00Z',
+                    nodes={}, events=[])
+        environment = {**os.environ, 'AIWS_WORKSPACE': str(tmp_path),
+                       'REQUEST': json.dumps({'jid': job['job_id'], 'revision': 1, 'plan': plan}),
+                       'AIWS_LAUNCHER': ''}
+        processes.append(subprocess.Popen([sys.executable, '-c', script], env=environment,
+                                          stdout=subprocess.PIPE, text=True))
+    replies = [json.loads(process.communicate(timeout=20)[0]) for process in processes]
+    assert sum(reply['ok'] for reply in replies) == 1
+    assert [reply['error']['code'] for reply in replies if not reply['ok']] == ['CONFLICT']
 
 
 def test_missing_workspace_is_an_entry_error(monkeypatch):
