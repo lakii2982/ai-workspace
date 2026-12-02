@@ -52,4 +52,4 @@ jobs:
           git push origin HEAD:stable
           gh release create "v$VERSION" --generate-notes --title "v$VERSION"
           (cd engine && uv build)
-          gh release upload "v$VERSION" dist/* --clobber
+          gh release upload "v$VERSION" engine/dist/* --clobber
