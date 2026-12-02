@@ -1,4 +1,12 @@
+import atexit
+import hashlib
+import json
 import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import threading
 from typing import Literal
 from typing_extensions import NotRequired, TypedDict
 from pydantic import ConfigDict
@@ -50,6 +58,78 @@ READ_OPERATIONS = {
 OPERATION_TIMEOUTS = {'backup': 600, 'restore': 600, 'upgrade_core': 900}
 READ_TIMEOUT = 60
 WRITE_TIMEOUT = 180
+WARM_OPERATIONS = frozenset({
+    'list_projects', 'resolve_job', 'get_orchestration', 'save_orchestration',
+})
+
+
+class WarmWorker:
+    """A supervised service process which is never reused across workspaces."""
+    def __init__(self):
+        self.workspace = None
+        self.connection = None
+        self.process = None
+        self.lock = threading.Lock()
+
+    def close(self):
+        with self.lock:
+            self._stop()
+
+    def call(self, workspace, operation, args, timeout):
+        with self.lock:
+            self._start(workspace)
+            try:
+                self.connection.write(json.dumps([operation, args], ensure_ascii=False) + '\n')
+                self.connection.flush()
+                if not select.select([self.process.stdout], [], [], timeout)[0]:
+                    self._stop()
+                    return {'ok': False, 'error': {
+                        'code': 'TIMEOUT',
+                        'message': f'{operation} exceeded {timeout}s; run doctor before retrying',
+                    }}
+                raw = self.process.stdout.readline()
+                if not raw:
+                    raise EOFError
+                return json.loads(raw)
+            except (EOFError, OSError, BrokenPipeError, ValueError):
+                self._stop()
+                return {'ok': False, 'error': {
+                    'code': 'ENTRY_UNAVAILABLE',
+                    'message': 'Warm core worker stopped; read current state before retrying',
+                }}
+
+    def _start(self, workspace):
+        if self.workspace == workspace and self.process is not None and self.process.poll() is None:
+            return
+        self._stop()
+        process = subprocess.Popen(
+            [sys.executable, '-m', 'aiws.warm_worker', workspace],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        self.workspace, self.connection, self.process = workspace, process.stdin, process
+
+    def _stop(self):
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            except (EOFError, OSError, BrokenPipeError):
+                pass
+        if self.process is not None:
+            try:
+                self.process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=1)
+        self.workspace = self.connection = self.process = None
+
+
+warm_worker = WarmWorker()
+atexit.register(warm_worker.close)
 
 
 def timeout_for(operation):
@@ -58,15 +138,47 @@ def timeout_for(operation):
     return READ_TIMEOUT if operation in READ_OPERATIONS else WRITE_TIMEOUT
 
 
+def active_runtime_matches(workspace):
+    """Avoid serving old code after the public launcher switches releases."""
+    launcher = os.environ.get('AIWS_LAUNCHER')
+    if not launcher:
+        return True
+    try:
+        root = Path(launcher).resolve().parent
+        key = hashlib.sha256(os.fsencode(Path(workspace).resolve())).hexdigest()
+        marker = root / '.aiws-releases' / 'workspaces' / key / 'active'
+        if not marker.exists():
+            active = root
+        else:
+            version = marker.read_text().strip()
+            if len(version) != 40 or any(char not in '0123456789abcdef' for char in version):
+                return False
+            active = root / '.aiws-releases' / version
+        return active.resolve() == Path(__file__).resolve().parents[2]
+    except (OSError, ValueError):
+        return False
+
+
+def can_warm(operation, workspace):
+    if operation not in WARM_OPERATIONS or not active_runtime_matches(workspace):
+        return False
+    try:
+        from .core import Workspace
+        from .remote_store import enabled
+
+        return not enabled(Workspace(workspace))
+    except Exception:
+        return False
+
+
 def invoke(operation,args,timeout=None):
     # Fresh process shares current CLI code after upgrades; no long-lived stale writer.
-    import json
-    import subprocess
-    import sys
     workspace=os.environ.get('AIWS_WORKSPACE')
     if not workspace:
         return {'ok':False,'error':{'code':'ENTRY_UNAVAILABLE','message':'AIWS_WORKSPACE is not set'}}
     limit=timeout or timeout_for(operation)
+    if can_warm(operation, workspace):
+        return warm_worker.call(workspace, operation, args, limit)
     entry=[os.environ['AIWS_LAUNCHER']] if os.environ.get('AIWS_LAUNCHER') else [sys.executable,'-m','aiws']
     try:
         result=subprocess.run([*entry,'--workspace',workspace,'call',operation,'--params','-'],
