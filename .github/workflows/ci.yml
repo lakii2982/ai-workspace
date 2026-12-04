@@ -57,15 +57,20 @@ jobs:
             python: '3.12'
           - os: macos-latest
             python: '3.12'
+          - os: windows-latest
+            python: '3.12'
+    env:
+      VENV_PYTHON: ${{ matrix.os == 'windows-latest' && 'engine/.venv/Scripts/python.exe' || 'engine/.venv/bin/python' }}
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Install locked runtime
         run: |
           uv venv --python "${{ matrix.python }}" engine/.venv
-          uv pip install --python engine/.venv/bin/python -r engine/requirements.lock -e engine
+          uv pip install --python "${{ env.VENV_PYTHON }}" -r engine/requirements.lock -e engine
       - name: Test
-        run: engine/.venv/bin/python -m pytest engine/tests -q
+        run: ./${{ env.VENV_PYTHON }} -m pytest engine/tests -q
 
   install-smoke:
     runs-on: ${{ matrix.os }}
@@ -73,9 +78,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Install into a throwaway workspace and verify
+        if: runner.os != 'Windows'
         run: ./scripts/verify-install.sh
+      - name: Verify native Windows installation and workspace binding
+        if: runner.os == 'Windows'
+        env:
+          AIWS_UPGRADE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python scripts/verify-install-windows.py

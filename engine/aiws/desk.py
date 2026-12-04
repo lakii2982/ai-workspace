@@ -81,8 +81,8 @@ class Desktop:
         copy_id = uuid.uuid4().hex
         folder = Path('.workspace/edits', jid, copy_id)
         copy = folder / 'content' / name
-        record = dict(schema_version=1, copy_id=copy_id, source=str(source.relative_to(self.w.root)),
-                      path=str(copy), base_hash=hashlib.sha256(data).hexdigest() if exists else None)
+        record = dict(schema_version=1, copy_id=copy_id, source=source.relative_to(self.w.root).as_posix(),
+                      path=copy.as_posix(), base_hash=hashlib.sha256(data).hexdigest() if exists else None)
         atomic(self.w.path(copy), data)
         put_json(self.w.path(folder / 'record.json'), record)
         return record
@@ -99,7 +99,7 @@ class Desktop:
         target = self.w.path(record['source'])
         incoming = hashlib.sha256(data).hexdigest()
         existing = next((a for a in self.jobs.get(jid)['artifacts']
-                         if a['path'] == record['source'] and a['hash'] == incoming), None)
+                         if Path(a['path']) == Path(record['source']) and a['hash'] == incoming), None)
         matches_copy = target.is_file() and digest(target) == incoming
         if existing and matches_copy:
             # This replay does not modify the manifest, but its current
@@ -129,7 +129,7 @@ class Desktop:
         if path.exists():
             return load(path)
         record = dict(schema_version=1, decision_id=key, jid=jid, project_id=project_id,
-                      reason=reason, source=str(source.relative_to(self.w.root)), source_hash=source_hash,
+                      reason=reason, source=source.relative_to(self.w.root).as_posix(), source_hash=source_hash,
                       name=target_name, expected_hash=target_hash, state='pending', created_at=now())
         put_json(path, record)
         return record
@@ -159,9 +159,9 @@ class Desktop:
         folder = self.task_folder(jid, project_id)
         if Path(name).name != name or name in ('.', '..'):
             raise Error('INVALID_ARGUMENT', 'Invalid deliverable name')
-        path = str(Path(folder['deliverables']) / name)
+        path = Path(folder['deliverables']) / name
         artifact = next((item for item in self.jobs.get(jid)['artifacts']
-                         if item['path'] == path and item['hash'] == source_hash
+                         if Path(item['path']) == path and item['hash'] == source_hash
                          and item['purpose'] == 'deliverable' and item['status'] == 'approved'), None)
         if not re.fullmatch(r'[0-9a-f]{64}', source_hash):
             raise Error('INVALID_ARGUMENT', 'Expected the published SHA-256')
@@ -203,7 +203,7 @@ class Desktop:
         named=current.parent/'历史版本'/(current.stem+'_'+source_hash[:12]+current.suffix)
         for state,path in [('current',current),('archived',named),('archived',self.w.path(Path('.workspace/history/files')/source_hash))]:
             if path.is_file() and digest(path)==source_hash:
-                return dict(state=state,path=str(path.relative_to(self.w.root)),hash=source_hash)
+                return dict(state=state,path=path.relative_to(self.w.root).as_posix(),hash=source_hash)
         return dict(state='unavailable',hash=source_hash)
 
     def list_sent(self, project_id, jid=None, name=None, source_hash=None, limit=20, offset=0):
@@ -253,10 +253,10 @@ class Desktop:
             if not source.is_file() or digest(source) != source_hash:
                 put_json(path, {**record, 'state': 'superseded', 'resolved_at': now()})
                 raise Error('CONFLICT', 'Draft changed; request review of the new version')
-            target = str(Path(folder['deliverables']) / record['name'])
+            target = Path(folder['deliverables']) / record['name']
             # Recover if publishing completed immediately before interruption.
             already_saved = record.get('publishing') and any(
-                a['path'] == target and a['hash'] == source_hash for a in self.jobs.get(jid)['artifacts'])
+                Path(a['path']) == target and a['hash'] == source_hash for a in self.jobs.get(jid)['artifacts'])
             if not already_saved or not self.w.path(target).is_file() or digest(self.w.path(target)) != source_hash:
                 put_json(path, {**record, 'publishing': True})
                 self.files.publish(jid, project_id, record['source'], source_hash, record['name'],

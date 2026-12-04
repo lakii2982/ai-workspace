@@ -1,11 +1,11 @@
 import base64
-import fcntl
 import json
 from .core import Workspace, Error
 from .entry import Entry
 from .retrieval import Retrieval
 from .jobs import Jobs, Artifacts
 from .maintenance import Maintenance
+from .platform_runtime import file_lock
 from .timeline import Timeline
 from contextlib import nullcontext
 
@@ -92,17 +92,14 @@ class Service:
         # open_work creates a project only when the caller explicitly passes
         # create_project; that workspace-wide allocation needs the exclusive gate.
         exclusive=operation in _EXCLUSIVE_OPERATIONS or (operation=='open_work' and isinstance(args,dict) and bool(args.get('create_project')))
-        with gate.open('a+') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-            try:
-                key=None
-                if operation in _JOB_WRITES and isinstance(args.get('jid'),str):
-                    key='service-job:'+args['jid']
-                elif operation in _PROJECT_OPERATIONS and isinstance(args.get('project_id'),str):
-                    key='service-project:'+args['project_id']
-                with w.lock(key) if key is not None else nullcontext():
-                    return self.dispatch(operation,args,workspace=w)
-            finally:fcntl.flock(lock,fcntl.LOCK_UN)
+        with file_lock(gate, exclusive=exclusive):
+            key=None
+            if operation in _JOB_WRITES and isinstance(args.get('jid'),str):
+                key='service-job:'+args['jid']
+            elif operation in _PROJECT_OPERATIONS and isinstance(args.get('project_id'),str):
+                key='service-project:'+args['project_id']
+            with w.lock(key) if key is not None else nullcontext():
+                return self.dispatch(operation,args,workspace=w)
     def dispatch(self,operation,args,*,workspace=None):
         w=workspace if workspace is not None else self.w
         if operation=='reconcile_remote':

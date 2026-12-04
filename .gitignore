@@ -10,7 +10,11 @@
 !/scripts/
 !/WORKSPACE.md
 !/aiws
+!/aiws.cmd
+!/aiws.ps1
 !/install.sh
+!/install.cmd
+!/install.ps1
 !/engine/
 
 **/.venv/

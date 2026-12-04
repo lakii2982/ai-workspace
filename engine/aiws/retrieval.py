@@ -214,7 +214,9 @@ class Retrieval:
             record=load(event)
             if (record.get('phase')=='committed' and record.get('confirmed')
                     and record['path'].startswith(root+'/')):
-                approvals.setdefault(record['path'],set()).add(record['new_hash'])
+                approved_path = record['path']
+                by_path = approvals.setdefault(approved_path.casefold(), {})
+                by_path.setdefault(approved_path, set()).add(record['new_hash'])
 
         seen=set(); replacements=[]; status_updates=[]; failures=[]; changed=0
         signatures = []
@@ -232,6 +234,16 @@ class Retrieval:
             try:
                 path=self.w.path(rel)
                 kind,project_id,status=self.w.classify(rel)
+                approved_versions = set()
+                for approved_path, hashes in approvals.get(rel.casefold(), {}).items():
+                    if approved_path != rel:
+                        # Case folding finds possible aliases. The filesystem decides identity.
+                        try:
+                            if not path.samefile(self.w.path(approved_path)):
+                                continue
+                        except (OSError, Error):
+                            continue
+                    approved_versions.update(hashes)
                 content=None
                 if local is None:
                     stat = path.stat()
@@ -246,11 +258,11 @@ class Retrieval:
                         version = hashlib.sha256(content).hexdigest()
                         if not before or before['signature'] != signature:
                             signatures.append((root, rel, signature))
-                    if version in approvals.get(rel, ()):
+                    if version in approved_versions:
                         status = 'approved'
-                elif rel in approvals:
+                elif approved_versions:
                     content = git.read_version(observation['commit'], local)
-                    if hashlib.sha256(content).hexdigest() in approvals[rel]:
+                    if hashlib.sha256(content).hexdigest() in approved_versions:
                         status = 'approved'
                 if before and before['version']==version:
                     if before['error'] is None:
@@ -298,15 +310,16 @@ class Retrieval:
 
     def _extract_bytes(self, content, suffix):
         folder=self.w.path('.workspace/index/parse-temp');folder.mkdir(exist_ok=True)
-        with tempfile.NamedTemporaryFile(suffix=suffix,dir=folder) as tmp:
-            tmp.write(content);tmp.flush()
-            return extract(Path(tmp.name))
+        with tempfile.TemporaryDirectory(dir=folder) as temporary:
+            path=Path(temporary)/('source'+suffix)
+            path.write_bytes(content)
+            return extract(path)
 
     def read_project_file(self,project_id,path,commit=None):
         from .git_store import GitStore
         project=self.w.project_for(project_id)
         relative=Path(path)
-        if '..' in relative.parts:raise Error('OUT_OF_ROOT','Path must stay in the selected project')
+        if '..' in relative.parts or (relative.anchor and not relative.is_absolute()):raise Error('OUT_OF_ROOT','Path must stay in the selected project')
         if relative.is_absolute():
             try: relative=relative.resolve().relative_to(self.w.path(project['path']))
             except ValueError:raise Error('OUT_OF_ROOT','File is outside the selected project') from None

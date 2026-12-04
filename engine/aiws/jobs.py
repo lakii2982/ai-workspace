@@ -4,6 +4,7 @@ import re
 from collections import defaultdict, deque
 from pathlib import Path
 from .core import Error, atomic, digest, load, now, put_json
+from .platform_runtime import directory_label
 
 STATES={'new','in_progress','review','completed','blocked','cancelled'}
 TEXT_LISTS=['acceptance','completed','next_steps','open_issues','decisions']
@@ -69,7 +70,7 @@ class Jobs:
         if not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..'):
             raise Error('INVALID_DATA', 'Invalid task directory name')
         root = Path(work_root)
-        if str(root) == work_root and root.is_relative_to(self.w.root):
+        if work_root in (str(root), root.as_posix()) and root.is_relative_to(self.w.root):
             relative = root.relative_to(self.w.root)
             for pid in job['scope']['project_ids']:
                 project = self.w.project_for(pid)
@@ -264,7 +265,8 @@ class Jobs:
             jid='JOB-'+str(max(ids+[0])+1).zfill(4)
             if request_file:put_json(request_file,dict(schema_version=1,payload=payload,jid=jid))
             j=dict(schema_version=1,job_id=jid,title=title,goal=goal,acceptance=acceptance or [],status='new',scope=scope,revision=1,last_agent=agent,completed=[],next_steps=[],open_issues=[],decisions=[],artifacts=[],sources=[],updated_at=now())
-            j['directory_name']=jid+'_'+''.join(c if c not in '/\\\n\r' else '_' for c in title)[:60]
+            label=''.join(c if c not in '/\\\n\r' else '_' for c in title)[:60]
+            j['directory_name']=jid+'_'+directory_label(label)
             # A remote row can become visible before persist() finishes the
             # local mirror. Guard the allocation's new task through that point.
             with self.w.lock('service-job:'+jid):
@@ -432,10 +434,10 @@ class Artifacts:
         if receive and (kind!='project' or sub[0]!='资料' or purpose!='source'):
             raise Error('INVALID_SCOPE','Attachments belong in the selected project sources')
         if formal and not receive and not confirm:raise Error('CONFIRMATION_REQUIRED','Explicit confirmation required to publish formal knowledge')
-        relative=self.w.path(relative).relative_to(self.w.root).as_posix()
         if not isinstance(content,bytes):raise Error('INVALID_ARGUMENT','Artifact content must be bytes')
-        with self.w.lock('file:'+relative):
+        with self.w.lock(self.w.path_lock_key(relative)):
             target=self.w.path(relative)
+            relative=target.relative_to(self.w.root).as_posix()
             actual=digest(target) if target.exists() else None
             incoming=hashlib.sha256(content).hexdigest()
             if receive and actual==incoming:
@@ -443,7 +445,7 @@ class Artifacts:
                 with self.w.lock('job:'+jid):
                     latest=self.jobs.get(jid)
                     if original not in latest['artifacts']:
-                        latest['artifacts']=[a for a in latest['artifacts'] if a['path']!=relative]+[original]
+                        latest['artifacts']=[a for a in latest['artifacts'] if Path(a['path'])!=Path(relative)]+[original]
                         latest['revision']+=1;latest['updated_at']=now();self.jobs.persist(latest)
                 return {**original,'replayed':True,'job_revision':latest['revision']}
             if receive and actual is not None and not confirm:
@@ -476,7 +478,7 @@ class Artifacts:
             with self.w.lock('job:'+jid):
                 latest=self.jobs.get(jid)
                 latest['artifacts']=[a for a in latest['artifacts']
-                                     if Path(a['path']).as_posix()!=relative]+[artifact]
+                                     if Path(a['path'])!=Path(relative)]+[artifact]
                 latest['revision']+=1;latest['updated_at']=now();self.jobs.persist(latest)
             recovery_record.unlink(missing_ok=True)
             result={**artifact,'job_revision':latest['revision']}

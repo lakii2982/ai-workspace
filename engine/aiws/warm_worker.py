@@ -3,6 +3,7 @@ import json
 import sys
 
 from .core import Error
+from .platform_runtime import bind_child_process_lifetime, configure_utf8_stdio
 from .service import Service
 
 
@@ -20,6 +21,8 @@ def result(operation, args, workspace):
 
 
 def main():
+    configure_utf8_stdio()
+    bind_child_process_lifetime()
     if len(sys.argv) != 2:
         raise SystemExit('workspace argument required')
     workspace = sys.argv[1]

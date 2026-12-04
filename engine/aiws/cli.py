@@ -4,9 +4,11 @@ import os
 import sys
 import traceback
 from .core import Error
+from .platform_runtime import configure_utf8_stdio
 from .service import Service
 
 def main():
+    configure_utf8_stdio()
     p=argparse.ArgumentParser(prog='aiws',description='Local scoped knowledge and persistent tasks')
     p.add_argument('--workspace',default=os.environ.get('AIWS_WORKSPACE'))
     p.add_argument('--json',action='store_true',help='All output is structured JSON')

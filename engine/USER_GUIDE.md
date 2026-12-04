@@ -2,6 +2,13 @@
 
 以下 CLI 示例在 `aiws_core/` 下执行，默认操作同级 `Workspace/`。项目和任务编号以工具实际返回为准。还没有项目时，先运行 `./aiws project create --name '个人知识整理'`。
 
+Windows 从同一目录使用 `.\aiws.cmd`，例如 `.\aiws.cmd project list`。在 Windows PowerShell 5.1 中，带中文的 JSON 参数可通过 UTF-8 管道传入：
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+@{ query = '采购' } | ConvertTo-Json -Compress | .\aiws.cmd call list_projects --params -
+```
+
 ## 主动上下文与项目 Git
 
 在项目范围内运行 `./aiws call initialize_project_git --params '{"project_id":"PRJ-0001"}'` 启用项目独立版本库。框架源码仓库不承载业务文件；无远端也可使用。

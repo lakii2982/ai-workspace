@@ -1,13 +1,14 @@
 from __future__ import annotations
 import contextlib
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import unicodedata
+
+from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_utf8, replace_file
 
 class Error(Exception):
     def __init__(self, code, message):
@@ -29,10 +30,11 @@ def atomic(path, data):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(name, path)
-        d = os.open(path.parent, os.O_RDONLY)
-        try: os.fsync(d)
-        finally: os.close(d)
+        replace_file(name, path)
+        if os.name != 'nt':
+            d = os.open(path.parent, os.O_RDONLY)
+            try: os.fsync(d)
+            finally: os.close(d)
     finally:
         if os.path.exists(name): os.unlink(name)
 
@@ -41,7 +43,7 @@ def put_json(path, value):
 
 def load(path):
     try:
-        value = json.loads(Path(path).read_text())
+        value = json.loads(read_utf8(path))
     except (OSError, ValueError) as e:
         raise Error('INVALID_DATA', f'Cannot read {Path(path).name}: {type(e).__name__}') from e
     if not isinstance(value, dict) or value.get('schema_version') != 1:
@@ -57,13 +59,15 @@ class Workspace:
 
     def path(self, relative):
         p = Path(relative)
-        if p.is_absolute() or '..' in p.parts:
+        if p.anchor or '..' in p.parts:
             raise Error('OUT_OF_ROOT', 'Use a relative path without parent traversal')
         cursor = self.root
         for part in p.parts:
+            if invalid_windows_component(part):
+                raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
             cursor = cursor / part
-            if cursor.is_symlink():
-                raise Error('OUT_OF_ROOT', 'Symbolic links are not allowed in managed paths')
+            if is_path_alias(cursor):
+                raise Error('OUT_OF_ROOT', 'Links are not allowed in managed paths')
         resolved = (self.root / p).resolve()
         if not resolved.is_relative_to(self.root):
             raise Error('OUT_OF_ROOT', 'Path escapes workspace')
@@ -74,10 +78,11 @@ class Workspace:
         folder = self.path('.workspace/locks')
         folder.mkdir(parents=True, exist_ok=True)
         name = hashlib.sha256(key.encode()).hexdigest()
-        with open(folder / name, 'a') as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            try: yield
-            finally: fcntl.flock(f, fcntl.LOCK_UN)
+        with file_lock(folder / name):
+            yield
+
+    def path_lock_key(self, relative):
+        return 'file:' + os.path.normcase(self.path(relative).relative_to(self.root).as_posix())
 
     def init(self):
         for p in ['公司知识/公司档案','公司知识/产品与技术','公司知识/经营管理','公司知识/规章制度','公司知识/公司资质','专业知识/项目管理','专业知识/供应链管理','专业知识/招投标','专业知识/经营分析','专业知识/文档模板','项目','跨项目专题','待整理'] + ['.workspace/'+p for p in ['registry','index','jobs','locks','history','logs','backups']]:
@@ -142,10 +147,10 @@ class Workspace:
         with self.lock('projects'):
             projects = self.projects()
             if any(p['name']==name for p in projects):raise Error('CONFLICT','Project name exists')
-            target = self.path('项目/'+name)
-            if target.exists(): raise Error('CONFLICT','Project directory already exists')
+            if not invalid_windows_component(name) and self.path('项目/'+name).exists():
+                raise Error('CONFLICT','Project directory already exists')
             pid = 'PRJ-'+str(max([int(p['project_id'][4:]) for p in projects]+[0])+1).zfill(4)
-            target = self.path('项目/'+pid+'_'+name)
+            target = self.path('项目/'+pid+'_'+directory_label(name))
             if target.exists():raise Error('CONFLICT','Project directory already exists')
             target.mkdir()
             for sub in ['资料','工作','成果','记忆','记忆/条目']: (target/sub).mkdir()

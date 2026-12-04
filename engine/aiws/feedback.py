@@ -84,7 +84,7 @@ class Feedback:
         if client:
             lines.append(f'- 客户端: {client}')
         try:
-            schema = json.loads(self.w.path('.workspace/config.json').read_text()).get('schema_version')
+            schema = json.loads(self.w.path('.workspace/config.json').read_text(encoding='utf-8')).get('schema_version')
         except (OSError, ValueError):
             schema = None
         if isinstance(schema, int):
@@ -111,7 +111,7 @@ class Feedback:
         if shutil.which('gh') is None:
             return 'manual', '本机未安装 GitHub CLI，返回预填链接由用户点开提交。'
         try:
-            checked = subprocess.run(['gh', 'auth', 'status'], capture_output=True, text=True, timeout=15)
+            checked = subprocess.run(['gh', 'auth', 'status'], capture_output=True, encoding='utf-8', timeout=15)
         except (OSError, subprocess.SubprocessError):
             return 'manual', 'GitHub CLI 不可用，返回预填链接由用户点开提交。'
         if checked.returncode:
@@ -121,7 +121,7 @@ class Feedback:
     def submit_with_gh(self, repo, title, body):
         result = subprocess.run(
             ['gh', 'issue', 'create', '--repo', repo, '--title', title, '--body-file', '-'],
-            input=body, capture_output=True, text=True, timeout=90,
+            input=body, capture_output=True, encoding='utf-8', timeout=90,
             env={**os.environ, 'GH_PROMPT_DISABLED': '1', 'NO_COLOR': '1'},
         )
         if result.returncode:
@@ -145,7 +145,7 @@ class Feedback:
         folder = self.reports_dir()
         for path in sorted(folder.glob('ISS-*.json'), reverse=True)[:200]:
             try:
-                record = json.loads(path.read_text())
+                record = json.loads(path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 continue
             if record.get('fingerprint') == fingerprint and record.get('status') == 'submitted':

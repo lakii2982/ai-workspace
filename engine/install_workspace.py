@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tomllib
 
-from desktop_install import CLIENTS, codex_config, configure, config_json, detect, office_skills, save
+from desktop_install import (
+    CLIENTS, codex_config, configure, config_json, detect, launcher_command, launcher_entry, office_skills, path_guard, save,
+)
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -26,11 +28,16 @@ PREVIOUS_RULES = {
     '5c15bbe2d0d763e6706e0c5d0ab6c0717fefd1fcec3076b7e647c60565348e24',
     '441c79f9f7cbb9c2ea5acee97b5c4cbaa35820ccd2d53160afb084f5a091fbdc',
     'f7fe38b67f8f2133e25f9b9ab39ca8987e5f38aabd29742de9d23084f6874832',
+    '44848b50cf0403a4f9e0bb061ada4c5f9aaa08dff8c3d6a3e5c8cdf9180f345c',
 }
 
 
+def is_link(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
 def check_file(path: Path, content: str) -> None:
-    if path.is_symlink() or (path.exists() and (
+    if is_link(path) or (path.exists() and (
         not path.is_file() or path.read_text(encoding="utf-8") != content
     )):
         raise ValueError(f"Existing file differs: {path}. Choose a new workspace or resolve the conflict.")
@@ -38,13 +45,15 @@ def check_file(path: Path, content: str) -> None:
 
 def write_file(path: Path, content: str) -> None:
     try:
-        with path.open("x", encoding="utf-8") as file:
+        with path.open("x", encoding="utf-8", newline="\n") as file:
             file.write(content)
     except FileExistsError:
         check_file(path, content)
 
 
 def uses_working_legacy_launcher(existing, workspace: Path, **fields) -> bool:
+    if sys.platform == "win32":
+        return False
     legacy = workspace / "aiws"
     if existing != {"command": str(legacy), "args": ["--mcp"], **fields}:
         return False
@@ -71,10 +80,11 @@ ROOT_ENTRY_RULES = """# AI Workspace
 
 
 def client_config(workspace: Path, launcher: Path, agent: str):
-    server = {"command": str(launcher), "args": ["--mcp"], "env": {"AIWS_WORKSPACE": str(workspace)}}
+    server = launcher_entry(launcher, workspace)
     if agent == "codex":
         path = workspace / ".codex" / "config.toml"
-        old = tomllib.loads(path.read_text()).get("mcp_servers", {}).get("aiws") if path.exists() else None
+        path_guard(path)
+        old = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {}).get("aiws") if path.exists() else None
         legacy = {key: value for key, value in (old or {}).items()
                   if key not in {"tools", "required"}}
         config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace))
@@ -91,27 +101,38 @@ def client_config(workspace: Path, launcher: Path, agent: str):
         return directories
     elif agent == "claude":
         path = workspace / ".mcp.json"
-        existing = json.loads(path.read_text()).get("mcpServers", {}).get("aiws") if path.exists() else None
+        path_guard(path)
+        existing = json.loads(path.read_text(encoding="utf-8-sig")).get("mcpServers", {}).get("aiws") if path.exists() else None
         if not uses_working_legacy_launcher(existing, workspace, type="stdio"):
             config_json(path, {"type": "stdio", **server})
     return None
 
 
 async def check_mcp(launcher: Path, workspace: Path) -> None:
-    params = StdioServerParameters(
-        command=str(launcher), args=["--mcp"], env={"AIWS_WORKSPACE": str(workspace)},
-    )
+    params = StdioServerParameters(**launcher_entry(launcher, workspace))
     async with stdio_client(params) as (receive, send):
         async with ClientSession(receive, send) as session:
             await session.initialize()
             response = await session.call_tool("list_projects", {"limit": 1})
-    if response.isError:
-        raise ValueError("MCP list_projects returned a tool error.")
+    require_mcp_probe_success(response)
+
+
+def require_mcp_probe_success(response) -> None:
     result = response.structuredContent
-    if result is None and response.content and response.content[0].type == "text":
-        result = json.loads(response.content[0].text)
-    if not isinstance(result, dict) or result.get("ok") is not True:
-        raise ValueError("MCP list_projects did not return a successful result.")
+    text = next((block.text.strip() for block in response.content if block.type == "text"), "")
+    if result is None and text:
+        try:
+            result = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+    if not response.isError and isinstance(result, dict) and result.get("ok") is True:
+        return
+    error = result.get("error") if isinstance(result, dict) else None
+    detail = ""
+    if isinstance(error, dict):
+        detail = ": ".join(str(error[key]) for key in ("code", "message") if error.get(key))
+    detail = detail or text or "missing success result"
+    raise ValueError(f"MCP list_projects failed: {detail[:1000]}")
 
 
 def install(workspace: Path, agent: str) -> None:
@@ -119,15 +140,15 @@ def install(workspace: Path, agent: str) -> None:
     if workspace == source or source in workspace.parents or workspace in source.parents:
         raise ValueError("Choose a workspace directory separate from the source checkout.")
 
-    launcher = source / "aiws"
+    launcher = source / ("aiws.cmd" if sys.platform == "win32" else "aiws")
     state = workspace / ".workspace"
     marker = state / "config.json"
-    initialized = not state.is_symlink() and not marker.is_symlink() and marker.is_file()
+    initialized = not is_link(state) and not is_link(marker) and marker.is_file()
     if workspace.exists() and (not workspace.is_dir() or (any(workspace.iterdir()) and not initialized)):
         raise ValueError("Choose a new or empty workspace directory.")
 
     legacy = workspace.parent / "aiws_core"
-    if initialized and legacy != source and (legacy / "aiws").is_file():
+    if sys.platform != "win32" and initialized and legacy != source and (legacy / "aiws").is_file():
         from upgrade import adopt_legacy
         if adopt_legacy(legacy, workspace):
             launcher = legacy / "aiws"
@@ -138,15 +159,16 @@ def install(workspace: Path, agent: str) -> None:
     ]
     if "claude" in agent.split(","):
         documents.append((workspace / "CLAUDE.md", "@AGENTS.md\n"))
-    for path, content in documents:
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+    for path, _ in documents:
+        if is_link(path) or (path.exists() and not path.is_file()):
             raise ValueError(f"Refusing to write workspace document: {path}")
 
     clients = agent.split(",")
     if any(client not in (*CLIENTS, "claude", "cli") for client in clients):
         raise ValueError("Unknown desktop client")
     env = {**os.environ, "AIWS_WORKSPACE": str(workspace)}
-    subprocess.run([str(launcher), "init"], check=True, stdout=subprocess.DEVNULL, env=env)
+    command = launcher_command(launcher)
+    subprocess.run([*command, "init"], check=True, stdout=subprocess.DEVNULL, env=env)
     custom_rules = []
     for path, content in documents:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +177,7 @@ def install(workspace: Path, agent: str) -> None:
         elif path.read_text(encoding="utf-8") == content:
             continue
         elif path.name == "AGENTS.md":
-            if hashlib.sha256(path.read_bytes()).hexdigest() in PREVIOUS_RULES:
+            if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() in PREVIOUS_RULES:
                 save(path, content.encode("utf-8"))
             else:
                 # Customized rules are kept, but keeping them silently hides
@@ -166,7 +188,7 @@ def install(workspace: Path, agent: str) -> None:
         for name, text in office_skills(source).items():
             save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"))
 
-    response = subprocess.check_output([str(launcher), "doctor"], text=True, env=env)
+    response = subprocess.check_output([*command, "doctor"], encoding="utf-8", env=env)
     health = json.loads(response)
     if health.get("result", {}).get("healthy") is not True:
         raise ValueError(f"Workspace doctor failed: {response.strip()}")
@@ -199,7 +221,9 @@ def install(workspace: Path, agent: str) -> None:
              "action": f"工作区规则是自定义版本，未自动更新；条目记忆（save_memory_note）等新能力要合并新规则后"
                        f"才会被 Agent 使用。对照 {default_rules} 合并新约定，或备份后删除该文件重新安装。"}
             for path in custom_rules]
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    # Windows PowerShell 5.1 can transcode native output through its console code page.
+    escaped = sys.platform == "win32" and not sys.stdout.isatty()
+    print(json.dumps(report, ensure_ascii=escaped, indent=2))
     if blocked:
         raise SystemExit(1)
 

@@ -100,6 +100,9 @@ class GitStore:
             nested = self._nested_repositories()
             with tempfile.TemporaryDirectory(dir=self.root / '.git', prefix='aiws-index-') as folder:
                 env = {'GIT_INDEX_FILE': str(Path(folder) / 'index')}
+                # Preserve worktree line endings in observations. Leave explicit
+                # attributes and the user's own staging configuration in force.
+                add = ('-c', 'core.autocrlf=false', 'add')
                 if info['head']:
                     self._git('read-tree', info['head'], env=env)
                 else:
@@ -108,7 +111,7 @@ class GitStore:
                 # explicitly mentioning it as a pathspec makes git add fail.
                 excludes = [':(literal,exclude)' + path for path in nested
                             if self._git('check-ignore', '--quiet', '--', path, check=False).returncode != 0]
-                self._git('add', '-A', '--', '.', *excludes, env=env)
+                self._git(*add, '-A', '--', '.', *excludes, env=env)
                 indexed = [os.fsdecode(p) for p in self._git('ls-files', '-z', env=env).stdout.split(b'\0') if p]
                 excluded = [p for p in indexed if any(p == n or p.startswith(n + '/') for n in nested)]
                 for start in range(0, len(excluded), 256):
@@ -119,7 +122,7 @@ class GitStore:
                 tracked = [path for path in tracked if (self.root / path).is_file()
                            and not any(path == n or path.startswith(n + '/') for n in nested)]
                 for start in range(0, len(tracked), 256):
-                    self._git('add', '-f', '--', *tracked[start:start+256], env=env)
+                    self._git(*add, '-f', '--', *tracked[start:start+256], env=env)
                 tree = self._git('write-tree', env=env).stdout.decode().strip()
             old = self._git('rev-parse', '--verify', 'refs/aiws/observations/latest', check=False)
             previous = old.stdout.decode().strip() if old.returncode == 0 else None

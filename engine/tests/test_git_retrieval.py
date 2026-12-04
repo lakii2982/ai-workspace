@@ -84,6 +84,43 @@ def test_literal_root_and_publication_status(tmp_path):
         assert db.execute('SELECT count(*) FROM sources WHERE project_id=?',(b['project_id'],)).fetchone()[0]
 
 
+@pytest.mark.parametrize('use_git', [False, True])
+def test_publication_approval_follows_only_case_aliases_with_approved_bytes(tmp_path, use_git):
+    from aiws.jobs import Jobs, Artifacts
+
+    w = Workspace(tmp_path)
+    w.init()
+    project = w.project_create('资料')
+    scope = {'include_company': False, 'include_professional': False, 'project_ids': [project['project_id']], 'topic_ids': []}
+    job = Jobs(w).create('publish', 'verify', scope)
+    target = project['path'] + '/成果/Report.md'
+    content = b'approved publication\r\nsecond line\r\n'
+    Artifacts(w).save(job['job_id'], target, content, confirm=True)
+    if use_git:
+        git = GitStore(w, project['project_id'])
+        git.initialize()
+        git._git('config', 'core.autocrlf', 'true')
+
+    original = w.path(target)
+    renamed = original.with_name('report.md')
+    case_alias = renamed.exists() and original.samefile(renamed)
+    if case_alias:
+        temporary = original.with_name('case-rename.md')
+        original.rename(temporary)
+        temporary.rename(renamed)
+    else:
+        renamed.write_bytes(content)
+
+    retrieval = Retrieval(w)
+    matches = {hit['source_path'].rsplit('/', 1)[-1]: hit['source_status']
+               for hit in retrieval.search('publication', scope)['matches']}
+    assert matches == ({'report.md': 'approved'} if case_alias else {'Report.md': 'approved', 'report.md': 'original'})
+
+    renamed.write_bytes(b'edited publication')
+    hits = retrieval.search('edited', scope)['matches']
+    assert [hit['source_status'] for hit in hits] == ['original']
+
+
 @pytest.mark.parametrize('extension',['xlsx','pdf'])
 def test_binary_document_old_and_new_versions(tmp_path,extension):
     w,p,g,scope=setup(tmp_path)
