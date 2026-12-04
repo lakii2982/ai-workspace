@@ -1,3 +1,5 @@
+import tarfile
+
 from aiws.core import Workspace, Error
 from aiws.service import Service
 from aiws.jobs import Jobs
@@ -42,3 +44,28 @@ def test_restore_preserves_and_reports_preexisting_stale_reference(tmp_path):
     assert not result['health']['healthy']
     assert result['health']['preexisting_changed_artifacts']==[relative]
     assert (tmp_path/'restored'/relative).read_text()=='externally changed before backup'
+
+
+def test_restore_preserves_artifact_integrity_after_a_case_only_rename(tmp_path):
+    w = Workspace(tmp_path / 'original')
+    w.init()
+    p = w.project_create('采购')
+    scope = dict(include_company=False, include_professional=False, project_ids=[p['project_id']], topic_ids=[])
+    job = Jobs(w).create('汇总报价', '持久化原稿', scope)
+    relative = p['path'] + '/工作/' + job['job_id'] + '/Draft.txt'
+    Service(w.root).call('save_artifact', dict(jid=job['job_id'], relative=relative, content='报价'))
+    original = w.path(relative)
+    renamed = original.rename(original.with_name('temporary.txt')).rename(original.with_name('draft.txt'))
+    changed = [] if original.is_file() else [relative]
+    assert Maintenance(w).doctor()['changed_artifacts'] == changed
+    backup = Maintenance(w).backup()
+    with tarfile.open(backup['path'], 'r:gz') as archive:
+        assert renamed.relative_to(w.root).as_posix() in archive.getnames()
+        assert relative not in archive.getnames()
+
+    destination = tmp_path / 'restored'
+    restored = Maintenance(w).restore(backup['path'], destination)
+    assert restored['health']['restored_fidelity']
+    assert restored['health']['healthy'] == (not changed)
+    assert restored['health']['preexisting_changed_artifacts'] == changed
+    assert Maintenance(Workspace(destination)).doctor()['changed_artifacts'] == changed

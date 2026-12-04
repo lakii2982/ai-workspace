@@ -83,17 +83,24 @@ class Maintenance:
                     with tar.extractfile(m) as src,p.open('wb') as out:shutil.copyfileobj(src,out)
                 for rel,sha in manifest['files'].items():
                     if digest(staging/rel)!=sha:raise Error('INVALID_DATA','Backup hash mismatch')
+                baseline=set()
+                for job_path in staging.glob('.workspace/jobs/JOB-*/job.json'):
+                    archived_job=load(job_path)
+                    for artifact in archived_job['artifacts']:
+                        relative=artifact['path']
+                        archived_hash=manifest['files'].get(relative)
+                        if archived_hash is None:
+                            # The filesystem may resolve a different spelling to
+                            # the same archived file, including on case-insensitive APFS.
+                            original=w.path(relative)
+                            if original.is_file():archived_hash=digest(original)
+                        if archived_hash!=artifact['hash']:baseline.add(relative)
                 remote_config=staging/'.workspace/feishu.json'
                 if remote_config.exists():
                     from .core import put_json
                     config=load(remote_config);config.update(mode='staging',authority='local',restored_snapshot=True)
                     put_json(remote_config,config)
                 w.init();index=Retrieval(w).update();health=Maintenance(w).doctor()
-                baseline=set()
-                for job_path in staging.glob('.workspace/jobs/JOB-*/job.json'):
-                    archived_job=load(job_path)
-                    for artifact in archived_job['artifacts']:
-                        if manifest['files'].get(artifact['path'])!=artifact['hash']:baseline.add(artifact['path'])
                 if health['sqlite']!='ok' or set(health['changed_artifacts'])!=baseline:raise Error('INVALID_DATA','Restore introduced integrity differences')
                 health['preexisting_changed_artifacts']=sorted(baseline)
                 health['restored_fidelity']=True

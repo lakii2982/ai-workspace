@@ -31,7 +31,7 @@ async def probe_registration(workspace, project_id):
                 value = response.structuredContent or json.loads(response.content[0].text)
                 assert value['ok'], value
                 if tool == 'verify_desktop_binding':
-                    assert Path(value['result']['workspace']) == workspace
+                    assert workspace.samefile(value['result']['workspace']), value
                 else:
                     assert [item['project_id'] for item in value['result']['items']] == [project_id]
 

@@ -114,13 +114,25 @@ async def check_mcp(launcher: Path, workspace: Path) -> None:
         async with ClientSession(receive, send) as session:
             await session.initialize()
             response = await session.call_tool("list_projects", {"limit": 1})
-    if response.isError:
-        raise ValueError("MCP list_projects returned a tool error.")
+    require_mcp_probe_success(response)
+
+
+def require_mcp_probe_success(response) -> None:
     result = response.structuredContent
-    if result is None and response.content and response.content[0].type == "text":
-        result = json.loads(response.content[0].text)
-    if not isinstance(result, dict) or result.get("ok") is not True:
-        raise ValueError("MCP list_projects did not return a successful result.")
+    text = next((block.text.strip() for block in response.content if block.type == "text"), "")
+    if result is None and text:
+        try:
+            result = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+    if not response.isError and isinstance(result, dict) and result.get("ok") is True:
+        return
+    error = result.get("error") if isinstance(result, dict) else None
+    detail = ""
+    if isinstance(error, dict):
+        detail = ": ".join(str(error[key]) for key in ("code", "message") if error.get(key))
+    detail = detail or text or "missing success result"
+    raise ValueError(f"MCP list_projects failed: {detail[:1000]}")
 
 
 def install(workspace: Path, agent: str) -> None:

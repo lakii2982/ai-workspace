@@ -38,6 +38,47 @@ def test_git_snapshot_mixed_changes(tmp_path):
     assert any(x['type']=='D' for x in s.observe(c['commit'])['changes'])
 
 
+@pytest.mark.parametrize('safecrlf', ['false', 'true'])
+def test_snapshot_retains_worktree_crlf_with_user_autocrlf(tmp_path, safecrlf):
+    workspace = Workspace(tmp_path)
+    workspace.init()
+    project = workspace.project_create('资料')
+    store = GitStore(workspace, project['project_id'])
+    store.initialize()
+    root = store.root
+
+    git(root, 'config', '--local', 'core.autocrlf', 'true')
+    git(root, 'config', '--local', 'core.safecrlf', safecrlf)
+    report = '成果/报告.md'
+    ignored = '资料/计划.tmp'
+    added = '资料/待审.md'
+    (root / report).write_bytes(b'approved\r\n')
+    git(root, 'add', '--', report)
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'baseline')
+    head = git(root, 'rev-parse', 'HEAD')
+    assert git(root, 'show', 'HEAD:' + report) == b'approved\n'
+
+    (root / ignored).write_bytes(b'staged\r\n')
+    git(root, 'add', '--', ignored)
+    (root / '.gitignore').write_bytes(b'*.tmp\r\n')
+    expected = {report: b'approved\r\n', ignored: b'disk\r\n', added: b'new\r\n'}
+    for path, content in expected.items():
+        (root / path).write_bytes(content)
+    index = (root / '.git/index').read_bytes()
+    config = (root / '.git/config').read_bytes()
+
+    snapshot = store.observe()
+    for path, content in expected.items():
+        assert store.read_version(snapshot['commit'], path) == content
+    assert git(root, 'rev-parse', 'HEAD') == head
+    assert (root / '.git/index').read_bytes() == index
+    assert (root / '.git/config').read_bytes() == config
+    assert git(root, 'show', ':' + ignored) == b'staged\n'
+
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'user commit')
+    assert git(root, 'show', 'HEAD:' + ignored) == b'staged\n'
+
+
 def test_unborn_ignored_and_external_commits(tmp_path):
     w = Workspace(tmp_path); w.init(); p = w.project_create('初次')
     s = GitStore(w,p['project_id']); s.initialize(); root=s.root

@@ -214,7 +214,9 @@ class Retrieval:
             record=load(event)
             if (record.get('phase')=='committed' and record.get('confirmed')
                     and record['path'].startswith(root+'/')):
-                approvals.setdefault(record['path'],set()).add(record['new_hash'])
+                approved_path = record['path']
+                by_path = approvals.setdefault(approved_path.casefold(), {})
+                by_path.setdefault(approved_path, set()).add(record['new_hash'])
 
         seen=set(); replacements=[]; status_updates=[]; failures=[]; changed=0
         signatures = []
@@ -232,6 +234,16 @@ class Retrieval:
             try:
                 path=self.w.path(rel)
                 kind,project_id,status=self.w.classify(rel)
+                approved_versions = set()
+                for approved_path, hashes in approvals.get(rel.casefold(), {}).items():
+                    if approved_path != rel:
+                        # Case folding finds possible aliases. The filesystem decides identity.
+                        try:
+                            if not path.samefile(self.w.path(approved_path)):
+                                continue
+                        except (OSError, Error):
+                            continue
+                    approved_versions.update(hashes)
                 content=None
                 if local is None:
                     stat = path.stat()
@@ -246,11 +258,11 @@ class Retrieval:
                         version = hashlib.sha256(content).hexdigest()
                         if not before or before['signature'] != signature:
                             signatures.append((root, rel, signature))
-                    if version in approvals.get(rel, ()):
+                    if version in approved_versions:
                         status = 'approved'
-                elif rel in approvals:
+                elif approved_versions:
                     content = git.read_version(observation['commit'], local)
-                    if hashlib.sha256(content).hexdigest() in approvals[rel]:
+                    if hashlib.sha256(content).hexdigest() in approved_versions:
                         status = 'approved'
                 if before and before['version']==version:
                     if before['error'] is None:

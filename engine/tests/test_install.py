@@ -7,7 +7,10 @@ import subprocess
 import sys
 import tomllib
 
-from install_workspace import PREVIOUS_RULES
+from mcp.types import CallToolResult, TextContent
+import pytest
+
+from install_workspace import PREVIOUS_RULES, require_mcp_probe_success
 
 
 def make_posix_installation(checkout, core, env):
@@ -161,3 +164,18 @@ def test_known_workspace_rules_version_is_eligible_for_upgrade():
     assert "441c79f9f7cbb9c2ea5acee97b5c4cbaa35820ccd2d53160afb084f5a091fbdc" in PREVIOUS_RULES
     assert "f7fe38b67f8f2133e25f9b9ab39ca8987e5f38aabd29742de9d23084f6874832" in PREVIOUS_RULES
     assert "44848b50cf0403a4f9e0bb061ada4c5f9aaa08dff8c3d6a3e5c8cdf9180f345c" in PREVIOUS_RULES
+
+
+def test_mcp_probe_preserves_core_error_details():
+    failure = {"ok": False, "error": {"code": "ENTRY_UNAVAILABLE", "message": "Warm core worker stopped"}}
+    text = TextContent(type="text", text=json.dumps(failure))
+    for response in (
+        CallToolResult(content=[], structuredContent=failure),
+        CallToolResult(content=[text], isError=True),
+    ):
+        with pytest.raises(ValueError, match="MCP list_projects failed: ENTRY_UNAVAILABLE: Warm core worker stopped"):
+            require_mcp_probe_success(response)
+
+    response = CallToolResult(content=[TextContent(type="text", text="Connection closed")], isError=True)
+    with pytest.raises(ValueError, match="MCP list_projects failed: Connection closed"):
+        require_mcp_probe_success(response)
