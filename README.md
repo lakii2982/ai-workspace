@@ -2,13 +2,15 @@
 
 在 Codex 对话里做项目。告诉它要做什么，收到能打开的稿件；下次开新对话，说出项目和工作就能接着改。项目资料和版本保存在你的工作空间。
 
+AI WorkSpace **原生支持 Windows**，也支持 macOS 和 Linux。Windows 用户无需安装 WSL，解压后双击 `engine\setup-desktop.cmd`，即可选择工作空间和桌面客户端。[下载主分支 ZIP](https://github.com/lakii2982/ai-workspace/archive/refs/heads/main.zip)
+
 ## 把链接交给你的 Agent
 
 在能操作本机终端的 Agent 中，发送这一句话：
 
 > https://github.com/lakii2982/ai-workspace 帮我安装 AI WorkSpace。请读取仓库的初始化指南，直接在本机执行并验证，完成后带我开始第一个项目。
 
-Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证 CLI 和 MCP。默认安装在 `~/AI WorkSpace/`，也可以指定其他安装根目录。支持原生 Windows、macOS 和 Linux，本地模式无需飞书账号。
+Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证 CLI 和 MCP。默认安装在 `~/AI WorkSpace/`，也可以指定其他安装根目录。本地模式无需飞书账号。
 
 | 安装根目录内 | 用途 |
 |---|---|
