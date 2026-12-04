@@ -31,7 +31,21 @@ if os.name == 'nt':
     move_file = kernel32.MoveFileExW
     move_file.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
     move_file.restype = wintypes.BOOL
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
 
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_READ = 0x0001
+    FILE_SHARE_WRITE = 0x0002
+    FILE_SHARE_DELETE = 0x0004
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x0080
     LOCKFILE_EXCLUSIVE_LOCK = 0x0002
     MOVEFILE_REPLACE_EXISTING = 0x0001
     MOVEFILE_WRITE_THROUGH = 0x0008
@@ -78,6 +92,26 @@ def replace_file(source, target):
         if error not in WINDOWS_REPLACE_RETRY or time.monotonic() >= deadline:
             raise ctypes.WinError(error)
         time.sleep(0.01)
+
+
+def read_utf8(path):
+    """Read an atomically replaced file without denying a rename on Windows."""
+    if os.name != 'nt':
+        return Path(path).read_text(encoding='utf-8')
+
+    share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    handle = create_file(os.fspath(path), GENERIC_READ, share, None,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
+    if handle == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        close_handle(handle)
+        raise
+    # The descriptor now owns the Windows handle.
+    with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+        return stream.read()
 
 
 def is_path_alias(path):

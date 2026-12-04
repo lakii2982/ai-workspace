@@ -207,6 +207,29 @@ def test_windows_managed_paths_and_artifact_identity(tmp_path):
         assert exc.value.code == 'OUT_OF_ROOT'
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Windows file sharing semantics')
+def test_job_read_can_open_a_file_held_for_a_rename(tmp_path):
+    import win32con
+    import win32file
+
+    workspace = Workspace(tmp_path)
+    workspace.init()
+    project = workspace.project_create('采购')
+    scope = dict(project_ids=[project['project_id']], include_company=False,
+                 include_professional=False, topic_ids=[])
+    jobs = Jobs(workspace)
+    job = jobs.create('确认报价', '读取中文任务', scope)
+    path = jobs.file(job['job_id'])
+    # MoveFileEx can have a DELETE handle open after changing the name.
+    # Win32 will deny a new reader which does not share that access.
+    sharing = win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE
+    handle = win32file.CreateFile(str(path), win32con.DELETE, sharing, None, win32con.OPEN_EXISTING, 0, None)
+    try:
+        assert jobs.get(job['job_id'])['title'] == '确认报价'
+    finally:
+        handle.Close()
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='Windows npm command shims')
 def test_feishu_resolves_the_native_binary_behind_an_npm_shim(tmp_path, monkeypatch):
     import shutil

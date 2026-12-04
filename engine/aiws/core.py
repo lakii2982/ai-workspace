@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, replace_file
+from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_utf8, replace_file
 
 class Error(Exception):
     def __init__(self, code, message):
@@ -43,7 +43,7 @@ def put_json(path, value):
 
 def load(path):
     try:
-        value = json.loads(Path(path).read_text(encoding='utf-8'))
+        value = json.loads(read_utf8(path))
     except (OSError, ValueError) as e:
         raise Error('INVALID_DATA', f'Cannot read {Path(path).name}: {type(e).__name__}') from e
     if not isinstance(value, dict) or value.get('schema_version') != 1:
