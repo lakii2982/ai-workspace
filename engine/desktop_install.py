@@ -1,7 +1,9 @@
 """Per-client setup. Only write selected, workspace-bound registrations."""
 import asyncio
+import base64
 import io
 import json
+import os
 import plistlib
 import re
 import shlex
@@ -14,6 +16,7 @@ from pathlib import Path
 
 from aiws.core import atomic
 
+WINDOWS = os.name == 'nt'
 CLIENTS = ('codex', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
 BUNDLES = {'com.openai.codex': 'codex', 'com.anthropic.claudefordesktop': 'claude-desktop',
            'com.tencent.workbuddy.mac': 'workbuddy', 'com.deepseek.dsh': 'dsh'}
@@ -47,15 +50,33 @@ def detect():
     return found
 
 
+def launcher_command(launcher):
+    if WINDOWS:
+        engine = launcher.parent / 'engine'
+        return [str(engine / '.venv' / 'Scripts' / 'python.exe'), '-X', 'utf8', str(engine / 'upgrade.py')]
+    return [str(launcher)]
+
+
+def launcher_entry(launcher, workspace):
+    command, *args = launcher_command(launcher)
+    return {'command': command, 'args': [*args, '--mcp'], 'env': {'AIWS_WORKSPACE': str(workspace)}}
+
+
+def path_guard(path):
+    for parent in (path, *path.parents):
+        if parent != Path('/tmp') and (parent.is_symlink() or getattr(parent, 'is_junction', lambda: False)()):
+            raise ValueError(f'Choose a regular configuration path: {path}')
+
+
 def save(path, data):
-    if path.is_symlink() or any(p.is_symlink() for p in path.parents if p != Path('/tmp')):
-        raise ValueError(f'Choose a regular configuration path: {path}')
+    path_guard(path)
     if not path.exists() or path.read_bytes() != data:
         atomic(path, data)
 
 
 def config_json(path, entry):
-    config = json.loads(path.read_text()) if path.exists() else {}
+    path_guard(path)
+    config = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     servers = config.setdefault('mcpServers', {})
     existing = servers.get('aiws', {})
     if any(k in existing and existing[k] != value for k, value in entry.items()):
@@ -69,13 +90,14 @@ def encoded(value):
 
 
 def codex_config(path, entry, legacy=False, tool_defaults=None):
-    original = path.read_text() if path.exists() else ''
+    path_guard(path)
+    original = path.read_text(encoding='utf-8') if path.exists() else ''
     config = tomllib.loads(original).get('mcp_servers', {})
     existing = config.get('aiws')
     extra = []
     if existing is None:
         extra += ['[mcp_servers.aiws]', 'command = ' + json.dumps(entry['command'], ensure_ascii=False),
-                  'args = ["--mcp"]', 'required = true', 'env = { AIWS_WORKSPACE = ' +
+                  'args = ' + json.dumps(entry['args'], ensure_ascii=False), 'required = true', 'env = { AIWS_WORKSPACE = ' +
                   json.dumps(entry['env']['AIWS_WORKSPACE'], ensure_ascii=False) + ' }']
     elif not legacy and (existing.get('command') != entry['command'] or
                          existing.get('args') != entry['args'] or
@@ -105,9 +127,16 @@ def codex_config(path, entry, legacy=False, tool_defaults=None):
     return config
 
 
+def shell_command(argv):
+    if WINDOWS:
+        return '& ' + ' '.join("'" + str(arg).replace("'", "''") + "'" for arg in argv)
+    return shlex.join(map(str, argv))
+
+
 def office_skills(source):
     """Render the bundled office skills with this installation's Python."""
-    python = shlex.quote(str(Path(source) / 'engine/.venv/bin/python'))
+    runtime = Path(source) / 'engine' / '.venv'
+    python = shell_command([runtime / ('Scripts/python.exe' if WINDOWS else 'bin/python')])
     folder = Path(__file__).resolve().parent / 'skills'
     return {f'aiws-{name}': (folder / name / 'SKILL.md').read_text(encoding='utf-8').replace('{{PYTHON}}', python)
             for name in ('docx', 'xlsx')}
@@ -123,11 +152,44 @@ def archive(path, files):
     save(path, buffer.getvalue())
 
 
+def claude_bundle(path, entry):
+    manifest = dict(manifest_version='0.3', name='aiws', version='0.1.0', description='本地工作空间',
+                    author={'name': 'AI WorkSpace'})
+    if WINDOWS:
+        main = 'server/launch.cjs'
+        manifest['compatibility'] = {'platforms': ['win32']}
+        manifest['server'] = dict(type='node', entry_point=main,
+                                  mcp_config={'command': 'node', 'args': ['${__dirname}/' + main]})
+        launcher = (Path(__file__).parent / 'adapters/claude-mcp.cjs').read_bytes()
+        files = {main: launcher, 'server/binding.json': encoded(entry)}
+    else:
+        main = 'server/launch'
+        manifest['server'] = dict(type='binary', entry_point=main,
+                                  mcp_config={'command': '${__dirname}/' + main})
+        script = ('#!/bin/sh\nexport AIWS_WORKSPACE=' + shlex.quote(entry['env']['AIWS_WORKSPACE'])
+                  + '\nexec ' + shell_command([entry['command'], *entry['args']]) + '\n')
+        files = {main: script}
+    archive(path, {'manifest.json': encoded(manifest), **files})
+
+
+def install_dsh(executable, directory):
+    command = [executable, 'plugin', '--profile', 'desktop', 'add', 'link:' + str(directory)]
+    options = {}
+    if WINDOWS and Path(executable).suffix.lower() in ('.bat', '.cmd'):
+        # Desktop ships a .cmd shim. A relative link isolates the workspace
+        # path from batch parsing; DSH resolves it against its caller's cwd.
+        script = "& $env:AIWS_DSH_COMMAND plugin --profile desktop add link:.; exit $LASTEXITCODE"
+        encoded_script = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+        command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded_script]
+        options = {'cwd': directory, 'env': {**os.environ, 'AIWS_DSH_COMMAND': executable}}
+    return subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace', **options)
+
+
 def configure(client, workspace, launcher, *, activate=False, source=None):
-    entry = {'command': str(launcher), 'args': ['--mcp'], 'env': {'AIWS_WORKSPACE': str(workspace)}}
+    entry = launcher_entry(launcher, workspace)
     directory = workspace / '.workspace' / 'desktop' / client
     core = source or launcher.parent
-    rules = (core / 'engine/workspace_rules.md').read_text()
+    rules = (core / 'engine/workspace_rules.md').read_text(encoding='utf-8')
     skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、保存成果和复用工作场景。\n---\n\n' + rules
     office = office_skills(core)
     result = dict(client=client, status='awaiting_host_verification')
@@ -140,7 +202,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         for name, text in office.items():
             save(plugin / 'skills' / name / 'SKILL.md', text.encode())
         catalog = workspace / '.agents/plugins/marketplace.json'
-        market = json.loads(catalog.read_text()) if catalog.exists() else {'name': 'workspace', 'plugins': []}
+        market = json.loads(catalog.read_text(encoding='utf-8')) if catalog.exists() else {'name': 'workspace', 'plugins': []}
         source = {'source': 'local', 'path': './plugins/aiws'}
         existing = next((p for p in market['plugins'] if p['name'] == 'aiws'), None)
         if existing and existing.get('source') != source:
@@ -152,7 +214,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         root = workspace.parent
         if workspace == launcher.parent.parent / 'Workspace':
             root_catalog = root / '.agents/plugins/marketplace.json'
-            root_market = (json.loads(root_catalog.read_text()) if root_catalog.exists()
+            root_market = (json.loads(root_catalog.read_text(encoding='utf-8')) if root_catalog.exists()
                            else {'name': 'workspace-root', 'plugins': []})
             root_source = {'source': 'local', 'path': './Workspace/plugins/aiws'}
             root_existing = next((p for p in root_market['plugins'] if p['name'] == 'aiws'), None)
@@ -174,18 +236,21 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
                       action='在 WorkBuddy 自定义连接器中确认 AIWS')
     elif client == 'claude-desktop':
         path = directory / 'AIWS.mcpb'
-        manifest = dict(manifest_version='0.3', name='aiws', version='0.1.0', description='本地工作空间',
-                        author={'name': 'AI WorkSpace'}, server=dict(type='binary', entry_point='server/launch',
-                        mcp_config={'command': '${__dirname}/server/launch'}))
-        script = '#!/bin/sh\nexport AIWS_WORKSPACE=' + shlex.quote(str(workspace)) + '\nexec ' + shlex.quote(str(launcher)) + ' --mcp\n'
-        archive(path, {'manifest.json': encoded(manifest), 'server/launch': script})
+        claude_bundle(path, entry)
         result.update(package=str(path), action='在 Claude Desktop 打开扩展并确认安装')
         if activate and sys.platform == 'darwin':
             subprocess.run(['open', '-b', 'com.anthropic.claudefordesktop', str(path)], check=True)
+        elif activate and WINDOWS:
+            try:
+                os.startfile(path)
+            except OSError:
+                # The extension remains available for import in the app.
+                pass
     elif client == 'doubao':
         path = directory / 'AIWS-skill.zip'
-        command = shlex.join([str(launcher), '--workspace', str(workspace)])
-        files = {'aiws/SKILL.md': skill + '\n本机执行前缀：' + command + '\n使用 call 操作名 --params 参数。\n'}
+        command = shell_command([*launcher_command(launcher), '--workspace', workspace])
+        shell = 'PowerShell 执行前缀' if WINDOWS else '本机执行前缀'
+        files = {'aiws/SKILL.md': skill + '\n' + shell + '：' + command + '\n使用 call 操作名 --params 参数。\n'}
         files.update({name + '/SKILL.md': text for name, text in office.items()})
         archive(path, files)
         result.update(package=str(path), action='豆包工作 → 技能 → 上传技能，选择本 ZIP')
@@ -199,14 +264,16 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
              'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}))
         save(directory / 'index.mjs', (Path(__file__).parent / 'adapters/dsh.mjs').read_bytes())
         save(directory / 'cordis.patch.yml', b'- insert:\n    - id: aiws-desktop\n      name: "@local/aiws-desktop"\n')
-        save(directory / 'binding.json', encoded(dict(command=str(launcher), workspace=str(workspace),
+        command, *args = launcher_command(launcher)
+        save(directory / 'binding.json', encoded(dict(command=command, args=args, workspace=str(workspace),
              tools=[t.model_dump(mode='json', include={'name','description','inputSchema'}) for t in catalog if t.name not in ('upgrade_core', 'verify_desktop_binding')])))
         command = ['dsh', 'plugin', '--profile', 'desktop', 'add', 'link:' + str(directory)]
         result.update(package=str(directory), install_command=command)
         if activate:
-            if not shutil.which('dsh'):
+            executable = shutil.which('dsh')
+            if not executable:
                 raise ValueError('DeepSeek Harness desktop command is unavailable')
-            install = subprocess.run(command, capture_output=True, text=True)
+            install = install_dsh(executable, directory)
             if install.returncode:
                 detail = (install.stderr or install.stdout).strip().splitlines()
                 result.update(status='blocked', detail=detail[-1] if detail else 'DSH plugin installation failed',

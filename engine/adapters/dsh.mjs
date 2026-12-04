@@ -17,9 +17,14 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, execution) {
-        const { stdout } = await run(settings.command,
-          ['--workspace', settings.workspace, 'call', tool.name, '--params', JSON.stringify(args)],
-          { signal: execution.signal, maxBuffer: 8 * 1024 * 1024 })
+        const child = run(settings.command,
+          [...(settings.args || []), '--workspace', settings.workspace, 'call', tool.name, '--params', '-'],
+          { signal: execution.signal, maxBuffer: 8 * 1024 * 1024, windowsHide: true })
+        // execFile reports process failures on its promise, including an
+        // early exit that closes stdin before a complete write.
+        child.child.stdin.on('error', () => {})
+        child.child.stdin.end(JSON.stringify(args))
+        const { stdout } = await child
         return stdout.trim()
       },
     })

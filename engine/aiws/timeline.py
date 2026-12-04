@@ -64,7 +64,7 @@ class Timeline:
         chunk = (marker + '\n<!-- aiws-memory:' + encoded + ' -->\n'
                  + body + '<!-- /aiws-event -->\n')
         with self.w.lock('file:' + relative):
-            old = path.read_text() if path.exists() else '# Project timeline\n'
+            old = path.read_text(encoding='utf-8') if path.exists() else '# Project timeline\n'
             if f'<!-- event:{event_id} ' in old:
                 if chunk.strip() not in old:
                     raise Error('CONFLICT', 'Event ID already recorded with different content; use a new event ID')
@@ -165,7 +165,7 @@ class Timeline:
         _, path = self._path(project_id)
         if not path.exists():
             return 0
-        text = path.read_text()
+        text = path.read_text(encoding='utf-8')
         return max(0, len(re.findall(r'<!-- event:', text)) - len(BLOCK.findall(text)))
 
     def list_memory(self, project_id, query='', categories=None, view='current', limit=20, offset=0):

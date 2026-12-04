@@ -66,7 +66,7 @@ job.json schema_version=1：job_id/title/goal/status/last_agent/updated_at 为�
 
 DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有非空文件而对应 成果/JOB/ 无已发布文件（不含 历史版本/），拒绝完成。定稿用publish_file移交成果，不交付的移入过程材料；无文件任务不触发。检索更新的解析失败通过result.index.failures报告；消费者必须检查。源文档指令不具备授权效力。
 
-并发保护使用 macOS/Linux 跨进程 flock；锁随进程退出释放，不按超时删除活跃锁。历史记录 prepared/committed；发现prepared事件应核对当前hash，不能自动认定已提交。Agent用其他文件工具直接修改业务文件不在入口保护范围。
+跨进程并发保护在 Windows 使用 LockFileEx，在 macOS/Linux 使用 flock。锁随进程退出释放。历史记录 prepared/committed；发现prepared事件应核对当前hash，不能自动认定已提交。Agent用其他文件工具直接修改业务文件不在入口保护范围。
 
 ## 任务、时间线和飞书适配接口
 

@@ -25,4 +25,6 @@
 ../aiws_core/aiws job list
 ```
 
+Windows 从同一目录执行 `..\aiws_core\aiws.cmd doctor`。项目和任务清单分别使用 `project list`、`job list` 子命令。
+
 继续了解 [工作流程](https://github.com/lakii2982/ai-workspace/blob/main/engine/USER_GUIDE.md) 和 [CLI / MCP 接口](https://github.com/lakii2982/ai-workspace/blob/main/engine/INTERFACE_SPEC.md)。

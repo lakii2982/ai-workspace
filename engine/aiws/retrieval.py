@@ -298,15 +298,16 @@ class Retrieval:
 
     def _extract_bytes(self, content, suffix):
         folder=self.w.path('.workspace/index/parse-temp');folder.mkdir(exist_ok=True)
-        with tempfile.NamedTemporaryFile(suffix=suffix,dir=folder) as tmp:
-            tmp.write(content);tmp.flush()
-            return extract(Path(tmp.name))
+        with tempfile.TemporaryDirectory(dir=folder) as temporary:
+            path=Path(temporary)/('source'+suffix)
+            path.write_bytes(content)
+            return extract(path)
 
     def read_project_file(self,project_id,path,commit=None):
         from .git_store import GitStore
         project=self.w.project_for(project_id)
         relative=Path(path)
-        if '..' in relative.parts:raise Error('OUT_OF_ROOT','Path must stay in the selected project')
+        if '..' in relative.parts or (relative.anchor and not relative.is_absolute()):raise Error('OUT_OF_ROOT','Path must stay in the selected project')
         if relative.is_absolute():
             try: relative=relative.resolve().relative_to(self.w.path(project['path']))
             except ValueError:raise Error('OUT_OF_ROOT','File is outside the selected project') from None

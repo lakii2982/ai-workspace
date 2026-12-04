@@ -75,9 +75,9 @@ def test_warm_worker_restarts_after_a_crash(tmp_path, monkeypatch):
 
 def test_release_mismatch_uses_the_existing_launcher(tmp_path, monkeypatch):
     w = Workspace(tmp_path); w.init()
-    launcher = tmp_path / 'other-core' / 'aiws'
-    launcher.parent.mkdir()
-    launcher.write_text('#!/bin/sh\n')
+    launcher = tmp_path / '另一套核心' / ('engine/upgrade.py' if os.name == 'nt' else 'aiws')
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
     monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
     monkeypatch.setenv('AIWS_LAUNCHER', str(launcher))
 
@@ -93,40 +93,54 @@ def test_release_mismatch_uses_the_existing_launcher(tmp_path, monkeypatch):
     assert mcp_server.invoke('list_projects', {}) == {
         'ok': True, 'result': {'via': 'launcher'},
     }
-    assert calls and calls[0][0] == str(launcher)
+    expected = [str(launcher)]
+    if os.name == 'nt':
+        expected[:0] = [str(launcher.parent / '.venv/Scripts/python.exe'), '-X', 'utf8']
+    assert calls == [[*expected, '--workspace', str(tmp_path), 'call', 'list_projects', '--params', '-']]
 
 
-def test_warm_worker_timeout_stops_the_process(tmp_path):
+def test_warm_worker_timeout_stops_a_process_with_a_partial_reply(tmp_path, monkeypatch):
     worker = mcp_server.WarmWorker()
+    signal = tmp_path / 'started'
+    real_popen = subprocess.Popen
+    processes = []
 
-    class WaitingConnection:
-        def write(self, request):
-            pass
-        def flush(self):
-            pass
-        def close(self):
-            pass
+    def stalls(argv, **kwargs):
+        program = (
+            'import pathlib, sys, time; sys.stdin.readline(); '
+            'sys.stdout.write("{"); sys.stdout.flush(); '
+            'pathlib.Path(sys.argv[1]).touch(); time.sleep(30)'
+        )
+        processes.append(real_popen([sys.executable, '-c', program, str(signal)], **kwargs))
+        return processes[-1]
 
-    class AliveProcess:
-        stdout = object()
-        def poll(self): return None
-        def wait(self, timeout=None):
-            if not getattr(self, 'terminated', False):
-                raise subprocess.TimeoutExpired('worker', timeout)
-        def terminate(self):
-            self.terminated = True
-        def kill(self):
-            self.killed = True
+    monkeypatch.setattr(subprocess, 'Popen', stalls)
+    try:
+        result = worker.call(str(tmp_path), 'list_projects', {}, 2)
+        assert signal.exists()
+        assert result['error']['code'] == 'TIMEOUT'
+        assert processes[0].poll() is not None
+        assert worker.process is None
+    finally:
+        worker.close()
 
-    process = AliveProcess()
-    worker.workspace, worker.connection, worker.process = str(tmp_path), WaitingConnection(), process
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(mcp_server.select, 'select', lambda *args: ([], [], []))
-    result = worker.call(str(tmp_path), 'list_projects', {}, 0)
-    monkeypatch.undo()
-    assert result['error']['code'] == 'TIMEOUT'
-    assert process.terminated is True
-    assert worker.process is None
+
+def test_cold_and_warm_calls_send_utf8_even_with_legacy_codepage(tmp_path, monkeypatch):
+    workspace = tmp_path / '中文工作区'
+    Workspace(workspace).init()
+    monkeypatch.setenv('AIWS_WORKSPACE', str(workspace))
+    monkeypatch.setenv('PYTHONIOENCODING', 'cp1252')
+    monkeypatch.setenv('PYTHONUTF8', '0')
+    monkeypatch.delenv('AIWS_LAUNCHER', raising=False)
+    try:
+        created = mcp_server.invoke('create_project', {'name': '资料校验'})
+        assert created['ok'], created
+        listed = mcp_server.invoke('list_projects', {'query': '资料'})
+        assert listed['ok'], listed
+        assert listed['result']['items'][0]['name'] == '资料校验'
+        assert mcp_server.warm_worker.process is not None
+    finally:
+        mcp_server.warm_worker.close()
 
 
 def test_two_warm_processes_preserve_orchestration_cas(tmp_path):

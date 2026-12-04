@@ -8,7 +8,7 @@
 
 > https://github.com/lakii2982/ai-workspace 帮我安装 AI WorkSpace。请读取仓库的初始化指南，直接在本机执行并验证，完成后带我开始第一个项目。
 
-Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证 CLI 和 MCP。默认安装在 `~/AI WorkSpace/`，也可以指定其他安装根目录。支持 macOS 和 Linux，本地模式无需飞书账号。
+Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证 CLI 和 MCP。默认安装在 `~/AI WorkSpace/`，也可以指定其他安装根目录。支持原生 Windows、macOS 和 Linux，本地模式无需飞书账号。
 
 | 安装根目录内 | 用途 |
 |---|---|
@@ -36,6 +36,18 @@ Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证
 
 确认系统已有 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。
 
+在 Windows PowerShell 中运行：
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME/AI WorkSpace" | Out-Null
+Set-Location "$HOME/AI WorkSpace"
+git clone https://github.com/lakii2982/ai-workspace.git aiws_core
+.\aiws_core\install.cmd -Agent codex
+.\aiws_core\aiws.cmd doctor
+```
+
+在 macOS 或 Linux 终端中运行：
+
 ```sh
 mkdir -p "$HOME/AI WorkSpace"
 cd "$HOME/AI WorkSpace"
@@ -44,7 +56,7 @@ git clone https://github.com/lakii2982/ai-workspace.git aiws_core
 ./aiws_core/aiws doctor
 ```
 
-Claude Code 用 `--agent claude`。其他有终端能力的 Agent 用 `--agent cli`。在 `Workspace/` 里打开 Agent 会话，按客户端提示信任目录或启用项目 MCP，参阅 `Workspace/START.md` 开始使用。
+客户端参数可选 `codex`、`claude`（Claude Code）或 `cli`。在 `Workspace/` 里打开 Agent 会话，按客户端提示信任目录或启用项目 MCP，参阅 `Workspace/START.md` 开始使用。
 
 - [Agent 初始化指南、手工安装与排障](engine/INSTALL.md)
 - [日常工作流程](engine/USER_GUIDE.md)
@@ -58,7 +70,7 @@ Claude Code 用 `--agent claude`。其他有终端能力的 Agent 用 `--agent c
 
 ## 员工桌面版
 
-macOS 在下载并解压的 core 中双击 `engine/setup-desktop.command`，选择桌面 Agent 和工作空间。已有安装可追加客户端。安装结果中的 `mcp: verified` 表示服务自检通过。支持 MCP 的桌面端在新会话调用 `verify_desktop_binding` 可以核对实际绑定的本地目录。
+Windows 在 core 目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\engine\setup-desktop.ps1`，选择工作空间和客户端。macOS 在下载并解压的 core 中双击 `engine/setup-desktop.command`，选择桌面 Agent 和工作空间。已有安装可追加客户端。安装结果中的 `mcp: verified` 表示服务自检通过。支持 MCP 的桌面端在新会话调用 `verify_desktop_binding` 可以核对实际绑定的本地目录。
 
 - Codex 在绑定的安装根目录或数据目录打开新对话，并按提示信任目录、启用项目 MCP。安装器会配置入口，实际对话连接的目录可通过绑定回执核对。
 - Claude Desktop 使用安装器打开的 MCPB 扩展。Claude Code 仍使用原有的 `--agent claude` 入口。
@@ -67,7 +79,7 @@ macOS 在下载并解压的 core 中双击 `engine/setup-desktop.command`，选�
 - 对已有 Office 主稿发起续写时，先领取工作副本。正式发布先发起版本确认。在已完成任务中说“把这次做法存下来”可创建个人场景，其他客户端按相同版本复用。
 - 启用员工版启动器后，可对 Agent 说“升级 AIWS”，或由 Agent 执行 `aiws upgrade`。默认从 `stable` 通道（最近一次发布）取固定提交；设置 `AIWS_CHANNEL=preview` 时改用 `main` 的最新提交，设置 `AIWS_UPGRADE_SHA=<40 位提交>` 可钉住已评审的提交。升级在已校验的备份副本上试运行，随后切换程序入口，升级日志同时记录发布包的 SHA-256。新版本须支持当前工作空间格式。升级之后重开桌面会话以刷新工具清单。
 
-五端的真机重启和重复授权验收见 GitHub Issue #8。Windows 原生桌面安装尚待适配。
+各桌面客户端的真机重启和重复授权验收记录见 [Issue #8](https://github.com/lakii2982/ai-workspace/issues/8)。
 
 ## 问题反馈
 

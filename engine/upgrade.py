@@ -1,9 +1,9 @@
 """Stable launcher and reversible, per-workspace core activation for local installs."""
-import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -17,6 +17,24 @@ from urllib.request import Request, urlopen
 # replaces or moves its predecessor's interpreter or in-use work files.
 from aiws.core import atomic, put_json
 
+try:
+    from aiws.platform_runtime import file_lock, workspace_release_key
+except ModuleNotFoundError as error:
+    # adopt_legacy copies this bootstrap into a predecessor's POSIX venv.
+    if os.name == 'nt' or error.name != 'aiws.platform_runtime':
+        raise
+    import fcntl
+
+    @contextmanager
+    def file_lock(path, *, exclusive=True):
+        with path.open('a+b') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield stream
+
+    def workspace_release_key(workspace):
+        return hashlib.sha256(os.fsencode(workspace)).hexdigest()
+
+WINDOWS = os.name == 'nt'
 REPOSITORY = 'lakii2982/ai-workspace'
 SCHEMA = 'employee-additive-v1'
 # A release is a source tree, not a data dump. Refuse archives that would
@@ -27,15 +45,30 @@ MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def run(argv, env=None):
-    result = subprocess.run(argv, env=env, capture_output=True, text=True)
+    result = subprocess.run(argv, env=env, capture_output=True, encoding='utf-8')
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout)[-1500:])
     return result.stdout
 
 
 def directories(root, workspace):
-    key = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+    key = workspace_release_key(workspace)
     return root / '.aiws-releases', root / '.aiws-releases' / 'workspaces' / key
+
+
+def runtime_command(release, *, mcp=False):
+    runtime = release / 'engine' / '.venv'
+    if WINDOWS:
+        module = 'aiws.mcp_server_entry' if mcp else 'aiws'
+        return [str(runtime / 'Scripts' / 'python.exe'), '-X', 'utf8', '-m', module]
+    return [str(runtime / 'bin' / ('aiws-mcp' if mcp else 'aiws'))]
+
+
+def installer_command(release, workspace):
+    if WINDOWS:
+        return ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', release / 'install.ps1', '-Workspace', workspace, '-Agent', 'cli']
+    return [release / 'install.sh', workspace, '--agent', 'cli']
 
 
 def current(root, state):
@@ -55,8 +88,11 @@ def unpack(package, sha, destination):
         raise ValueError(f'Release archive has too many entries ({len(members)})')
     total, count = 0, 0
     for item in members:
-        parts = Path(item.name).parts
-        if not parts or parts[0] != 'ai-workspace-' + sha or '..' in parts:
+        parts = PurePosixPath(item.name).parts
+        if (not parts or parts[0] != 'ai-workspace-' + sha
+                or any(part == '..' or part.endswith(('.', ' '))
+                       or re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+                       or PureWindowsPath(part).is_reserved() for part in parts)):
             raise ValueError('Unexpected release archive path')
         if item.isdir():
             continue
@@ -148,32 +184,34 @@ def prepare(root, sha, scratch):
     releases = root / '.aiws-releases'
     target = releases / sha
     # Different workspaces may upgrade to the same release concurrently.
-    with (releases / 'build.lock').open('a+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock(releases / 'build.lock'):
         ready = target / '.ready'
         if ready.is_file() and ready.read_text() == sha:
             return target
         checksum = get_archive(sha, scratch / 'release.tar.gz')
         source = scratch / 'source'
-        if (source / 'engine/upgrade-schema.txt').read_text().strip() != SCHEMA:
+        if (source / 'engine/upgrade-schema.txt').read_text(encoding='utf-8').strip() != SCHEMA:
             raise ValueError('Release requires a dedicated data migration')
+        if WINDOWS and not (source / 'install.ps1').is_file():
+            raise ValueError('Release does not include a Windows installer')
         # A venv embeds its absolute installation path. Build at its final path.
         if target.exists():
-            if target.is_symlink() or not (target / '.building').is_file():
+            if (target.is_symlink() or getattr(target, 'is_junction', lambda: False)()
+                    or not (target / '.building').is_file()):
                 raise ValueError('Unrecognized release directory')
             shutil.rmtree(target)
         (source / '.building').touch()
         shutil.copytree(source, target)
-        run([target / 'install.sh', scratch / 'build-test', '--agent', 'cli'])
-        atomic(ready, sha.encode())
+        run(installer_command(target, scratch / 'build-test'))
         atomic(target / '.archive-sha256', (checksum + '\n').encode())
+        atomic(ready, sha.encode())
         (target / '.building').unlink()
         return target
 
 
 def cli(release, workspace, *args):
     env = {**os.environ, 'AIWS_WORKSPACE': str(workspace)}
-    raw = run([release / 'engine/.venv/bin/aiws', '--workspace', workspace, *args], env)
+    raw = run([*runtime_command(release), '--workspace', workspace, *args], env)
     result = json.loads(raw)
     if not result['ok']:
         raise RuntimeError(str(result['error']))
@@ -206,9 +244,10 @@ def rules_note(release, workspace):
         return None
     if rules.read_bytes() == default.read_bytes():
         return None
+    installer = 'install.ps1' if WINDOWS else 'install.sh'
     return ('工作区 AGENTS.md 与新版默认规则不同，升级未覆盖；'
             '条目记忆（save_memory_note）等新能力要合并 engine/workspace_rules.md '
-            '的新约定后才会被 Agent 使用，或备份后重跑 install.sh 更新规则')
+            f'的新约定后才会被 Agent 使用，或备份后重跑 {installer} 更新规则')
 
 
 def upgrade(root, workspace, state):
@@ -217,7 +256,7 @@ def upgrade(root, workspace, state):
     marker = state / 'active'
     # An interrupted activation can only be pending in the short interval
     # between the atomic pointer write and the final journal update.
-    record = json.loads(journal.read_text()) if journal.exists() else {}
+    record = json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {}
     if record.get('phase') == 'activating':
         restore_pointer(marker, record['previous'])
         record.update(phase='recovered')
@@ -278,6 +317,8 @@ def restore_pointer(marker, prior):
 
 def adopt_legacy(root, workspace):
     """Bootstrap the previous split-directory release in place, retaining its old runtime."""
+    if WINDOWS:
+        return False
     launcher = root / 'aiws'
     if not launcher.is_file() or launcher.is_symlink():
         return False
@@ -291,8 +332,7 @@ def adopt_legacy(root, workspace):
         return False
     releases, state = directories(root, workspace)
     state.mkdir(parents=True, exist_ok=True)
-    with (releases / 'adopt.lock').open('a+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock(releases / 'adopt.lock'):
         if launcher.read_bytes() == shim:
             return True
         upgrade(root, workspace, state)
@@ -320,42 +360,47 @@ def main():
         elif arg.startswith('--workspace='):
             workspace = Path(arg.partition('=')[2])
     workspace = workspace.expanduser().resolve()
-    os.environ.update(AIWS_WORKSPACE=str(workspace), AIWS_LAUNCHER=str(root / 'aiws'))
+    launcher = root / 'engine' / 'upgrade.py' if WINDOWS else root / 'aiws'
+    os.environ.update(AIWS_WORKSPACE=str(workspace), AIWS_LAUNCHER=str(launcher))
     _, state = directories(root, workspace)
     state.mkdir(parents=True, exist_ok=True)
     operation = [arg for i, arg in enumerate(args) if arg != '--workspace' and
                  not arg.startswith('--workspace=') and (i == 0 or args[i-1] != '--workspace')]
-    upgrading = operation == ['upgrade']
-    with (state / 'session.lock').open('a+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if upgrading else fcntl.LOCK_SH)
-        journal = state / 'upgrade.json'
-        if journal.exists() and json.loads(journal.read_text()).get('phase') == 'activating':
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            interrupted = json.loads(journal.read_text())
-            if interrupted['phase'] == 'activating':
+    session_lock = state / 'session.lock'
+    if operation == ['upgrade']:
+        with file_lock(session_lock):
+            result = upgrade(root, workspace, state)
+        print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
+        return 0
+
+    journal = state / 'upgrade.json'
+    mcp = operation == ['--mcp']
+    while True:
+        with file_lock(session_lock, exclusive=False) as lock:
+            interrupted = json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {}
+            if interrupted.get('phase') != 'activating':
+                command = runtime_command(current(root, state), mcp=mcp)
+                if mcp:
+                    # Each tool call goes through the launcher and sees the
+                    # latest release. An idle server must not block upgrades.
+                    break
+                if WINDOWS:
+                    return subprocess.call([*command, *args])
+                os.set_inheritable(lock.fileno(), True)
+                os.execv(command[0], [*command, *args])
+        with file_lock(session_lock):
+            interrupted = json.loads(journal.read_text(encoding='utf-8'))
+            if interrupted.get('phase') == 'activating':
                 restore_pointer(state / 'active', interrupted['previous'])
                 put_json(journal, {**interrupted, 'phase': 'recovered'})
-            if not upgrading:
-                fcntl.flock(lock, fcntl.LOCK_SH)
-        if upgrading:
-            result = upgrade(root, workspace, state)
-            print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
-            return
-        release = current(root, state)
-        if args == ['--mcp']:
-            # Each tool call goes through this launcher; do not hold a read lock
-            # for an idle desktop server's entire lifetime.
-            executable = release / 'engine/.venv/bin/aiws-mcp'
-            args = []
-        else:
-            os.set_inheritable(lock.fileno(), True)
-            executable = release / 'engine/.venv/bin/aiws'
-        os.execv(executable, [str(executable), *args])
+    if WINDOWS:
+        return subprocess.call(command)
+    os.execv(command[0], command)
 
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except Exception as error:
         print(json.dumps({'ok': False, 'error': {'code': 'UPGRADE_OR_LAUNCH_FAILED', 'message': str(error)}}))
         sys.exit(1)

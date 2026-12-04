@@ -1,0 +1,142 @@
+"""Primitives shared by the workspace service and its launcher."""
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class Overlapped(ctypes.Structure):
+        # The offset fields select the first byte of the lock file.
+        _fields_ = [('Internal', ctypes.c_size_t), ('InternalHigh', ctypes.c_size_t),
+                    ('Offset', wintypes.DWORD), ('OffsetHigh', wintypes.DWORD),
+                    ('hEvent', wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    lock_range = kernel32.LockFileEx
+    lock_range.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    lock_range.restype = wintypes.BOOL
+    unlock_range = kernel32.UnlockFileEx
+    unlock_range.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                             wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    unlock_range.restype = wintypes.BOOL
+    move_file = kernel32.MoveFileExW
+    move_file.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    move_file.restype = wintypes.BOOL
+
+    LOCKFILE_EXCLUSIVE_LOCK = 0x0002
+    MOVEFILE_REPLACE_EXISTING = 0x0001
+    MOVEFILE_WRITE_THROUGH = 0x0008
+    IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
+    WINDOWS_REPLACE_RETRY = {5, 32, 33}  # access denied, sharing violation, lock violation
+else:
+    import fcntl
+
+
+@contextmanager
+def file_lock(path, *, exclusive=True):
+    """Take a blocking shared or exclusive lock across processes."""
+    with open(path, 'a+b') as stream:
+        if os.name == 'nt':
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            offset = Overlapped()
+            flags = LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
+            if not lock_range(handle, flags, 0, 1, 0, ctypes.byref(offset)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield stream
+            finally:
+                if not unlock_range(handle, 0, 1, 0, ctypes.byref(offset)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            fcntl.flock(stream, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield stream
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def replace_file(source, target):
+    if os.name != 'nt':
+        os.replace(source, target)
+        return
+
+    # Win32 readers may briefly deny delete sharing. Retry the atomic rename
+    # for short-lived readers, keeping the old target intact on failure.
+    deadline = time.monotonic() + 0.25
+    flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    while not move_file(os.fspath(source), os.fspath(target), flags):
+        error = ctypes.get_last_error()
+        if error not in WINDOWS_REPLACE_RETRY or time.monotonic() >= deadline:
+            raise ctypes.WinError(error)
+        time.sleep(0.01)
+
+
+def is_path_alias(path):
+    """Detect symlinks and Windows name surrogates, including junctions."""
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return os.name == 'nt' and bool(info.st_reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE)
+
+
+def invalid_windows_component(component):
+    if os.name != 'nt':
+        return False
+    if hasattr(os.path, 'isreserved'):
+        return os.path.isreserved(component)
+    return (component.endswith((' ', '.')) or Path(component).is_reserved()
+            or any(char in '<>:"|?*' or ord(char) < 32 for char in component))
+
+
+def directory_label(label):
+    """Make a directory label for use after a generated project or job ID."""
+    if os.name != 'nt':
+        return label
+    return ''.join('_' if char in '<>:"/\\|?*' or ord(char) < 32 else char
+                   for char in label).rstrip(' .')
+
+
+def workspace_release_key(workspace):
+    canonical = os.path.normcase(Path(workspace).resolve())
+    return hashlib.sha256(os.fsencode(canonical)).hexdigest()
+
+
+def configure_utf8_stdio():
+    # On Windows, redirected Python streams default to the active code page.
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
+
+
+def bind_child_process_lifetime():
+    """On Windows, release a process tree when its supervising process exits."""
+    if os.name != 'nt':
+        return
+
+    import win32api
+    import win32job
+
+    # Attach before spawning, so descendants start inside the job. The OS
+    # closes this non-inheritable handle after the supervisor has exited.
+    job = win32job.CreateJobObject(None, None)
+    try:
+        limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+        limits['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
+        win32job.AssignProcessToJobObject(job, win32api.GetCurrentProcess())
+    except Exception:
+        job.Close()
+        raise
+    job.Detach()

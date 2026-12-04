@@ -1,9 +1,9 @@
 """Folder-oriented outputs. No user-facing artifact table."""
 from pathlib import Path
 import hashlib
-import os
 import re
 from .core import Error, atomic, digest, load, now, put_json
+from .platform_runtime import replace_file
 from .jobs import Jobs, Artifacts
 
 WORK_KINDS={'draft':'工作稿','process':'过程材料'}
@@ -32,8 +32,8 @@ class Files:
             record=load(record_file)
             expected_source=(Path(self._directory(jid,project_id)['work'])/'工作稿'/name).as_posix()
             expected_copy=(Path('.workspace/edits')/jid/copy_id/'content'/name).as_posix()
-            if (record.get('copy_id')!=copy_id or record.get('source')!=expected_source
-                    or record.get('path')!=expected_copy):
+            if (record.get('copy_id')!=copy_id or Path(record.get('source',''))!=Path(expected_source)
+                    or Path(record.get('path',''))!=Path(expected_copy)):
                 raise Error('INVALID_SCOPE','Controlled copy does not belong to this job, project, and filename')
             copy_path=self.w.path(expected_copy)
             if not copy_path.is_file():raise Error('NOT_FOUND','Controlled attachment copy missing')
@@ -64,13 +64,13 @@ class Files:
         if edits.is_dir():
             for meta in edits.glob('*/record.json'):
                 record=load(meta)
-                if record.get('source')==relative and 'committed' not in record:
+                if Path(record.get('source',''))==Path(relative) and 'committed' not in record:
                     raise Error('INVALID_STATE','An open checkout still points at this file; commit or discard it first')
         decisions=self.w.path(f'.workspace/decisions/{project_id}/{jid}')
         if decisions.is_dir():
             for meta in decisions.glob('*.json'):
                 record=load(meta)
-                if record.get('source')==relative and record.get('state')=='pending':
+                if Path(record.get('source',''))==Path(relative) and record.get('state')=='pending':
                     raise Error('INVALID_STATE','A pending publication decision still points at this file')
     def _event(self,jid,j,event):
         event_id=hashlib.sha256((event['path']+event.get('from_path','')+event['time']).encode()).hexdigest()
@@ -112,10 +112,10 @@ class Files:
         if not target_name or Path(target_name).name!=target_name or target_name in ('.','..'):
             raise Error('INVALID_ARGUMENT','Single filename required')
         target_relative=directory['work']+'/'+WORK_KINDS[target_kind]+'/'+target_name
-        if target_relative==source_relative:raise Error('INVALID_ARGUMENT','Source and target are the same')
+        first,second=sorted([self.w.path_lock_key(source_relative),self.w.path_lock_key(target_relative)])
+        if first==second:raise Error('INVALID_ARGUMENT','Source and target are the same')
         self._pending_references(jid,project_id,source_relative)
-        first,second=sorted([source_relative,target_relative])
-        with self.w.lock('file:'+first),self.w.lock('file:'+second),self.w.lock('job:'+jid):
+        with self.w.lock(first),self.w.lock(second),self.w.lock('job:'+jid):
             source_path=self.w.path(source_relative);target_path=self.w.path(target_relative)
             if not source_path.is_file():raise Error('NOT_FOUND','Source file missing')
             actual=digest(source_path)
@@ -126,10 +126,10 @@ class Files:
                        actor=j['last_agent'],time=now())
             record=self._event(jid,j,event)
             target_path.parent.mkdir(parents=True,exist_ok=True)
-            os.replace(source_path,target_path)
+            replace_file(source_path,target_path)
             put_json(record,{**event,'phase':'committed'})
             revision=self._update(jid,lambda artifacts:[
-                ({**a,'path':target_relative} if Path(a['path']).as_posix()==source_relative else a)
+                ({**a,'path':target_relative} if Path(a['path'])==Path(source_relative) else a)
                 for a in artifacts])
             return {'from':source_relative,'to':target_relative,'hash':actual,'revision':revision}
     def delete(self,jid,project_id,relative,expected_hash=None,lease_token=None):
@@ -140,7 +140,7 @@ class Files:
         check_lease(j,lease_token,require=enabled(self.w))
         _,relative=self._work_relative(jid,project_id,relative,'deleted')
         self._pending_references(jid,project_id,relative)
-        with self.w.lock('file:'+relative),self.w.lock('job:'+jid):
+        with self.w.lock(self.w.path_lock_key(relative)),self.w.lock('job:'+jid):
             path=self.w.path(relative)
             if not path.is_file():raise Error('NOT_FOUND','File missing')
             actual=digest(path)
@@ -152,5 +152,5 @@ class Files:
             path.unlink()
             put_json(record,{**event,'phase':'committed'})
             revision=self._update(jid,lambda artifacts:[
-                a for a in artifacts if Path(a['path']).as_posix()!=relative])
+                a for a in artifacts if Path(a['path'])!=Path(relative)])
             return {'path':relative,'deleted_hash':actual,'revision':revision}

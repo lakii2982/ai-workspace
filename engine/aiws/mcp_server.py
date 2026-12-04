@@ -1,9 +1,8 @@
 import atexit
-import hashlib
 import json
 import os
 from pathlib import Path
-import select
+from queue import Empty, Queue
 import subprocess
 import sys
 import threading
@@ -12,6 +11,8 @@ from typing_extensions import NotRequired, TypedDict
 from pydantic import ConfigDict
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
+
+from .platform_runtime import workspace_release_key
 
 server=FastMCP('AI WorkSpace', instructions=(
     'On the first project request, call open_work before reading or writing business files. Pass the project name or job when the user states it; ask for the project once when unresolved. Continue the original request in this chat. Edit Office files with checkout_draft and '
@@ -67,8 +68,9 @@ class WarmWorker:
     """A supervised service process which is never reused across workspaces."""
     def __init__(self):
         self.workspace = None
-        self.connection = None
         self.process = None
+        self.thread = None
+        self.requests = self.replies = None
         self.lock = threading.Lock()
 
     def close(self):
@@ -77,21 +79,20 @@ class WarmWorker:
 
     def call(self, workspace, operation, args, timeout):
         with self.lock:
-            self._start(workspace)
             try:
-                self.connection.write(json.dumps([operation, args], ensure_ascii=False) + '\n')
-                self.connection.flush()
-                if not select.select([self.process.stdout], [], [], timeout)[0]:
-                    self._stop()
-                    return {'ok': False, 'error': {
-                        'code': 'TIMEOUT',
-                        'message': f'{operation} exceeded {timeout}s; run doctor before retrying',
-                    }}
-                raw = self.process.stdout.readline()
-                if not raw:
+                self._start(workspace)
+                self.requests.put(json.dumps([operation, args], ensure_ascii=False) + '\n')
+                raw = self.replies.get(timeout=timeout)
+                if raw is None:
                     raise EOFError
                 return json.loads(raw)
-            except (EOFError, OSError, BrokenPipeError, ValueError):
+            except Empty:
+                self._stop()
+                return {'ok': False, 'error': {
+                    'code': 'TIMEOUT',
+                    'message': f'{operation} exceeded {timeout}s; run doctor before retrying',
+                }}
+            except (EOFError, OSError, ValueError):
                 self._stop()
                 return {'ok': False, 'error': {
                     'code': 'ENTRY_UNAVAILABLE',
@@ -105,27 +106,46 @@ class WarmWorker:
         process = subprocess.Popen(
             [sys.executable, '-m', 'aiws.warm_worker', workspace],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1,
+            encoding='utf-8', bufsize=1,
         )
-        self.workspace, self.connection, self.process = workspace, process.stdin, process
+        self.workspace, self.process = workspace, process
+        self.requests, self.replies = Queue(), Queue()
+        self.thread = threading.Thread(target=self._exchange,
+                                       args=(process, self.requests, self.replies), daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _exchange(process, requests, replies):
+        # Windows select() accepts sockets only. A dedicated thread also
+        # lets the caller enforce a timeout on pipe writes and partial lines.
+        try:
+            with process.stdin, process.stdout:
+                while (request := requests.get()) is not None:
+                    process.stdin.write(request)
+                    process.stdin.flush()
+                    raw = process.stdout.readline()
+                    if not raw:
+                        raise EOFError
+                    replies.put(raw)
+        except (EOFError, OSError, ValueError):
+            replies.put(None)
 
     def _stop(self):
-        if self.connection is not None:
+        if self.process is None:
+            return
+        self.requests.put(None)
+        try:
+            self.process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
             try:
-                self.connection.close()
-            except (EOFError, OSError, BrokenPipeError):
-                pass
-        if self.process is not None:
-            try:
-                self.process.wait(timeout=0.2)
+                self.process.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait(timeout=1)
-        self.workspace = self.connection = self.process = None
+                self.process.kill()
+                self.process.wait(timeout=1)
+        self.thread.join(timeout=0.2)
+        self.workspace = self.process = self.thread = None
+        self.requests = self.replies = None
 
 
 warm_worker = WarmWorker()
@@ -144,13 +164,14 @@ def active_runtime_matches(workspace):
     if not launcher:
         return True
     try:
-        root = Path(launcher).resolve().parent
-        key = hashlib.sha256(os.fsencode(Path(workspace).resolve())).hexdigest()
+        launch_path = Path(launcher).resolve()
+        root = launch_path.parents[1] if launch_path.suffix.lower() == '.py' else launch_path.parent
+        key = workspace_release_key(workspace)
         marker = root / '.aiws-releases' / 'workspaces' / key / 'active'
         if not marker.exists():
             active = root
         else:
-            version = marker.read_text().strip()
+            version = marker.read_text(encoding='utf-8').strip()
             if len(version) != 40 or any(char not in '0123456789abcdef' for char in version):
                 return False
             active = root / '.aiws-releases' / version
@@ -171,6 +192,14 @@ def can_warm(operation, workspace):
         return False
 
 
+def launcher_arguments(launcher):
+    path = Path(launcher)
+    if os.name == 'nt' and path.suffix.lower() == '.py':
+        python = path.parent / '.venv' / 'Scripts' / 'python.exe'
+        return [str(python), '-X', 'utf8', launcher]
+    return [launcher]
+
+
 def invoke(operation,args,timeout=None):
     # Fresh process shares current CLI code after upgrades; no long-lived stale writer.
     workspace=os.environ.get('AIWS_WORKSPACE')
@@ -179,11 +208,12 @@ def invoke(operation,args,timeout=None):
     limit=timeout or timeout_for(operation)
     if can_warm(operation, workspace):
         return warm_worker.call(workspace, operation, args, limit)
-    entry=[os.environ['AIWS_LAUNCHER']] if os.environ.get('AIWS_LAUNCHER') else [sys.executable,'-m','aiws']
+    launcher=os.environ.get('AIWS_LAUNCHER')
+    entry=launcher_arguments(launcher) if launcher else [sys.executable,'-m','aiws']
     try:
         result=subprocess.run([*entry,'--workspace',workspace,'call',operation,'--params','-'],
                               input=json.dumps(args,ensure_ascii=False),
-                              capture_output=True,text=True,timeout=limit)
+                              capture_output=True,encoding='utf-8',timeout=limit)
     except subprocess.TimeoutExpired:
         return {'ok':False,'error':{'code':'TIMEOUT','message':f'{operation} exceeded {limit}s; run doctor before retrying'}}
     except OSError as e:
@@ -507,12 +537,16 @@ def apply_scenario(jid:str,scenario_id:str,version:int|None=None,lease_token:str
 @server.tool()
 def upgrade_core()->dict:
     """Upgrade this employee installation from the repository's main release after the user requests it."""
-    import json
-    import subprocess
     launcher = os.environ.get('AIWS_LAUNCHER')
     if not launcher:
         return {'ok': False, 'error': {'code': 'ENTRY_UNAVAILABLE', 'message': 'Start MCP through aiws --mcp'}}
-    result = subprocess.run([launcher, 'upgrade'], capture_output=True, text=True, timeout=900)
+    try:
+        result = subprocess.run([*launcher_arguments(launcher), 'upgrade'],
+                                capture_output=True, encoding='utf-8', timeout=900)
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': {'code': 'TIMEOUT', 'message': 'Upgrade exceeded 900s; run doctor before retrying'}}
+    except OSError as error:
+        return {'ok': False, 'error': {'code': 'ENTRY_UNAVAILABLE', 'message': type(error).__name__}}
     try:
         return json.loads(result.stdout)
     except ValueError:

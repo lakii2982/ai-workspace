@@ -1,6 +1,6 @@
 """Feishu staging adapter. It never silently changes the authority of local jobs.
 
-One coordinator workspace only. Local flock is NOT a multi-host lock.
+One coordinator workspace only. This adapter uses local process locks.
 """
 import json
 import subprocess
@@ -18,7 +18,7 @@ class Feishu:
     def command(self,action,table,args):
         argv=['lark-cli','base',action,'--base-token',self.config['base_token'],'--table-id',table,'--as','user']+args
         try:
-            r=subprocess.run(argv,cwd=self.w.root,capture_output=True,text=True,timeout=45)
+            r=subprocess.run(argv,cwd=self.w.root,capture_output=True,encoding='utf-8',timeout=45)
             value=json.loads(r.stdout or r.stderr)
         except (OSError,ValueError,subprocess.TimeoutExpired) as e:
             raise Error('REMOTE_UNCERTAIN','Remote result unknown; reconcile before retry') from e
@@ -44,5 +44,5 @@ class Feishu:
             if filters:args+=['--filter-json',json.dumps({'logic':'and','conditions':filters},ensure_ascii=False)]
             result=self.command('+record-list',self.config[entity+'_table'],args)
             if not dest.exists():raise Error('REMOTE_ERROR','Missing record file')
-            rows=[json.loads(line) for line in dest.read_text().splitlines() if line.strip()]
+            rows=[json.loads(line) for line in dest.read_text(encoding='utf-8').splitlines() if line.strip()]
             return {'items':rows,'has_more':result.get('has_more',False),'next_offset':result.get('next_offset')}
