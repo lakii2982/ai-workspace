@@ -45,6 +45,14 @@ def test_unpack_rejects_parent_traversal(tmp_path):
             upgrade.unpack(package, SHA, tmp_path / 'out')
 
 
+@pytest.mark.parametrize('invalid', ['engine\\..\\escape', 'file.txt:stream', 'C:/escape', 'CON.txt', 'file.'])
+def test_unpack_rejects_windows_path_aliases(tmp_path, invalid):
+    path = _archive(tmp_path / 'r.tar.gz', [(f'ai-workspace-{SHA}/{invalid}', 1)])
+    with tarfile.open(path) as package:
+        with pytest.raises(ValueError, match='Unexpected release archive path'):
+            upgrade.unpack(package, SHA, tmp_path / 'out')
+
+
 def test_unpack_rejects_a_foreign_root(tmp_path):
     path = _archive(tmp_path / 'r.tar.gz', [('other-root/file', 1)])
     with tarfile.open(path) as package:

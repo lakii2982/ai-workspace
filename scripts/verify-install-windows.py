@@ -41,7 +41,7 @@ def smoke():
     with tempfile.TemporaryDirectory() as stage:
         workspace = Path(stage) / '采购 资料'
         report = run_json(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                           '-File', root / 'install.ps1', '-Workspace', workspace,
+                           '-File', root / 'engine/setup-desktop.ps1', '-Workspace', workspace,
                            '-Agent', 'codex,claude'])
         assert report['ok'] and report['doctor'] == 'healthy' and report['mcp'] == 'verified', report
         cli = [root / 'aiws.cmd', '--workspace', workspace]

@@ -15,6 +15,7 @@ import zipfile
 from pathlib import Path
 
 from aiws.core import atomic
+from aiws.platform_runtime import is_path_alias
 
 WINDOWS = os.name == 'nt'
 CLIENTS = ('codex', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
@@ -35,6 +36,8 @@ ROUTINE = (
 
 def detect():
     found = {}
+    if WINDOWS:
+        return found
     for root in (Path('/Applications'), Path.home() / 'Applications'):
         for app in root.glob('*.app'):
             try:
@@ -64,7 +67,7 @@ def launcher_entry(launcher, workspace):
 
 def path_guard(path):
     for parent in (path, *path.parents):
-        if parent != Path('/tmp') and (parent.is_symlink() or getattr(parent, 'is_junction', lambda: False)()):
+        if parent != Path('/tmp') and is_path_alias(parent):
             raise ValueError(f'Choose a regular configuration path: {path}')
 
 
@@ -178,7 +181,8 @@ def install_dsh(executable, directory):
     if WINDOWS and Path(executable).suffix.lower() in ('.bat', '.cmd'):
         # Desktop ships a .cmd shim. A relative link isolates the workspace
         # path from batch parsing; DSH resolves it against its caller's cwd.
-        script = "& $env:AIWS_DSH_COMMAND plugin --profile desktop add link:.; exit $LASTEXITCODE"
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  "& $env:AIWS_DSH_COMMAND plugin --profile desktop add link:.; exit $LASTEXITCODE")
         encoded_script = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
         command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded_script]
         options = {'cwd': directory, 'env': {**os.environ, 'AIWS_DSH_COMMAND': executable}}

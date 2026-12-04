@@ -242,7 +242,7 @@ def rules_note(release, workspace):
     default = release / 'engine' / 'workspace_rules.md'
     if not rules.is_file() or not default.is_file():
         return None
-    if rules.read_bytes() == default.read_bytes():
+    if rules.read_text(encoding='utf-8') == default.read_text(encoding='utf-8'):
         return None
     installer = 'install.ps1' if WINDOWS else 'install.sh'
     return ('工作区 AGENTS.md 与新版默认规则不同，升级未覆盖；'
@@ -400,6 +400,9 @@ def main():
 
 if __name__ == '__main__':
     try:
+        if WINDOWS:
+            from aiws.platform_runtime import bind_child_process_lifetime
+            bind_child_process_lifetime()
         sys.exit(main())
     except Exception as error:
         print(json.dumps({'ok': False, 'error': {'code': 'UPGRADE_OR_LAUNCH_FAILED', 'message': str(error)}}))

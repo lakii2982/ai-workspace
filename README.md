@@ -70,7 +70,7 @@ git clone https://github.com/lakii2982/ai-workspace.git aiws_core
 
 ## 员工桌面版
 
-Windows 在 core 目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\engine\setup-desktop.ps1`，选择工作空间和客户端。macOS 在下载并解压的 core 中双击 `engine/setup-desktop.command`，选择桌面 Agent 和工作空间。已有安装可追加客户端。安装结果中的 `mcp: verified` 表示服务自检通过。支持 MCP 的桌面端在新会话调用 `verify_desktop_binding` 可以核对实际绑定的本地目录。
+在下载并解压的 core 目录中，Windows 双击 `engine\setup-desktop.cmd`，macOS 双击 `engine/setup-desktop.command`，然后选择工作空间和桌面客户端。已有安装可追加客户端。安装结果中的 `mcp: verified` 表示服务自检通过。支持 MCP 的桌面端在新会话调用 `verify_desktop_binding` 可以核对实际绑定的本地目录。
 
 - Codex 在绑定的安装根目录或数据目录打开新对话，并按提示信任目录、启用项目 MCP。安装器会配置入口，实际对话连接的目录可通过绑定回执核对。
 - Claude Desktop 使用安装器打开的 MCPB 扩展。Claude Code 仍使用原有的 `--agent claude` 入口。

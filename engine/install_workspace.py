@@ -209,7 +209,9 @@ def install(workspace: Path, agent: str) -> None:
              "action": f"工作区规则是自定义版本，未自动更新；条目记忆（save_memory_note）等新能力要合并新规则后"
                        f"才会被 Agent 使用。对照 {default_rules} 合并新约定，或备份后删除该文件重新安装。"}
             for path in custom_rules]
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    # Windows PowerShell 5.1 can transcode native output through its console code page.
+    escaped = sys.platform == "win32" and not sys.stdout.isatty()
+    print(json.dumps(report, ensure_ascii=escaped, indent=2))
     if blocked:
         raise SystemExit(1)
 

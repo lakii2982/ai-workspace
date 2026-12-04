@@ -130,7 +130,7 @@ def bind_child_process_lifetime():
 
     # Attach before spawning, so descendants start inside the job. The OS
     # closes this non-inheritable handle after the supervisor has exited.
-    job = win32job.CreateJobObject(None, None)
+    job = win32job.CreateJobObject(None, '')
     try:
         limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
         limits['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE

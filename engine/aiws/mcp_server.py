@@ -105,7 +105,7 @@ class WarmWorker:
         self._stop()
         process = subprocess.Popen(
             [sys.executable, '-m', 'aiws.warm_worker', workspace],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             encoding='utf-8', bufsize=1,
         )
         self.workspace, self.process = workspace, process

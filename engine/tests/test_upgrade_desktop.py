@@ -14,7 +14,14 @@ upgrade = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(upgrade)
 
 
-@pytest.mark.parametrize('failure', ['backup', 'migration', 'startup', None])
+@pytest.fixture
+def real_installed_runtime(monkeypatch):
+    runtime_command = upgrade.runtime_command
+    monkeypatch.setattr(upgrade, 'runtime_command', lambda _release, **kwargs: runtime_command(engine.parent, **kwargs))
+
+
+@pytest.mark.parametrize('failure', ['backup', 'migration', 'startup', 'activated', None])
+@pytest.mark.usefixtures('real_installed_runtime')
 def test_activation_preserves_workspace(tmp_path, monkeypatch, failure):
     root = tmp_path / 'core'
     workspace = tmp_path / 'Workspace'
@@ -27,10 +34,7 @@ def test_activation_preserves_workspace(tmp_path, monkeypatch, failure):
     releases, state = upgrade.directories(root, workspace)
     state.mkdir(parents=True)
     candidate = releases / sha
-    for release in (root, candidate):
-        runtime = release / 'engine/.venv'
-        runtime.parent.mkdir(parents=True)
-        runtime.symlink_to(engine / '.venv', target_is_directory=True)
+    candidate.mkdir()
     monkeypatch.setattr(upgrade, 'resolve_channel', lambda: (sha, 'stable'))
 
     def prepare(*args):
@@ -45,6 +49,8 @@ def test_activation_preserves_workspace(tmp_path, monkeypatch, failure):
             raise ValueError('simulated backup failure')
         if failure == 'startup' and release == candidate:
             raise ValueError('simulated startup failure')
+        if failure == 'activated' and release == candidate and (state / 'active').is_file():
+            raise ValueError('simulated failure after activation')
         return real_cli(release, workspace, *args)
     monkeypatch.setattr(upgrade, 'cli', cli)
     if failure:
@@ -59,6 +65,7 @@ def test_activation_preserves_workspace(tmp_path, monkeypatch, failure):
                     '--params', '{"jid":"JOB-0001"}')['title'] == '任务'
 
 
+@pytest.mark.usefixtures('real_installed_runtime')
 def test_upgrade_backfills_memory_and_reports_custom_rules(tmp_path, monkeypatch):
     root = tmp_path / 'core'
     workspace = tmp_path / 'Workspace'
@@ -71,16 +78,13 @@ def test_upgrade_backfills_memory_and_reports_custom_rules(tmp_path, monkeypatch
     # lack the layout, and the rules file is a local customization.
     (project / '记忆/MEMORY.md').unlink()
     (project / '记忆/条目').rmdir()
-    (workspace / 'AGENTS.md').write_text('旧版定制规则\n')
+    (workspace / 'AGENTS.md').write_text('旧版定制规则\n', encoding='utf-8')
     sha = 'd' * 40
     releases, state = upgrade.directories(root, workspace)
     state.mkdir(parents=True)
     candidate = releases / sha
-    for release in (root, candidate):
-        runtime = release / 'engine/.venv'
-        runtime.parent.mkdir(parents=True)
-        runtime.symlink_to(engine / '.venv', target_is_directory=True)
-    (candidate / 'engine/workspace_rules.md').write_text('新版默认规则\n')
+    (candidate / 'engine').mkdir(parents=True)
+    (candidate / 'engine/workspace_rules.md').write_text('新版默认规则\n', encoding='utf-8')
     monkeypatch.setattr(upgrade, 'resolve_channel', lambda: (sha, 'stable'))
     monkeypatch.setattr(upgrade, 'prepare', lambda *args: candidate)
     record = upgrade.upgrade(root, workspace, state)
@@ -90,7 +94,37 @@ def test_upgrade_backfills_memory_and_reports_custom_rules(tmp_path, monkeypatch
     assert (project / '记忆/条目').is_dir()
     assert (project / '记忆/MEMORY.md').is_file()
     # The customized rules are reported, never overwritten.
-    assert (workspace / 'AGENTS.md').read_text() == '旧版定制规则\n'
+    assert (workspace / 'AGENTS.md').read_text(encoding='utf-8') == '旧版定制规则\n'
+
+
+def test_windows_prepare_uses_final_path_and_reuses_ready_candidate(tmp_path, monkeypatch):
+    monkeypatch.setattr(upgrade, 'WINDOWS', True)
+    releases = tmp_path / '.aiws-releases'
+    releases.mkdir()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    sha = 'c' * 40
+    source = scratch / 'source'
+    (source / 'engine').mkdir(parents=True)
+    (source / 'engine/upgrade-schema.txt').write_text(upgrade.SCHEMA, encoding='utf-8')
+    (source / 'install.ps1').touch()
+    target = releases / sha
+    seen = []
+    monkeypatch.setattr(upgrade, 'get_archive', lambda *_args: 'checksum')
+
+    def run(command):
+        assert (target / 'install.ps1').is_file()
+        assert (target / '.building').is_file()
+        assert not (target / '.ready').exists()
+        seen.append(command)
+
+    monkeypatch.setattr(upgrade, 'run', run)
+    assert upgrade.prepare(tmp_path, sha, scratch) == target
+    assert upgrade.prepare(tmp_path, sha, scratch) == target
+    assert seen == [['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                     '-File', target / 'install.ps1', '-Workspace', scratch / 'build-test', '-Agent', 'cli']]
+    assert (target / '.archive-sha256').read_text(encoding='utf-8').strip() == 'checksum'
+    assert not (target / '.building').exists()
 
 
 def test_stable_channel_falls_back_to_main_before_first_release(monkeypatch):

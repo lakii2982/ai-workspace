@@ -2,7 +2,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateNotNullOrEmpty()]
-    [string]$Workspace = (Join-Path (Split-Path -Parent $PSScriptRoot) 'Workspace'),
+    [string]$Workspace,
 
     [ValidateNotNullOrEmpty()]
     [string]$Agent = 'cli',
@@ -27,6 +27,9 @@ if ($uv) {
     }
 }
 
+if (-not $PSBoundParameters.ContainsKey('Workspace')) {
+    $Workspace = Join-Path (Split-Path -Parent $PSScriptRoot) 'Workspace'
+}
 $workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
 $engine = Join-Path $PSScriptRoot 'engine'
 $runtime = Join-Path $engine '.venv'
