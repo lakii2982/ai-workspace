@@ -83,7 +83,7 @@ def remember_rules_digest(state: Path, content: str) -> None:
     if record.get(RULES_FINGERPRINT) == digest:
         return
     record[RULES_FINGERPRINT] = digest
-    save(marker, (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    save(marker, (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), state.parent)
 
 
 def sync_rules(path: Path, content: str, state: Path) -> bool:
@@ -97,7 +97,7 @@ def sync_rules(path: Path, content: str, state: Path) -> bool:
         remember_rules_digest(state, content)
         return False
     if digest in PREVIOUS_RULES or digest == managed_rules_digest(state):
-        save(path, content.encode("utf-8"))
+        save(path, content.encode("utf-8"), state.parent)
         remember_rules_digest(state, content)
         return False
     # Customized rules are kept, but keeping them silently hides new
@@ -138,17 +138,18 @@ def client_config(workspace: Path, launcher: Path, agent: str):
     server = launcher_entry(launcher, workspace)
     if agent == "codex":
         path = workspace / ".codex" / "config.toml"
-        path_guard(path)
+        path_guard(path, workspace)
         old = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {}).get("aiws") if path.exists() else None
         legacy = {key: value for key, value in (old or {}).items()
                   if key not in {"tools", "required"}}
-        config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace))
+        config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace), workspace=workspace)
         directories = [workspace]
         if workspace == launcher.parent.parent / "Workspace":
             root = workspace.parent
             modes = {tool: options["approval_mode"] for tool, options in config.get("tools", {}).items()
                      if "approval_mode" in options}
-            codex_config(root / ".codex" / "config.toml", server, tool_defaults=modes)
+            codex_config(root / ".codex" / "config.toml", server, tool_defaults=modes,
+                         workspace=workspace, trusted_roots=(root,))
             root_rules = root / "AGENTS.md"
             if not root_rules.exists():
                 write_file(root_rules, ROOT_ENTRY_RULES)
@@ -156,10 +157,10 @@ def client_config(workspace: Path, launcher: Path, agent: str):
         return directories
     elif agent == "claude":
         path = workspace / ".mcp.json"
-        path_guard(path)
+        path_guard(path, workspace)
         existing = json.loads(path.read_text(encoding="utf-8-sig")).get("mcpServers", {}).get("aiws") if path.exists() else None
         if not uses_working_legacy_launcher(existing, workspace, type="stdio"):
-            config_json(path, {"type": "stdio", **server})
+            config_json(path, {"type": "stdio", **server}, workspace)
     return None
 
 
@@ -234,7 +235,7 @@ def install(workspace: Path, agent: str) -> None:
             write_file(path, content)
     if "claude" in clients:
         for name, text in office_skills(source).items():
-            save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"))
+            save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"), workspace)
 
     response = subprocess.check_output([*command, "doctor"], encoding="utf-8", env=env)
     health = json.loads(response)

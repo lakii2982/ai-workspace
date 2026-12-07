@@ -6,13 +6,15 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 from mcp.types import CallToolResult, TextContent
 import pytest
 
 from aiws.mcp_server import server as mcp_server
-from install_workspace import PREVIOUS_RULES, require_mcp_probe_success
+from desktop_install import path_guard
+from install_workspace import PREVIOUS_RULES, require_mcp_probe_success, save as save_config
 
 
 def make_posix_installation(checkout, core, env):
@@ -177,3 +179,70 @@ def test_mcp_probe_preserves_core_error_details():
     response = CallToolResult(content=[TextContent(type="text", text="Connection closed")], isError=True)
     with pytest.raises(ValueError, match="MCP list_projects failed: Connection closed"):
         require_mcp_probe_success(response)
+
+
+def test_path_guard_allows_symlinked_alias_under_workspace(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "workspace"
+    real = workspace / "dotfiles" / "codex"
+    real.mkdir(parents=True)
+    alias = workspace / ".codex"
+    alias.symlink_to(real, target_is_directory=True)
+
+    path_guard(alias / "config.toml", workspace=workspace)
+
+
+def test_path_guard_rejects_symlink_escaping_trusted_roots(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    escape = workspace / "etc-alias"
+    escape.symlink_to(Path("/etc"), target_is_directory=True)
+
+    with pytest.raises(ValueError, match="regular configuration path"):
+        path_guard(escape / "passwd", workspace=workspace)
+
+
+def test_path_guard_rejects_symlinked_target_file(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    real = home / "real.toml"
+    real.write_text("existing\n", encoding="utf-8")
+    link = home / ".codex-config.toml"
+    link.symlink_to(real)
+
+    with pytest.raises(ValueError, match="regular configuration path"):
+        path_guard(link)
+
+
+def test_install_workspace_save_writes_through_dotfiles_symlink(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    dotfiles = tmp_path / "dotfiles" / "codex"
+    dotfiles.mkdir(parents=True)
+    (home / ".codex").symlink_to(dotfiles, target_is_directory=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    save_config(home / ".codex" / "config.toml", b'[mcp_servers.aiws]\n', workspace=workspace)
+
+    assert (dotfiles / "config.toml").read_bytes() == b'[mcp_servers.aiws]\n'
+
+
+def test_path_guard_accepts_plain_and_system_temp_paths(tmp_path):
+    plain = tmp_path / "plain" / "config.toml"
+    plain.parent.mkdir()
+    path_guard(plain)
+    save_config(plain, b"ok\n")
+    assert plain.read_bytes() == b"ok\n"
+
+    # The system temp path passes the /var symlink on macOS, and /tmp is an
+    # alias for /private/tmp; neither prefix is itself a reason to reject.
+    path_guard(Path(tempfile.gettempdir()) / "aiws-path-guard.toml")
+    path_guard(Path("/tmp") / "aiws-path-guard.toml")
