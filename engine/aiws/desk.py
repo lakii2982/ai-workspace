@@ -95,6 +95,8 @@ class Desktop:
         record = load(meta)
         if 'committed' in record:
             return {**record['committed'], 'job_revision': self.jobs.get(jid)['revision']}
+        if 'received' in record:
+            raise Error('INVALID_STATE', 'Controlled copy was already received as an original')
         data = self.w.path(record['path']).read_bytes()
         target = self.w.path(record['source'])
         incoming = hashlib.sha256(data).hexdigest()
@@ -223,11 +225,16 @@ class Desktop:
         return result
 
     def read_sent_version(self, project_id, sent_id):
-        record = next((item for item in self.list_sent(project_id, limit=100)['items']
-                       if item['sent_id'] == identifier(sent_id)), None)
-        if record is None:
+        self.w.project_for(project_id)
+        sent_id = identifier(sent_id)
+        folder = self.w.path(Path('.workspace/sent', project_id))
+        for path in folder.rglob('*.json'):
+            record = load(self.w.path(path.relative_to(self.w.root)))
+            if record['sent_id'] == sent_id:
+                break
+        else:
             raise Error('NOT_FOUND', 'Sent record not found')
-        version = record['version']
+        version = self.sent_version(record)
         if version['state'] == 'unavailable':
             raise Error('NOT_FOUND', 'Recorded version is unavailable')
         content=self.w.path(version['path']).read_bytes()
