@@ -4,9 +4,10 @@ import datetime as dt
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
 import unicodedata
+from copy import deepcopy
+from pathlib import Path
 
 from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_shared_bytes, read_utf8, replace_file, resolve_path
 
@@ -60,12 +61,24 @@ def load(path):
         raise Error('SCHEMA_UNSUPPORTED', 'Expected schema_version 1')
     return value
 
+
+def _file_version(path):
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 class Workspace:
     def __init__(self, root):
         self.root = resolve_path(Path(root).expanduser())
         self.state = self.root / '.workspace'
-        self._projects_cache = None
-        self._project_lookup = {}
+        self._project_metadata = {}
+        self._project_paths = {}
+        self._job_cache = {}
+        self._remote_projects = None
+        self._remote_project_lookup = {}
 
     def path(self, relative):
         p = Path(relative)
@@ -89,7 +102,63 @@ class Workspace:
         folder.mkdir(parents=True, exist_ok=True)
         name = hashlib.sha256(key.encode()).hexdigest()
         with file_lock(folder / name):
+            # Read-modify-write callers must start from the state protected by
+            # the lock, even if they read the same record while waiting for it.
+            if key.startswith('job:'):
+                self.invalidate_job_cache(key.removeprefix('job:'))
+            elif key == 'projects':
+                self.invalidate_projects_cache()
             yield
+
+    def invalidate_job_cache(self, jid):
+        self._job_cache.pop(jid, None)
+
+    def invalidate_projects_cache(self):
+        self._project_metadata.clear()
+        self._project_paths.clear()
+        self._remote_projects = None
+        self._remote_project_lookup.clear()
+        # Task validation depends on registered project paths and scope.
+        self._job_cache.clear()
+
+    def read_job(self, jid, path, validate):
+        version = _file_version(path)
+        cached = self._job_cache.get(jid)
+        if cached is not None and cached[0] == version and all(
+                _file_version(self.path(relative)) == known for relative, known in cached[2]):
+            job = cached[1]
+            # A referenced file or directory can become an alias even though
+            # the task and project metadata have not changed.
+            for artifact in job['artifacts']:
+                self.path(artifact['path'])
+            return deepcopy(job)
+        self.invalidate_job_cache(jid)
+        if version is None:
+            raise Error('NOT_FOUND', 'Job not found')
+        job = validate(load(path))
+        # Keep only validated snapshots and never associate bytes read during a
+        # concurrent replacement with the replacement file's version.
+        projects = []
+        for pid in job['scope']['project_ids']:
+            meta = self._project_paths.get(pid)
+            known = self._project_metadata.get(meta)
+            if known is None:
+                return job
+            projects.append((meta.relative_to(self.root), known[0]))
+        if job['job_id'] == jid and _file_version(path) == version:
+            self._job_cache[jid] = version, deepcopy(job), projects
+        return job
+
+    def _read_project_metadata(self, meta):
+        version = _file_version(meta)
+        cached = self._project_metadata.get(meta)
+        if cached is not None and cached[0] == version:
+            return deepcopy(cached[1])
+        self._project_metadata.pop(meta, None)
+        data = load(meta)
+        if version is not None and _file_version(meta) == version:
+            self._project_metadata[meta] = version, deepcopy(data)
+        return data
 
     def path_lock_key(self, relative):
         return 'file:' + os.path.normcase(self.path(relative).relative_to(self.root).as_posix())
@@ -105,38 +174,44 @@ class Workspace:
         backfilled = backfill(self)
         # Backfill scanned the project list; do not leave that snapshot cached
         # on a long-lived instance (init historically never populated it).
-        self._projects_cache = None
+        self.invalidate_projects_cache()
         return {'workspace':str(self.root),'schema_version':1,'memory_backfill':backfilled}
 
     def projects(self):
-        if self._projects_cache is not None:return self._projects_cache
         from .remote_store import enabled, RemoteStore
         if enabled(self):
-            self._projects_cache=RemoteStore(self).projects()
-            return self._projects_cache
-        result, seen = [], set()
+            if self._remote_projects is None:
+                self._remote_projects = RemoteStore(self).projects()
+            return deepcopy(self._remote_projects)
+        result, paths = [], {}
         for meta in sorted(self.path('项目').rglob('.project.json')):
             meta = self.path(meta.relative_to(self.root))
-            data = load(meta)
+            data = self._read_project_metadata(meta)
             pid = data.get('project_id')
-            if not isinstance(pid,str) or not pid.startswith('PRJ-') or pid in seen:
+            if not isinstance(pid,str) or not pid.startswith('PRJ-') or pid in paths:
                 raise Error('DUPLICATE_PROJECT','Invalid or duplicate project identity')
-            seen.add(pid)
+            paths[pid] = meta
             result.append({**data,'path':meta.parent.relative_to(self.root).as_posix()})
-        self._projects_cache=result
+        self._project_paths = paths
         return result
 
     def project_for(self,project_id):
-        if project_id in self._project_lookup:return self._project_lookup[project_id]
         from .remote_store import enabled,RemoteStore
         if enabled(self):
-            remote=RemoteStore(self);row=remote.read_row('projects',project_id)
-            if not row:raise Error('INVALID_SCOPE','Unknown project')
-            value=remote.decode('projects',row)
-        else:
-            value=next((p for p in self.projects() if p['project_id']==project_id),None)
-            if not value:raise Error('INVALID_SCOPE','Unknown project')
-        self._project_lookup[project_id]=value
+            if project_id not in self._remote_project_lookup:
+                remote=RemoteStore(self);row=remote.read_row('projects',project_id)
+                if not row:raise Error('INVALID_SCOPE','Unknown project')
+                self._remote_project_lookup[project_id] = remote.decode('projects',row)
+            return deepcopy(self._remote_project_lookup[project_id])
+        meta = self._project_paths.get(project_id)
+        if meta is not None:
+            relative = meta.relative_to(self.root)
+            if self.path(relative).exists():
+                value = self._read_project_metadata(meta)
+                if value.get('project_id') == project_id:
+                    return {**value, 'path': relative.parent.as_posix()}
+        value=next((p for p in self.projects() if p['project_id']==project_id),None)
+        if not value:raise Error('INVALID_SCOPE','Unknown project')
         return value
 
     def project_query(self,query='',limit=20,offset=0):
@@ -154,7 +229,6 @@ class Workspace:
         from .remote_store import enabled, RemoteStore
         name = normalize_project_name(name)
         with self.lock('projects'):
-            self._projects_cache = None
             projects = self.projects()
             if any(p['name']==name for p in projects):raise Error('CONFLICT','Project name exists')
             if not invalid_windows_component(name) and self.path('项目/'+name).exists():
@@ -165,6 +239,7 @@ class Workspace:
             target.mkdir()
             for sub in ['资料','工作','成果','记忆','记忆/条目']: (target/sub).mkdir()
             data = {'schema_version':1,'project_id':pid,'name':name,'aliases':[],'status':'active'}
+            self.invalidate_projects_cache()
             put_json(target/'.project.json',data)
             atomic(target/'记忆/TIMELINE.md',f'# {name} 时间线\n\n项目编号：{pid}\n'.encode())
             from .memories import Memories
@@ -172,7 +247,6 @@ class Workspace:
             atomic(target/'PROJECT.md',f'# {name}\n\n项目编号：{pid}\n\n## 背景\n待补充\n\n## 目标\n待补充\n\n## 范围\n本项目资料与成果\n\n## 关键角色\n本地用户：确认与验收\n\n## 当前里程碑\n已立项\n\n## 有效决策\n暂无\n\n## 待确认事项\n暂无\n\n## 权威资料目录\n资料/\n'.encode())
             if enabled(self):
                 RemoteStore(self).write('projects',pid,{**data,'path':target.relative_to(self.root).as_posix()})
-            self._projects_cache=None
             created=next(p for p in self.projects() if p['project_id']==pid)
         # Git stays opt-in (AGENTS.md), but the caller must see that it is off.
         return {**created,'git':{'enabled':False,'hint':'Call initialize_project_git to enable change tracking for this project'}}
@@ -204,7 +278,7 @@ class Workspace:
         if len(parts)>=3 and parts[0]=='项目':
             meta=self.path(str(Path(*parts[:2])/'.project.json'))
             if meta.exists():
-                p=self.project_for(load(meta)['project_id'])
+                p=self.project_for(self._read_project_metadata(meta)['project_id'])
                 if not Path(relative).is_relative_to(p['path']):raise Error('INVALID_SCOPE','Project path drift')
                 status='draft' if '工作' in parts else 'archived' if '归档' in parts else 'original'
                 return 'project',p['project_id'],status

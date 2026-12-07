@@ -115,6 +115,8 @@ class RemoteStore:
         data['directories']=j.get('directories') or [{'project_id':p['project_id'],'work':p['path']+'/工作/'+j.get('directory_name',j['job_id']),'deliverables':p['path']+'/成果/'+j.get('directory_name',j['job_id'])} for p in [self.w.project_for(pid) for pid in j['scope']['project_ids']]]
         return self.write('jobs',j['job_id'],data,expected_revision,bootstrap=bootstrap)
     def write(self,entity,identity,data,expected_revision=None,bootstrap=False):
+        if entity == 'projects':
+            self.w.invalidate_projects_cache()
         fields=self.fields(entity,data)
         sha=hashlib.sha256(packed(data).encode()).hexdigest()
         fields.update({'执行数据':packed(data),'数据指纹':sha})
@@ -189,6 +191,7 @@ class RemoteStore:
             if entity=='jobs':
                 from .jobs import Jobs
                 mirror=Jobs(self.w).file(item['identity'])
+                self.w.invalidate_job_cache(item['identity'])
                 put_json(mirror,self.job(item['identity']))
                 # Derived, not reconciled: checkpoints/ are immutable snapshots
                 # of local commit events, and HANDOFF.md is a view rebuilt by the
@@ -205,8 +208,7 @@ class RemoteStore:
                 local=load(target) if target.exists() else {}
                 mirror={k:v for k,v in data.items() if k!='path'}
                 mirror['schema_version']=local.get('schema_version',data.get('schema_version',1))
+                self.w.invalidate_projects_cache()
                 put_json(target,mirror)
-                self.w._projects_cache=None
-                self.w._project_lookup.pop(item['identity'],None)
             path.unlink();recovered.append(item['identity'])
         return {'recovered':recovered,'unresolved':unresolved,'derived_not_reconciled':derived_not_reconciled}

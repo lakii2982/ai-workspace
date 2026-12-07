@@ -284,11 +284,10 @@ class Jobs:
         if enabled(self.w):
             self.file(jid)
             return self.validate(RemoteStore(self.w).job(jid))
-        p=self.file(jid)
-        if not p.exists():raise Error('NOT_FOUND','Job not found')
-        return self.validate(load(p))
+        return self.w.read_job(jid, self.file(jid), self.validate)
     def persist(self,j):
         self.validate(j)
+        self.w.invalidate_job_cache(j['job_id'])
         from .remote_store import enabled, RemoteStore
         if enabled(self.w):RemoteStore(self.w).write_job(j,j['revision']-1)
         folder=self.file(j['job_id']).parent
