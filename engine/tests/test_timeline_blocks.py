@@ -1,6 +1,8 @@
 import pytest
 
 from aiws.core import Error, Workspace, digest
+from aiws.jobs import Jobs
+from aiws.service import Service
 from aiws.timeline import Timeline
 
 
@@ -77,8 +79,68 @@ def test_replay_of_the_same_event_is_idempotent(tmp_path):
     assert first['hash'] == again['hash']
 
 
+def test_history_keeps_suspended_predecessor_once_in_pending_review(tmp_path):
+    t, pid, path, add = setup(tmp_path)
+    add('predecessor', memory=memory())
+    add('unrelated', memory=memory())
+    add('replacement-a', summary='第一处替代', memory=memory(supersedes=['predecessor']))
+    add('replacement-b', summary='第二处替代', memory=memory(supersedes=['predecessor']))
+    text = path.read_text(encoding='utf-8')
+    path.write_text(
+        text.replace('| 第一处替代\n', '| 手改第一处\n')
+            .replace('| 第二处替代\n', '| 手改第二处\n'),
+        encoding='utf-8',
+    )
+
+    for view in ('current', 'history'):
+        result = t.list_memory(pid, view=view)
+        assert [row['event_id'] for row in result['items']] == ['unrelated']
+        pending = result['pending_review']
+        assert [row['event_id'] for row in pending] == [
+            'replacement-a', 'replacement-b', 'predecessor',
+        ]
+        assert pending[-1]['derived_state'] == 'needs_review'
+        assert pending[-1]['replaced_by'] == ['replacement-a', 'replacement-b']
+
+    predecessor = t.read_memory(pid, 'predecessor')
+    assert {row['event_id'] for row in predecessor['history']} == {
+        'replacement-a', 'replacement-b',
+    }
+
+
+def test_timeline_append_and_work_file_use_same_canonical_lock(tmp_path, monkeypatch):
+    t, pid, _, _ = setup(tmp_path)
+    scope = dict(project_ids=[pid], include_company=False,
+                 include_professional=False, topic_ids=[])
+    job = Jobs(t.w).create('记录进度', '准备项目材料', scope)
+    locked_keys = []
+    original_lock = Workspace.lock
+
+    def track_lock(workspace, key):
+        locked_keys.append(key)
+        return original_lock(workspace, key)
+
+    monkeypatch.setattr(Workspace, 'lock', track_lock)
+    written = Service(tmp_path).call('write_work_file', dict(
+        jid=job['job_id'], project_id=pid, name='TIMELINE.md', content='# Project timeline\n',
+    ))
+    canonical_key = t.w.path_lock_key(written['path'])
+    assert canonical_key in locked_keys
+    locked_keys.clear()
+
+    # Point the timeline at the draft through a second spelling of the same path.
+    relative = './' + written['path']
+    monkeypatch.setattr(t, '_path', lambda project_id: (relative, t.w.path(relative)))
+    t.append(
+        project_id=pid, event_id='evt-1', event_date='2026-11-25', record_date='2026-11-25',
+        kind='fact', summary='记录进度', status='有效', impact='范围', owner='我',
+        next_action='继续', sources=['来源'], expected_hash=written['hash'],
+    )
+
+    assert locked_keys == [canonical_key]
+
+
 def test_doctor_counts_unstructured_blocks(tmp_path):
-    from aiws.service import Service
     t, pid, path, add = setup(tmp_path)
     path.write_text('# 项目时间线\n\n<!-- event:evt-old hash:' + 'a' * 64
                     + ' -->\n旧正文\n')

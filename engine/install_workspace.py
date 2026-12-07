@@ -17,6 +17,11 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 # Fingerprints of the default rules shipped before AIWS became mandatory.
+# Migration only: workspaces installed before managed-rules fingerprints
+# existed have no record, so this list is the only way to distinguish a stale
+# default copy from user-customized rules. New installs record the SHA-256 of
+# the rules they wrote in .workspace/config.json and never consult this list
+# again; extend it only while old workspaces still lack that record.
 PREVIOUS_RULES = {
     '6a06c5f04f4ce42779e3dd4e813db281f1ce25667777c82dfdc466cd5fede42e',
     '9b505413a1100adece787c914105c6b1333e41a9676bf25af449e8923ec1dbca',
@@ -30,6 +35,8 @@ PREVIOUS_RULES = {
     'f7fe38b67f8f2133e25f9b9ab39ca8987e5f38aabd29742de9d23084f6874832',
     '44848b50cf0403a4f9e0bb061ada4c5f9aaa08dff8c3d6a3e5c8cdf9180f345c',
 }
+
+RULES_FINGERPRINT = "managed_rules_sha256"
 
 
 def is_link(path: Path) -> bool:
@@ -49,6 +56,54 @@ def write_file(path: Path, content: str) -> None:
             file.write(content)
     except FileExistsError:
         check_file(path, content)
+
+
+def rules_digest(data: bytes) -> str:
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def managed_rules_digest(state: Path):
+    try:
+        record = json.loads((state / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = record.get(RULES_FINGERPRINT) if isinstance(record, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def remember_rules_digest(state: Path, content: str) -> None:
+    marker = state / "config.json"
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            record = {"schema_version": 1}
+    except (OSError, ValueError):
+        record = {"schema_version": 1}
+    digest = rules_digest(content.encode("utf-8"))
+    if record.get(RULES_FINGERPRINT) == digest:
+        return
+    record[RULES_FINGERPRINT] = digest
+    save(marker, (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def sync_rules(path: Path, content: str, state: Path) -> bool:
+    """Update managed AGENTS.md copies; return True when the user customized it."""
+    if not path.exists():
+        write_file(path, content)
+        remember_rules_digest(state, content)
+        return False
+    digest = rules_digest(path.read_bytes())
+    if digest == rules_digest(content.encode("utf-8")):
+        remember_rules_digest(state, content)
+        return False
+    if digest in PREVIOUS_RULES or digest == managed_rules_digest(state):
+        save(path, content.encode("utf-8"))
+        remember_rules_digest(state, content)
+        return False
+    # Customized rules are kept, but keeping them silently hides new
+    # capabilities (entry memory only activates once the rules mention
+    # save_memory_note), so the report must say so.
+    return True
 
 
 def uses_working_legacy_launcher(existing, workspace: Path, **fields) -> bool:
@@ -172,18 +227,11 @@ def install(workspace: Path, agent: str) -> None:
     custom_rules = []
     for path, content in documents:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            write_file(path, content)
-        elif path.read_text(encoding="utf-8") == content:
-            continue
-        elif path.name == "AGENTS.md":
-            if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() in PREVIOUS_RULES:
-                save(path, content.encode("utf-8"))
-            else:
-                # Customized rules are kept, but keeping them silently hides
-                # new capabilities (entry memory only activates once the
-                # rules mention save_memory_note), so the report must say so.
+        if path.name == "AGENTS.md":
+            if sync_rules(path, content, state):
                 custom_rules.append(str(path))
+        elif not path.exists():
+            write_file(path, content)
     if "claude" in clients:
         for name, text in office_skills(source).items():
             save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"))

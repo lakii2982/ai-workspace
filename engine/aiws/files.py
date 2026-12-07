@@ -35,6 +35,9 @@ class Files:
             if (record.get('copy_id')!=copy_id or Path(record.get('source',''))!=Path(expected_source)
                     or Path(record.get('path',''))!=Path(expected_copy)):
                 raise Error('INVALID_SCOPE','Controlled copy does not belong to this job, project, and filename')
+            # A committed checkout has already been saved as a draft.
+            if 'committed' in record:
+                raise Error('INVALID_STATE','Controlled copy was already committed as a draft')
             copy_path=self.w.path(expected_copy)
             if not copy_path.is_file():raise Error('NOT_FOUND','Controlled attachment copy missing')
             content=copy_path.read_bytes()
@@ -64,7 +67,9 @@ class Files:
         if edits.is_dir():
             for meta in edits.glob('*/record.json'):
                 record=load(meta)
-                if Path(record.get('source',''))==Path(relative) and 'committed' not in record:
+                # Receiving a copy as an original closes its checkout too.
+                if ('committed' not in record and 'received' not in record
+                        and Path(record.get('source',''))==Path(relative)):
                     raise Error('INVALID_STATE','An open checkout still points at this file; commit or discard it first')
         decisions=self.w.path(f'.workspace/decisions/{project_id}/{jid}')
         if decisions.is_dir():

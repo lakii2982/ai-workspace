@@ -5,8 +5,6 @@ return bounded, human-distinguishable candidates and the original intent with
 zero writes; only explicit facts (project, alias, task, previously bound
 session) or an explicit create_project/new_task decision proceed further.
 """
-import hashlib
-
 from .core import Error
 from .jobs import Jobs
 from .scenarios import Scenarios
@@ -114,15 +112,12 @@ class Entry:
         title = intent.splitlines()[0].strip()[:TITLE_LIMIT] or intent[:TITLE_LIMIT]
         scope = {'include_company': False, 'include_professional': False,
                  'project_ids': [pid], 'topic_ids': []}
-        request_file = self.w.path('.workspace/create-requests/'
-                                   + hashlib.sha256(request_id.encode()).hexdigest() + '.json')
-        replayed = request_file.exists()
         job = self.jobs.create(title=title, goal=intent, scope=scope, acceptance=[],
                                agent='open_work', request_id=request_id)
         result = self._open_jid(intent, job['job_id'], project_id=pid, session_id=session_id,
                                 created={'project': created_project, 'task': True},
                                 request_id=request_id, switch_session=True)
-        result['replayed'] = replayed
+        result['replayed'] = job['replayed']
         result['project_sources'] = self._project_sources(pid)
         return result
 

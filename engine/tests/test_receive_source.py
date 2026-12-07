@@ -54,6 +54,21 @@ def test_same_content_retry_is_idempotent(tmp_path):
     assert len(list(svc.w.path('.workspace/history/events').glob('*.json')))==events
     assert len(svc.call('resume_job',{'jid':job['job_id'],'detail':'full'})['artifacts'])==1
 
+def test_receive_rejects_a_committed_checkout(tmp_path):
+    svc, project, _, job, _ = make(tmp_path)
+    name = '方案.md'
+    checkout = svc.call('checkout_draft', dict(jid=job['job_id'], project_id=project['project_id'],
+                                               name=name, create=True))
+    svc.w.path(checkout['path']).write_bytes(b'work draft')
+    commit_args = dict(jid=job['job_id'], copy_id=checkout['copy_id'])
+    draft = svc.call('commit_draft', commit_args)
+
+    with pytest.raises(Error) as error:
+        receive(svc, job, project['project_id'], name=name, copy_id=checkout['copy_id'])
+    assert error.value.code == 'INVALID_STATE'
+    assert not svc.w.path(Path(project['path']) / '资料' / name).exists()
+    assert svc.call('commit_draft', commit_args) == draft
+
 def test_different_content_never_silently_overwrites(tmp_path):
     svc,a,b,job,scope=make(tmp_path)
     first=receive(svc,job,a['project_id'],name='报价.txt',content='第一版',confirm=True)

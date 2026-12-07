@@ -15,6 +15,14 @@ class Error(Exception):
         self.code, self.message = code, message
         super().__init__(message)
 
+def normalize_project_name(name):
+    if not isinstance(name, str):
+        raise Error('INVALID_NAME', 'Project name must be one directory component')
+    name = unicodedata.normalize('NFC', name.strip())
+    if not name or '/' in name or '\\' in name or name in ('.', '..'):
+        raise Error('INVALID_NAME', 'Project name must be one directory component')
+    return name
+
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
@@ -44,6 +52,8 @@ def put_json(path, value):
 def load(path):
     try:
         value = json.loads(read_utf8(path))
+    except (FileNotFoundError, NotADirectoryError) as e:
+        raise Error('NOT_FOUND', f'Missing data file: {Path(path).name}') from e
     except (OSError, ValueError) as e:
         raise Error('INVALID_DATA', f'Cannot read {Path(path).name}: {type(e).__name__}') from e
     if not isinstance(value, dict) or value.get('schema_version') != 1:
@@ -141,10 +151,10 @@ class Workspace:
         return {'items':[{k:p[k] for k in ('project_id','name','status','path')} for p in rows[offset:offset+limit]],'has_more':len(rows)>offset+limit,'next_offset':offset+limit if len(rows)>offset+limit else None}
 
     def project_create(self, name):
-        if not isinstance(name,str) or not name.strip() or '/' in name or '\\' in name or name in ('.','..'):
-            raise Error('INVALID_NAME','Project name must be one directory component')
-        name = unicodedata.normalize('NFC',name.strip())
+        from .remote_store import enabled, RemoteStore
+        name = normalize_project_name(name)
         with self.lock('projects'):
+            self._projects_cache = None
             projects = self.projects()
             if any(p['name']==name for p in projects):raise Error('CONFLICT','Project name exists')
             if not invalid_windows_component(name) and self.path('项目/'+name).exists():
@@ -160,10 +170,10 @@ class Workspace:
             from .memories import Memories
             atomic(target/'记忆/MEMORY.md',Memories.index_text(data,[]).encode())
             atomic(target/'PROJECT.md',f'# {name}\n\n项目编号：{pid}\n\n## 背景\n待补充\n\n## 目标\n待补充\n\n## 范围\n本项目资料与成果\n\n## 关键角色\n本地用户：确认与验收\n\n## 当前里程碑\n已立项\n\n## 有效决策\n暂无\n\n## 待确认事项\n暂无\n\n## 权威资料目录\n资料/\n'.encode())
-        from .remote_store import enabled, RemoteStore
-        if enabled(self):RemoteStore(self).write('projects',pid,{**data,'path':target.relative_to(self.root).as_posix()})
-        self._projects_cache=None
-        created=next(p for p in self.projects() if p['project_id']==pid)
+            if enabled(self):
+                RemoteStore(self).write('projects',pid,{**data,'path':target.relative_to(self.root).as_posix()})
+            self._projects_cache=None
+            created=next(p for p in self.projects() if p['project_id']==pid)
         # Git stays opt-in (AGENTS.md), but the caller must see that it is off.
         return {**created,'git':{'enabled':False,'hint':'Call initialize_project_git to enable change tracking for this project'}}
 
@@ -179,6 +189,8 @@ class Workspace:
 
     def classify(self, relative):
         parts = Path(relative).parts
+        if not parts:
+            raise Error('INVALID_SCOPE', 'Path is not a managed knowledge path')
         if parts[0]=='公司知识': return 'company',None,'original'
         if parts[0]=='专业知识': return 'professional',None,'original'
         if len(parts)>=3 and parts[0]=='项目':

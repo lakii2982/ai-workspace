@@ -4,7 +4,9 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -141,8 +143,8 @@ def test_new_task_creation_is_intentional_idempotent_and_distinct(tmp_path):
     with pytest.raises(Error):
         s.call('open_work', dict(intent=intent, project='新工作项目', new_task=True))
     assert snapshot(w) == before  # the rejected creation left nothing behind
-    opened = s.call('open_work', dict(intent=intent, project='新工作项目',
-                                      new_task=True, request_id='chat-2026-01'))
+    request = dict(intent=intent, project='新工作项目', new_task=True, request_id='chat-2026-01')
+    opened = s.call('open_work', request)
     jid = opened['work']['job_id']
     assert opened['status'] == 'opened' and opened['created'] == {'project': False, 'task': True}
     assert opened['replayed'] is False and opened['request_id'] == 'chat-2026-01'
@@ -151,9 +153,8 @@ def test_new_task_creation_is_intentional_idempotent_and_distinct(tmp_path):
     assert opened['work']['scope']['project_ids'] == [p['project_id']]
     assert opened['project_sources'] == dict(project_id=p['project_id'], folder='资料/',
                                              count=0, items=[], has_more=False)
-    # Retry with the same request_id replays the same task, in this or another process.
-    again = s.call('open_work', dict(intent=intent, project='新工作项目',
-                                     new_task=True, request_id='chat-2026-01'))
+    # Retry through a fresh service to verify the persisted request is reused.
+    again = Service(tmp_path).call('open_work', request)
     assert again['work']['job_id'] == jid and again['replayed'] is True
     assert len(Jobs(w).list()) == 1
     # A different request_id is distinct work, never a hijack of the active job.
@@ -161,9 +162,35 @@ def test_new_task_creation_is_intentional_idempotent_and_distinct(tmp_path):
                                      new_task=True, request_id='chat-2026-02'))
     assert other['work']['job_id'] != jid and other['replayed'] is False
     assert len(Jobs(w).list()) == 2
-    with pytest.raises(Error):
+    with pytest.raises(Error, match='Request ID reused') as reused:
         s.call('open_work', dict(intent='复用被拒绝', project='新工作项目',
                                  new_task=True, request_id='chat-2026-01'))
+    assert reused.value.code == 'CONFLICT'
+
+
+def test_concurrent_open_work_same_request_replays_exactly_once(tmp_path, monkeypatch):
+    w, (p,) = workspace(tmp_path, ['并发项目'])
+    request = dict(intent='整理台账', project=p['project_id'], new_task=True,
+                   request_id='concurrent-open-work')
+    ready = Barrier(2)
+    lock = Workspace.lock
+
+    def synchronize_creation(self, key):
+        # Both calls reach the creation lock before either can allocate or replay.
+        if key == 'jobs-create':
+            ready.wait(timeout=10)
+        return lock(self, key)
+
+    monkeypatch.setattr(Workspace, 'lock', synchronize_creation)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(Service(tmp_path).call, 'open_work', request) for _ in range(2)]
+        first, second = [future.result(timeout=20) for future in futures]
+
+    assert first['status'] == second['status'] == 'opened'
+    jid = first['work']['job_id']
+    assert second['work']['job_id'] == jid
+    assert [job['job_id'] for job in Jobs(w).list()] == [jid]
+    assert sorted([first['replayed'], second['replayed']]) == [False, True]
 
 
 def test_create_project_only_when_explicit_and_unmatched(tmp_path):
@@ -387,15 +414,30 @@ def test_remote_mode_open_work_uses_existing_contracts(tmp_path, monkeypatch):
     assert replay['work']['job_id'] == jid and replay['replayed'] is True
     assert len(rows['jobs']) == 1
 
+    # The authoritative row can outlive a failed write of the local mirror.
+    Jobs(w).file(jid).parent.rename(tmp_path / 'unmirrored-job')
+    request_id = 'stale-remote-entry'
+    intent = '补录远端任务'
+    key = hashlib.sha256(request_id.encode()).hexdigest()
+    payload = dict(title=intent, goal=intent, scope=scope(project['project_id']),
+                   acceptance=[], agent='open_work')
+    put_json(w.path(f'.workspace/create-requests/{key}.json'),
+             dict(schema_version=1, payload=payload, jid=jid))
+    repaired = s.call('open_work', dict(intent=intent, project='远端项目',
+                                        new_task=True, request_id=request_id))
+    assert repaired['replayed'] is False and repaired['work']['job_id'] == 'JOB-0002'
+    assert repaired['work']['goal'] == intent
+    assert len(rows['jobs']) == 2 and rows['jobs'][remote_row['record_id']] == remote_row
+
 
 def test_cli_call_open_work(tmp_path):
     w, (p,) = workspace(tmp_path, ['命令行项目'])
     # Pin this worktree's engine so the subprocess cannot fall back to an
     # installed copy; relative PYTHONPATH entries break under a different cwd.
     env = {**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    call = [sys.executable, '-m', 'aiws', '--workspace', str(w.root), 'call', 'open_work', '--params']
     params = json.dumps(dict(intent='盘点台账', project='命令行项目'), ensure_ascii=False)
-    run = subprocess.run([sys.executable, '-m', 'aiws', '--workspace', str(w.root),
-                          'call', 'open_work', '--params', params],
+    run = subprocess.run([*call, params],
                          cwd=str(tmp_path), capture_output=True, text=True, env=env)
     out = json.loads(run.stdout)
     assert out['ok'], out
@@ -405,12 +447,19 @@ def test_cli_call_open_work(tmp_path):
     assert Jobs(w).list() == []
     params = json.dumps(dict(intent='盘点台账', project='命令行项目', new_task=True,
                              request_id='cli-entry-1'), ensure_ascii=False)
-    run = subprocess.run([sys.executable, '-m', 'aiws', '--workspace', str(w.root),
-                          'call', 'open_work', '--params', params],
+    run = subprocess.run([*call, params],
                          cwd=str(tmp_path), capture_output=True, text=True, env=env)
     out = json.loads(run.stdout)
     assert out['ok'] and out['result']['status'] == 'opened'
     assert out['result']['work']['goal'] == '盘点台账'
+    assert out['result']['replayed'] is False
+    jid = out['result']['work']['job_id']
+    retry = subprocess.run([*call, params],
+                           cwd=str(tmp_path), capture_output=True, text=True, env=env)
+    replay = json.loads(retry.stdout)
+    assert replay['ok'] and replay['result']['status'] == 'opened'
+    assert replay['result']['work']['job_id'] == jid
+    assert replay['result']['replayed'] is True
     assert len(Jobs(w).list()) == 1
 
 

@@ -1,3 +1,7 @@
+from contextlib import contextmanager
+import hashlib
+from unittest.mock import patch
+
 import pytest
 from aiws.core import Workspace, Error
 from aiws.memories import Memories
@@ -87,6 +91,32 @@ def test_list_read_links_and_types(tmp_path):
     assert m.list(pid)['broken_links'] == [{'name': 'placeholder', 'link': 'not-written-yet'}]
 
 
+@pytest.mark.parametrize('operation', ['create', 'update', 'replay'])
+def test_save_returns_read_fields_from_one_scan(tmp_path, operation):
+    w, pid, m = setup(tmp_path)
+    linked = m.save(pid, 'linked', '相关要求', 'reference', '# 要求\n\n见 [[subject]]。')
+    w.path(linked['path']).with_name('bad.md').write_text('缺少元数据\n', encoding='utf-8')
+    content = '# 主题\n\n见 [[linked]] 和 [[missing]]。'
+    expected_hash = None
+    if operation != 'create':
+        initial_content = content if operation == 'replay' else '# 原有正文'
+        initial = m.save(pid, 'subject', '主题说明', 'user', initial_content, source='JOB-0001')
+        expected_hash = initial['hash']
+
+    with patch.object(m, '_scan', wraps=m._scan) as scan:
+        saved = m.save(pid, 'subject', '主题说明', 'user', content, source='JOB-0001',
+                       expected_hash=expected_hash)
+    scan.assert_called_once_with(pid)
+
+    read = m.read(pid, 'subject')
+    index_hash = hashlib.sha256(w.path(read['index_path']).read_bytes()).hexdigest()
+    assert saved == {**read, 'created_memory': operation == 'create',
+                     'replayed': operation == 'replay', 'index_hash': index_hash}
+    assert [link['exists'] for link in saved['links']] == [True, False]
+    assert saved['backlinks'] == [{'name': 'linked', 'description': '相关要求'}]
+    assert len(saved['warnings']) == 1
+
+
 def test_hash_gates_validation_and_delete(tmp_path):
     w, pid, m = setup(tmp_path)
     first = user_note(m, pid)
@@ -126,6 +156,44 @@ def test_hash_gates_validation_and_delete(tmp_path):
     with pytest.raises(Error) as gone:
         m.read(pid, 'report-style')
     assert gone.value.code == 'NOT_FOUND'
+    with pytest.raises(Error) as deleted_again:
+        m.delete(pid, 'report-style', expected_hash=updated['hash'])
+    assert deleted_again.value.code == 'NOT_FOUND'
+
+
+def test_delete_reports_missing_after_another_writer_acquires_lock(tmp_path, monkeypatch):
+    w, pid, m = setup(tmp_path)
+    original = user_note(m, pid)
+    other = Memories(Workspace(tmp_path))
+    lock = w.lock
+
+    @contextmanager
+    def lock_after_other_delete(key):
+        assert key == 'memory:' + pid
+        other.delete(pid, 'report-style', expected_hash=original['hash'])
+        with lock(key):
+            yield
+
+    monkeypatch.setattr(w, 'lock', lock_after_other_delete)
+    with pytest.raises(Error) as gone:
+        m.delete(pid, 'report-style', expected_hash=original['hash'])
+    assert gone.value.code == 'NOT_FOUND'
+
+
+def test_delete_rebuilds_index_from_the_same_scan(tmp_path):
+    w, pid, m = setup(tmp_path)
+    original = user_note(m, pid)
+    m.save(pid, 'z-link', '引用汇报偏好', 'reference', '# 引用\n\n见 [[report-style]]。')
+    user_note(m, pid, name='a-note')
+
+    with patch.object(m, '_scan', wraps=m._scan) as scan:
+        deleted = m.delete(pid, 'report-style', expected_hash=original['hash'])
+    scan.assert_called_once_with(pid)
+    assert deleted['backlinks'] == ['z-link']
+    assert deleted['index_hash'] == hashlib.sha256(w.path(original['index_path']).read_bytes()).hexdigest()
+    view = m.list(pid)
+    assert [item['name'] for item in view['items']] == ['z-link', 'a-note']
+    assert view['index_drift']['in_sync']
 
 
 def test_manual_edits_are_review_and_save_rebuilds_index(tmp_path):

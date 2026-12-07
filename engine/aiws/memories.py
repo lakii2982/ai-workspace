@@ -269,6 +269,9 @@ class Memories:
         if not _valid_name(name):
             raise Error('INVALID_ARGUMENT', 'Invalid memory name')
         _, index_rel, _, entries, warnings, _, _ = self._scan(project_id)
+        return self._read_result(project_id, name, index_rel, entries, warnings)
+
+    def _read_result(self, project_id, name, index_rel, entries, warnings):
         by_name = {entry['name']: entry for entry in entries}
         if name not in by_name:
             raise Error('NOT_FOUND', 'Memory not found; list_memory_notes shows the current index')
@@ -328,22 +331,18 @@ class Memories:
                 if previous:
                     created = previous['created'] or created
             updated = created if not previous else now()
-            if previous and (previous['description'] == description
-                             and previous['type'] == kind and previous['content'] == content.strip('\n')
-                             and previous['source'] == (source or '')):
-                # Replaying the same write still repairs a hand-edited index.
-                _, _, _, entries, _, _, _ = self._scan(project_id)
-                _, index_hash = self._write_index(project_id, project, entries)
-                result = self.read(project_id, name)
-                return {**result, 'replayed': True, 'created_memory': False,
-                        'index_hash': index_hash}
-            atomic(target, render(name, description, kind, content, created, updated,
-                                  source or '').encode('utf-8'))
-            _, _, _, entries, _, _, _ = self._scan(project_id)
+            replayed = (previous is not None and previous['description'] == description
+                        and previous['type'] == kind and previous['content'] == content.strip('\n')
+                        and previous['source'] == (source or ''))
+            if not replayed:
+                atomic(target, render(name, description, kind, content, created, updated,
+                                      source or '').encode('utf-8'))
+            # Replaying the same write still repairs a hand-edited index.
+            _, index_rel, _, entries, warnings, _, _ = self._scan(project_id)
             _, index_hash = self._write_index(project_id, project, entries)
-        result = self.read(project_id, name)
-        return {**result, 'replayed': False, 'created_memory': not exists,
-                'index_hash': index_hash}
+            result = self._read_result(project_id, name, index_rel, entries, warnings)
+            return {**result, 'replayed': replayed, 'created_memory': not exists,
+                    'index_hash': index_hash}
 
     def delete(self, project_id, name, expected_hash=None):
         if not _valid_name(name):
@@ -353,9 +352,9 @@ class Memories:
         project, _, entries_rel = self._paths(project_id)
         relative = entries_rel + '/' + name + '.md'
         target = self.w.path(relative)
-        if not target.is_file():
-            raise Error('NOT_FOUND', 'Memory not found; list_memory_notes shows the current index')
         with self.w.lock('memory:' + project_id):
+            if not target.is_file():
+                raise Error('NOT_FOUND', 'Memory not found; list_memory_notes shows the current index')
             actual = hashlib.sha256(target.read_bytes()).hexdigest()
             if expected_hash != actual:
                 raise Error('CONFLICT', 'Memory changed; read it again and retry with the current hash')
@@ -363,7 +362,7 @@ class Memories:
             backlinks = [entry['name'] for entry in entries
                          if name in entry['links'] and entry['name'] != name]
             target.unlink()
-            _, _, _, remaining, _, _, _ = self._scan(project_id)
+            remaining = [entry for entry in entries if entry['name'] != name]
             _, index_hash = self._write_index(project_id, project, remaining)
         return {'project_id': project_id, 'name': name, 'path': relative,
                 'deleted_hash': actual, 'backlinks': backlinks, 'index_hash': index_hash}
