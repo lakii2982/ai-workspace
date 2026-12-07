@@ -63,7 +63,7 @@ class Timeline:
         encoded = json.dumps(data, ensure_ascii=False).replace('-->', '\\u002d\\u002d>')
         chunk = (marker + '\n<!-- aiws-memory:' + encoded + ' -->\n'
                  + body + '<!-- /aiws-event -->\n')
-        with self.w.lock('file:' + relative):
+        with self.w.lock(self.w.path_lock_key(relative)):
             old = path.read_text(encoding='utf-8') if path.exists() else '# Project timeline\n'
             if f'<!-- event:{event_id} ' in old:
                 if chunk.strip() not in old:
@@ -89,7 +89,7 @@ class Timeline:
         else:
             text = content.decode().replace('\r\n', '\n').replace('\r', '\n')
             sha = hashlib.sha256(content).hexdigest()
-        records, plain, pending = [], [], []
+        records, plain, damaged = [], [], []
         for match in BLOCK.finditer(text):
             line = text.count('\n', 0, match.start()) + 1
             location = dict(path=relative, hash=sha, locator=f'line:{line}')
@@ -107,7 +107,7 @@ class Timeline:
             item = {**data, **location, 'event_id': match[1], 'current_body': match[4]}
             if not valid:
                 item['derived_state'] = 'needs_review'
-                pending.append(item)
+                damaged.append(item)
             elif memory is None:
                 # A recorded event that is not a memory claim: visible, never authoritative.
                 item['derived_state'] = 'plain'
@@ -129,8 +129,8 @@ class Timeline:
                     old['replaced_by'].append(record['event_id'])
         # Editing a replacing event is not an explicit decision to revive its predecessor.
         # Keep those predecessor conclusions suspended until the edited record is reviewed.
-        suspended = []
-        for record in pending:
+        pending = {r['event_id']: r for r in damaged}
+        for record in damaged:
             memory = record.get('memory')
             if not isinstance(memory, dict) or memory.get('state') not in ('established', 'resolved', 'withdrawn'):
                 continue
@@ -141,9 +141,13 @@ class Timeline:
                 if isinstance(target, str) and target in by_id:
                     old = by_id[target]
                     old['derived_state'] = 'needs_review'
-                    old['replaced_by'].append(record['event_id'])
-                    suspended.append({**old, 'review_reason': 'Replacing event was edited and needs review'})
-        pending.extend(suspended)
+                    if record['event_id'] not in old['replaced_by']:
+                        old['replaced_by'].append(record['event_id'])
+                    old['review_reason'] = 'Replacing event was edited and needs review'
+                    pending.setdefault(target, old)
+        # Pending review owns these entries in both the current and history views.
+        records = [r for r in records if r['event_id'] not in pending]
+        plain = [r for r in plain if r['event_id'] not in pending]
         legacy_text = BLOCK.sub('', text).strip()
         legacy = []
         meaningful = []
@@ -158,7 +162,7 @@ class Timeline:
             meaningful.append(stripped)
         if meaningful:
             legacy = [dict(path=relative, hash=sha, locator='line:1', state='unstructured', text=legacy_text)]
-        return records, plain, pending, legacy
+        return records, plain, list(pending.values()), legacy
 
     def unstructured_count(self, project_id):
         """Event markers that predate the self-contained block format (no payload)."""

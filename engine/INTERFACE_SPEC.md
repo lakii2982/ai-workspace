@@ -8,7 +8,7 @@
 - get_project_overview(project_id,detail='brief')：完整分页聚合后裁剪，coverage提供省略数和任务revision。
 - read_project_file(project_id,path,commit=None)：项目相对路径，读取当前观察或指定Git版本；返回文本/locator/chunks及readability，不要求artifact登记。
 - compare_project_file(project_id,path,before,after=None)：提取前后文本与diff；受限格式不会伪造差异。
-- list_project_memory(project_id,query='',categories=None,view='current',limit=20,offset=0)、read_project_memory(project_id,event_id,include_history=true)：区分当前、tentative、legacy、pending_review；历史由Git及事件关系保留。
+- list_project_memory(project_id,query='',categories=None,view='current',limit=20,offset=0)、read_project_memory(project_id,event_id,include_history=true)：区分当前、tentative、legacy、pending_review。历史由 Git 及事件关系保留。历史视图的待审事件按事件 ID 去重，只在 `pending_review` 中返回。
 - append_timeline增加memory={category,state,reason,supersedes}；category支持decision/constraint/conclusion/experience/hypothesis/question，state支持established/tentative/resolved/withdrawn。未知正文改动不静默当现行结论。
 - mark_context_read(jid,observation_commit,paths,lease_token?)：按文件及实际观察版本记录阅读确认，推进任务revision。
 - save_work_checkpoint(jid,revision,context_patch?,patch?,lease_token?)：创建快照后更新任务；在此之前业务文件与记忆已保存。文件保存/提交回包的 `job_revision` 是下一步应传的 revision。context_patch 只允许 working_on/resume_note/working_files/memory_refs/reviewed_files/base_commit/checkpoint_commit/checkpoint_ref；未知字段拒绝并列出可用字段。单稿无需重复传 `primary_draft`/`draft_sha256`/`source`：可省略 context_patch，或传 `working_files:[{path:'工作/.../工作稿/报价.md',role:'主稿'}]`；path 可为项目相对路径，也可直接复用写入回包的工作区相对 path，核心从已保存清单推断版本。
@@ -38,7 +38,7 @@
 - list_memory_notes(project_id,query='',types=None,detail='index'|'full',limit=20,offset=0)：返回索引文本、按名称/标题/描述/正文匹配的条目、类型计数、`needs_review` 清单、断链和索引漂移。detail=full 附带正文；分页上限 100。
 - read_memory_note(project_id,name)：返回单条正文、链接解析、反向链接与当前 hash，供更新或删除前读取。
 - save_memory_note(project_id,name,description,type,content,source=None,expected_hash=None)：新建或更新。已存在的条目必须带当前 hash，否则 `CONFLICT`；`name` 为小写字母、数字、短横线或中文的 slug（≤64）；`description` 单行（≤200）；`content` ≤20000 字符；feedback 与 project 正文必须包含 `**Why:**` 与 `**How to apply:**`。相同内容重试返回 `replayed=true`。
-- delete_memory_note(project_id,name,expected_hash=None)：hash 必须匹配当前文件；删除后重建索引，并返回仍指向它的 `backlinks`。
+- delete_memory_note(project_id,name,expected_hash=None)：hash 必须匹配当前文件。条目已不存在时返回 `NOT_FOUND`。删除后重建索引，并返回仍指向它的 `backlinks`。
 - 分工：时间线保存带 sources、日期、责任人和后续的事件与 supersede 演进，默认只返回当前有效结论；记忆条目保存跨任务仍成立的当前真相。决定先写时间线，影响以后工作时再蒸馏为记忆条目，`source` 约定为 `event:<事件ID>`（不校验事件是否存在，便于先写条目后补事件）；同一事实不重复叙述。
 - prepare_work_context 的 `memory_notes`（索引与条目描述）和 get_project_overview 的 `memory_notes` 用于接续时加载记忆；时间线记忆仍是 `memory`/`memory_digest`，两者独立维护。
 - `记忆/` 不进入检索索引：记忆是上下文，不是来源证据。需要作为证据的事实应回读原件并记录指纹。
@@ -86,7 +86,7 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 - claim_job(jid,owner,revision,ttl=1800)：返回lease.token及新revision。renew_claim(jid,revision,token,ttl)；release_job(jid,revision,token,next_steps)。TTL 30..7200秒。
 - resolve_job(project?,query='',jid?)：唯一时返回task；多匹配返回候选，不自动选择。
 - bind_session(session_id,jid)、resume_session(session_id)：绑定稳定任务身份，恢复读取远端最新状态。
-- get_project(project_id)：返回state_hash；update_project(project_id,expected_hash,patch)：可改name/aliases/status/status_note/goal/owner，路径和ID不变。
+- get_project(project_id)：返回 `state_hash`。update_project(project_id,expected_hash,patch)：可改 `name`、`aliases`、`status`、`status_note`、`goal`、`owner`，沿用原路径和 ID。改名和新建共用名称校验，去除首尾空白并做 Unicode NFC 规范化。空名称、路径分隔符、`.` 和 `..` 返回 `INVALID_NAME`，重名返回 `CONFLICT`。别名也去除首尾空白并做 NFC 规范化，按原顺序去重，空别名返回 `INVALID_ARGUMENT`。
 - write_work_file(jid,project_id,name,content,kind='draft',expected_hash?,lease_token?)，kind为draft/process。成功回包附 `job_revision`（不写入 artifact 清单），直接用于下一步 checkpoint 的 revision CAS；`commit_draft` 同样返回它。
 - publish_file(jid,project_id,source,source_hash,name,expected_hash?,confirm=false,lease_token?)：具体源版本确认后发布，旧目标进入历史版本。任务已关闭（completed/cancelled）时无需租约即可发布，用于存量成果物迁移；confirm=true 仍必须由用户对具体版本给出。
 - record_sent(jid,project_id,name,source_hash,channel='',evidence_path?,evidence_hash?,lease_token?)：只记录用户已经发送的已发布成果版本，不会发送、登录或查询外部渠道。无凭据时保留为 `user_statement`；可将已放入项目资料且 hash 匹配的渠道回执作为 `channel_receipt`。传入渠道名本身不构成外部核实。list_sent 按记录时间倒序，按文件名和精确 hash 查询，并返回当前或归档的精确版本。`read_sent_version(project_id,sent_id)` 按记录 ID 读取对应版本，查找范围覆盖项目的全部发送记录。
