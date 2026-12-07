@@ -1,13 +1,22 @@
 import hashlib
 import json
 import re
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from .core import Error, atomic, digest, load, now, put_json
 from .platform_runtime import directory_label
 
 STATES={'new','in_progress','review','completed','blocked','cancelled'}
-TEXT_LISTS=['acceptance','completed','next_steps','open_issues','decisions']
+PROGRESS_LISTS=('completed','next_steps','open_issues','decisions')
+TEXT_LISTS=('acceptance',*PROGRESS_LISTS)
+TRANSITIONS={
+    'new': {'new', 'in_progress', 'review', 'blocked', 'cancelled'},
+    'in_progress': {'in_progress', 'review', 'completed', 'blocked', 'cancelled'},
+    'review': {'review', 'in_progress', 'completed', 'blocked', 'cancelled'},
+    'blocked': {'blocked', 'in_progress', 'review', 'cancelled'},
+    'completed': {'completed'},
+    'cancelled': {'cancelled'},
+}
 REQUIRED=('job_id','title','goal','status','last_agent','updated_at','scope','revision',
           'acceptance','completed','next_steps','open_issues','decisions','artifacts','sources')
 GRAPH_SOURCES={'dsh','bridge','workspace','supervisor'}
@@ -355,27 +364,51 @@ class Jobs:
             if path is not None and (not isinstance(path,str) or not isinstance(hashed,str)):
                 raise Error('ACCEPTANCE_REQUIRED','Invalid evidence reference')
         return checks
-    def checkpoint(self,jid,revision,patch,reopen=False,lease_token=None):
-        allowed={'title','goal','acceptance','status','last_agent','completed','next_steps','open_issues','decisions','verification','context'}
+    def checkpoint(self,jid,revision,patch,reopen=False,lease_token=None,completed_mode='replace',
+                   *,_include_receipt=False):
+        allowed={'title','goal','acceptance','status','last_agent','verification','context',
+                 'completed_mode','blocked',*PROGRESS_LISTS}
         if not isinstance(patch,dict) or not set(patch)<=allowed:
             managed=set(patch)&{'artifacts','sources'} if isinstance(patch,dict) else set()
             if managed:
                 raise Error('INVALID_ARGUMENT',f'{", ".join(sorted(managed))} is managed by save_artifact/publish_file; remove it from the checkpoint patch')
             raise Error('INVALID_ARGUMENT','Unknown or immutable job fields')
+        patch = dict(patch)
+        # The MCP wrapper forwards the patch without a separate mode parameter.
+        completed_mode = patch.pop('completed_mode', completed_mode)
+        if completed_mode not in ('replace', 'append'):
+            raise Error('INVALID_ARGUMENT', 'completed_mode must be replace or append')
+        if 'blocked' in patch and type(patch['blocked']) is not bool:
+            raise Error('INVALID_ARGUMENT', 'blocked must be a boolean')
         with self.w.lock('job:'+jid):
             j=self.get(jid)
             from .workflow import check_lease
             from .remote_store import enabled
             check_lease(j,lease_token,require=enabled(self.w))
             if j['revision']!=revision:raise Error('CONFLICT','Job revision changed')
+            blocked = patch.pop('blocked', j['status'] == 'blocked')
+            for field in PROGRESS_LISTS:
+                if field in patch and (not isinstance(patch[field], list)
+                                       or any(not isinstance(item, str) for item in patch[field])):
+                    raise Error('INVALID_DATA', f'Invalid {field}')
+            if 'completed' in patch and completed_mode == 'append':
+                patch['completed'] = list(dict.fromkeys(j['completed'] + patch['completed']))
+
             new=patch.get('status',j['status'])
+            status_source = 'explicit' if 'status' in patch else 'unchanged'
+            if new == 'auto':
+                status_source = 'auto'
+                if patch.get('open_issues', j['open_issues']) or blocked:
+                    new = 'blocked'
+                elif patch.get('completed', j['completed']) and not patch.get('next_steps', j['next_steps']):
+                    new = 'review'
+                else:
+                    new = 'in_progress'
+                patch['status'] = new
             acceptance=patch.get('acceptance',j['acceptance'])
             if 'verification' in patch:
                 self.verification_shape(patch['verification'],acceptance)
-            transitions={'new':{'new','in_progress','blocked'},'in_progress':{'in_progress','review','blocked'},'review':{'review','in_progress','completed','blocked'},'blocked':{'blocked','in_progress','review'},'completed':{'completed'}}
-            if new=='cancelled' and j['status'] not in ('completed','cancelled'):transitions[j['status']].add('cancelled')
-            transitions['cancelled']={'cancelled'}
-            if new not in transitions[j['status']] and not (reopen and j['status']=='completed' and new=='in_progress'):raise Error('INVALID_STATE','Invalid transition; completed jobs require explicit reopen')
+            if new not in TRANSITIONS[j['status']] and not (reopen and j['status']=='completed' and new=='in_progress'):raise Error('INVALID_STATE','Invalid transition; completed jobs require explicit reopen')
             if new=='completed' and j['status']!='completed':
                 if not acceptance or patch.get('open_issues',j['open_issues']):raise Error('ACCEPTANCE_REQUIRED','Acceptance criteria and resolved blockers required')
                 pending=self.unpromoted(j)
@@ -391,10 +424,23 @@ class Jobs:
                 delivered={a['hash'] for a in j['artifacts'] if a['purpose']=='deliverable' and a['status']=='approved'}
                 if delivered and not any(c.get('hash') in delivered for c in checks):
                     raise Error('ACCEPTANCE_REQUIRED','Evidence must reference a published deliverable')
+            if _include_receipt:
+                list_changes = {
+                    field: dict(before=len(j[field]), after=len(patch[field]), added=None, removed=None)
+                    for field in PROGRESS_LISTS if field in patch
+                }
+                receipt = {'list_changes': list_changes, 'status_source': status_source}
+                if 'completed' in list_changes:
+                    before = Counter(j['completed'])
+                    after = Counter(patch['completed'])
+                    list_changes['completed'].update(added=(after - before).total(),
+                                                     removed=(before - after).total())
+                    receipt['completed_mode'] = completed_mode
             j.update(patch)
             if new in ('completed','cancelled'):j['lease']={}
             j['revision']+=1;j['updated_at']=now()
-            return self.persist(j)
+            saved = self.persist(j)
+            return {**saved, **receipt} if _include_receipt else saved
 
     def record_feedback(self, jid, feedback, lease_token=None):
         """Keep a user instruction on this task without promoting it to project memory."""
@@ -439,14 +485,27 @@ class Jobs:
         fields=['job_id','title','goal','status','revision','scope','updated_at','last_agent','acceptance','next_steps','open_issues','decisions']
         result={k:j[k] for k in fields}
         omitted={}
-        for k,v in list(result.items()):
-            if isinstance(v,str) and len(v)>800:
-                result[k]=v[:800];omitted[k]='text truncated'
-            elif isinstance(v,list):
-                result[k]=[x[:500] for x in v[:8]]
-                if len(v)>8 or any(len(x)>500 for x in v):omitted[k]='additional content available'
-        result['completed']= [x[:300] for x in j['completed'][-3:]]
-        if len(j['completed'])>3 or any(len(x)>300 for x in j['completed']):omitted['completed']='additional content available'
+        result['completed'] = j['completed']
+        for key, value in result.items():
+            if isinstance(value, str) and len(value) > 800:
+                result[key] = value[:800]
+                omitted[key] = dict(shown=800, total=len(value), reason='text truncated')
+            elif isinstance(value, list):
+                latest = key == 'completed'
+                items, limit = (value[-3:], 300) if latest else (value[:8], 500)
+                result[key] = [item[:limit] for item in items]
+                if len(items) < len(value):
+                    reason = f'latest {len(items)} of {len(value)}' if latest else 'list truncated'
+                elif any(len(item) > limit for item in items):
+                    reason = 'item text truncated'
+                else:
+                    continue
+                omitted[key] = dict(shown=len(items), total=len(value), reason=reason)
+        status = j['status']
+        if (status == 'new' and j['revision'] > 1) or (
+            status in ('new', 'in_progress') and j['completed'] and not j['next_steps']
+        ):
+            result['status_hint'] = f"任务状态仍为 {status}，请在下次 checkpoint 显式设置状态或传 status='auto'。"
         result['lease']={k:v for k,v in j.get('lease',{}).items() if k!='token'}
         result['artifact_count']=len(j['artifacts'])
         result['integrity']='not_checked; use detail=full for full verification'

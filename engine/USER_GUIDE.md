@@ -62,7 +62,7 @@ get_project_overview 提供任务分组与成果、问题、下一步；不会�
 新工作空间使用本地状态。已配置并启用飞书的工作空间可使用飞书保存共享状态，业务文件仍在本机目录。通过 `aiws_core/aiws` 或绑定同一工作空间的 MCP 服务操作 `job.json`、`HANDOFF.md` 和数据表。
 
 1. `project list` / `job list` 默认20条；通过 `--params` 传 project_id/query/status/limit/offset。有任务ID直接resume，没有ID用 `call resolve_job`（project为项目ID、全名或别名）；多个匹配必须消歧。
-2. `job resume` 默认摘要。omitted非空表示约束有省略，执行相关动作前用 `detail:"full"`展开。默认不校验所有附件；需要核验时使用完整恢复。
+2. `job resume` 默认返回摘要。`omitted` 按字段列出显示数 `shown`、总数 `total` 和省略原因 `reason`。长文本最多显示 800 字符，`completed` 最多显示最近 3 条。需要完整内容或核验附件时，按 `expand` 以 `detail="full"` 恢复任务。
 3. 飞书模式开始写入先 `call claim_job`，参数jid/owner/revision，返回lease.token；后续checkpoint、保存文件带lease_token。认领30秒至2小时，到期前renew_claim。旧凭证被拒绝后重新恢复，不盲目重试。
 4. 新任务必须包含项目范围和稳定request_id。相同request_id重试不重复创建；同ID不同内容拒绝。
 5. `call bind_session`绑定session_id/jid，换客户端用resume_session恢复最新状态。不要把上次会话的文本当成最新事实。
@@ -70,7 +70,10 @@ get_project_overview 提供任务分组与成果、问题、下一步；不会�
    要求其他 Agent 或独立复核时，先 `prepare_handoff` 生成带主稿路径、文件指纹与复核说明的接续包。未有接收会话时，它只会显示待认领和当前 Agent 继续的回退方案。接收方绑定同一任务后调用 `accept_handoff`，只记录受管会话认领。人工明确说已接收时才以 `acknowledge_handoff` 单独留痕，两者都不代表外部渠道送达。
 6. `call write_work_file`按jid/project_id/name/kind写工作稿或过程材料，旧文件必须带expected_hash。`call publish_file`须绑定source_hash和具体用户确认，旧成果进入同目录历史版本。没有成果表。
 7. 重要决策、范围变化和交付结果用append_timeline写入所属项目；必须提供事件日期、记录日期、性质、状态、影响、责任人、后续和来源，带旧hash；事件ID可安全重试。
-8. 完成任务先 review，再 completed。飞书模式必须给每条验收条件提供verification中的criterion/path/hash，且没有未解决阻塞。完成技术工作不代表用户已批准文件发布。交接用release_job并提供next_steps。
+8. 每次保存检查点都同步 `patch.status`。可以显式填写，或传 `"auto"`，让核心根据本次写入后的内容推导。有未解决问题或任务仍被标记为阻塞时推导为 `blocked`。阻塞已解除时，可通过 `patch.blocked=false` 取消原状态的阻塞标记。有完成记录且没有下一步时推导为 `review`，其他情况推导为 `in_progress`。若恢复结果带 `status_hint`，核对实际进展并在下一次检查点更新状态。
+9. 工作做完、等待验收时设为 `review`。验收通过后显式提交 `status="completed"`。进行中的任务也可以在满足验收条件时直接提交完成。完成前须解决阻塞，并为每条验收条件提供 `verification`。如需发布成果，先取得用户对具体版本的确认。交接用 `release_job` 并提供 `next_steps`。
+
+检查点按提交的完整内容替换列表，传 `[]` 可清空。只追加完成记录时，在 `patch` 中传 `completed` 与 `completed_mode="append"`，已有条目保留原顺序，相同文本去重。需要合并其他列表时，先读取完整任务，再用当前 `revision` 提交合并后的完整列表。`checkpoint_job` 回包的 `list_changes` 提供本次更新的进展、下一步、问题和决定列表的前后条目数，并给出完成记录的实际增删数量。
 
 项目元数据用get_project取得state_hash，再以update_project提交expected_hash/patch。状态说明与状态分开。单选状态展示中文，API继续使用稳定英文值。
 

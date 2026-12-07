@@ -50,7 +50,7 @@
 操作参数：
 - create_job: title(str), goal(str), scope(object), acceptance(list[str],可选), agent(str,可选)
 - resume_job: jid(str), detail('brief' | 'full', 默认 brief), section(str, 可选), cursor(str, 可选), project_id(str, 可选)
-- checkpoint_job: jid(str), revision(int), patch(object), reopen(bool,默认false)
+- `checkpoint_job(jid, revision, patch, reopen=false, lease_token?, completed_mode='replace')`。CLI 和 Service 接受顶层 `completed_mode`，MCP 将该选项放在 `patch` 中。两处同时提供时以 `patch` 中的值为准。
 - search_sources: query(str), scope(object) 或 project_id(str), limit(int,默认20), offset(int,默认0), strict(bool,默认false)。MCP 的 scope 沿用原对象（project_ids、include_company、include_professional，topic_ids 可省略并按 [] 适配）；已由 open_work 选定单项目时可改传 project_id。两种形式必须二选一，缺失则返回可操作的 INVALID_ARGUMENT。CLI 与核心仍使用完整四字段 scope。查询去除首尾空白后匹配。limit 须为 1 到 100 的整数，offset 须为非负整数，违规返回 INVALID_ARGUMENT。常规搜索枚举当前范围，未变化的本地文件用设备、文件标识、大小与修改/状态时间复用已有索引。strict=true 或显式 index update 重新校验文件内容。read_source 引用前始终回读原件并核对指纹。旧索引在首次访问时自动补齐派生缓存。
 - read_source: source_id(str), scope(object) 或 project_id(str), expected_hash(str,可选)。MCP 的 scope/project_id 选择与 search_sources 相同；复核已保存的引用时传入当时的 sha256，原件换版后返回 STALE_INDEX。
 - save_artifact: jid(str), relative(str), content(str)或content_base64(str), expected_hash(str|null,默认null表示必须不存在), confirm(bool,默认false), purpose(str,默认draft)
@@ -75,7 +75,8 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 ## 任务、时间线和飞书适配接口
 
 - list_jobs: project_id/query/status 可选，limit 默认20最大100，offset默认0。返回 items/has_more/next_offset；不返回附件和历史。旧完整列表显式 call list_jobs_full。
-- resume_job 默认返回 brief，包括字符串形态的 `omitted` 值、`expand` 和未校验的 `integrity`。`detail='full'` 读取完整记录并校验产物 hash，聚合回包仍受预算约束。超过 16 KiB 的 brief 会先压缩，保留 `omitted`、主要工作位置、待审出版标识和 `brief_budget.expand`。
+- `resume_job` 默认返回 brief，包括 `omitted`、`expand` 和未校验的 `integrity`。`omitted` 的键为有省略内容的字段名，每项包含 `shown`（整数）、`total`（整数）和 `reason`（字符串）。顶层文本最多保留 800 字符，显示数与总数按字符计。列表按条目计，`completed` 保留最近 3 条。完成记录总数为 5 时，`omitted.completed` 为 `{"shown":3,"total":5,"reason":"latest 3 of 5"}`。`expand` 仍提供 `{"operation":"resume_job","jid":"JOB-0001","detail":"full"}`，完整读取会校验产物 hash 并受聚合回包预算约束。超过 16 KiB 的 brief 会先压缩，保留 `omitted`、主要工作位置、待审出版标识和 `brief_budget.expand`。
+- 简版恢复在两种情况下包含 `status_hint`。任务状态为 `new` 且 `revision > 1`，或任务状态为 `new` / `in_progress` 且有 `completed` 条目同时 `next_steps` 为空。调用方可据此核对进展并更新任务。其余情况省略该字段。
 - append_timeline: project_id/event_id/event_date/record_date/kind/summary/status/impact/owner/next_action/sources/expected_hash。项目内原子追加；旧hash冲突拒绝；相同事件重试去重；不确认建议为事实。
 - feishu_query: entity=projects或jobs，key/value精确过滤，limit默认20最大100，offset分页。
 - `.workspace/feishu.json` 保存资源坐标，不存凭据。CLI用户凭据由lark-cli维护。单协调工作空间锁不提供多主机并发保障。
@@ -85,7 +86,7 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 - Service 的读取操作共享 64 KiB 默认预算。`AIWS_RESULT_BUDGET` 接受整数字节数，限制在 8–256 KiB，无法解析的值使用默认值。体积按 `{"ok": true, "result": …}` 的 UTF-8 JSON 字节数计算。写入操作保持原有回包。
 - 聚合读取超过预算时，依次将列表正文裁到 800 字符、缩短列表前缀、略去可再取的次要段，再缩短长说明。原有简版字段与分页统计仍可用于判断哪些内容已展开。常规小回包沿用原有序列化形态。
 - `list_project_memory`、`search_sources`、`list_decisions`、`list_sent` 的正文预览最多 800 字符。缩短的条目带 `text_truncated: true`，可通过 `expand` 按事件 ID、源 ID、决定 ID 或发送记录 ID 回读。决定和发送记录的展开使用原列表工具的 `decision_id` 或 `sent_id`，传入 `project_id` 及可选 `jid`。超长的完整读取还可继续分段。
-- 顶层 `truncation` 以字段名或斜线分隔路径为键，值为 `{"shown": 5, "total": 40, "reason": "list truncated"}`。路径里的 `~0` 和 `~1` 分别代表 `~` 和 `/`。文本按字符计数，列表按条目计数，其他省略字段按字段计数。`reason` 取 `text truncated`、`list truncated`、`section omitted` 或 `section paginated`。
+- 顶层 `truncation` 以字段名或斜线分隔路径为键，值为 `{"shown": 5, "total": 40, "reason": "list truncated"}`。路径里的 `~0` 和 `~1` 分别代表 `~` 和 `/`。文本按字符计数，列表按条目计数，其他省略字段按字段计数。预算裁剪的 `reason` 取 `text truncated`、`list truncated`、`section omitted` 或 `section paginated`。任务简版还会透传 `omitted` 中的原因，例如 `latest 3 of 5` 或 `item text truncated`。仅列表条目正文被裁剪时，列表的 `shown` 与 `total` 相同，逐条字符数见 `truncation` 中的条目路径。进一步压缩回包时，已有 `omitted` 项随实际显示数量更新，保留原始总数。
 - 有裁剪时，顶层 `expand` 是动作数组，例如 `[{"operation":"resume_job","jid":"JOB-0001","section":"memory"}]`。调用时用 `operation` 选择工具，其余属性作为入参。分页列表仍可用 `next_offset`，偏移按实际保留的条目数推进。偏移为空且仍需继续时，使用 `expand` 中的动作。
 - `resume_job(jid, section=..., cursor=..., project_id=...)` 支持 `work_context`、`memory`、`reading_queue`、`artifacts`、`integrity`。分别对应完整记录的 `work_context`、`work_context.memory`、`work_context.reading_queue`、`artifacts`、`artifact_integrity`。多项目任务读取项目记忆或阅读队列时，须传入范围内的 `project_id`。
 - 首次按段读取时省略 `cursor`。继续时原样传入 `next_cursor`，直到它为 `null`。游标绑定当前读取与数据版本，内容变更后从第一页重新取。每页 `items` 包含 `{"path":["items",0],"value":{…}}` 这样的原值。按 `path` 将值写回对象或数组即可重建，空路径代表根值。单个字符串超过一页时，条目使用 `{"path":[…],"offset":0,"text":"…"}`，按字符偏移原样拼接。分页的 `total` 和截断计数是这些可重建条目的数量。
@@ -96,6 +97,20 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 - list_projects(query='',limit=20,offset=0)：items/has_more/next_offset。
 - create_job增加request_id；飞书启用后必须提供项目范围及request_id。重复请求复用同一任务。
 - checkpoint_job、save_artifact增加lease_token；飞书启用后必需。
+- `checkpoint_job` 的 `patch` 按传入的完整列表替换 `acceptance`、`completed`、`next_steps`、`open_issues`、`decisions` 和 `verification`。省略字段时保留其原值，在替换模式中传 `[]` 会提交空列表。`completed_mode="append"` 会将传入的 `completed` 按顺序追加到原列表，精确匹配的字符串去重。追加其他列表时，先读取完整任务并使用最新 `revision` 提交合并后的完整列表。
+- `checkpoint_job` 成功回包的 `list_changes` 以本次 `patch` 中传入的 `completed`、`next_steps`、`open_issues`、`decisions` 为键。每项的 `before`、`after` 为更新前后的条目数。`completed` 的 `added`、`removed` 按精确字符串的实际增减次数计数，回包同时提供本次使用的 `completed_mode`。其他列表的 `added`、`removed` 均为 `null`。
+- `patch.status` 可设为具体状态或 `auto`。`auto` 在更新后有 `open_issues` 或任务仍被视为阻塞时推导 `blocked`。阻塞标记默认取决于原状态是否为 `blocked`，可用 `patch.blocked` 布尔值覆盖。该值只参与本次推导，有未解决问题时仍判为阻塞。其次，有 `completed` 条目且 `next_steps` 为空时推导 `review`。其余情况推导 `in_progress`。推导结果须通过状态转换与写入校验，完成须显式提交 `completed`。回包中的 `status_source` 取 `explicit`（传入具体状态）、`auto`（传入 `auto`）或 `unchanged`（省略状态）。
+- 各状态可原地保存。转入 `completed` 时校验验收条件、阻塞项、验收证据和交付物。状态迁移如下。
+
+  | 当前状态 | 可迁移到 |
+  | --- | --- |
+  | `new` | `in_progress`、`review`、`blocked`、`cancelled` |
+  | `in_progress` | `review`、`completed`、`blocked`、`cancelled` |
+  | `review` | `in_progress`、`completed`、`blocked`、`cancelled` |
+  | `blocked` | `in_progress`、`review`、`cancelled` |
+  | `completed` | `in_progress`（需 `reopen=true`） |
+  | `cancelled` | 终态 |
+
 - record_task_feedback(jid,feedback,lease_token?)：记录只对当前任务有效的一次性用户意见，不写入项目记忆；相同文本重试返回 `replayed=true`。跨任务仍有效的项目约定继续使用 `save_memory_note(type='project' 或 'feedback')`。
 - prepare_handoff(jid,note,requested_agent='',independent_review=false)：生成可带走的接续包，默认建议当前 Agent 继续。点名接收者只记录请求，不把未验证可用性称为已送达。独立复核会明确等待独立接收者。read_handoff 读取接续包，accept_handoff 仅记录已绑定 AIWS 会话的 `claimed_by_bound_session`，不证明外部渠道送达或人工接收；用户明确确认后以 acknowledge_handoff 单独记录 `human_acknowledged`。
 - claim_job(jid,owner,revision,ttl=1800)：返回lease.token及新revision。renew_claim(jid,revision,token,ttl)；release_job(jid,revision,token,next_steps)。TTL 30..7200秒。
