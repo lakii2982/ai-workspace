@@ -270,7 +270,7 @@ def create_job(title:str,goal:str,scope:dict,acceptance:list[str]|None=None,agen
     """Create persistent work, with explicit authorized scope."""
     return invoke('create_job',dict(title=title,goal=goal,scope=scope,acceptance=acceptance,agent=agent,request_id=request_id))
 @server.tool()
-def resume_job(jid:str,detail:str='brief',section:str|None=None,cursor:str|None=None,
+def resume_job(jid:str,detail:Literal['brief','full']='brief',section:str|None=None,cursor:str|None=None,
                project_id:str|None=None)->dict:
     """Read the authoritative checkpoint. Use detail=full for a complete resume, or select
     work_context, memory, reading_queue, artifacts, or integrity and follow its next cursor.
@@ -340,8 +340,13 @@ def receive_source(jid:str,project_id:str,name:str,content:str|None=None,content
 def main():server.run(transport='stdio')
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-def list_jobs(project_id:str|None=None,query:str='',status:str|None='active',limit:int=20,offset:int=0)->dict:
-    """Find tasks using bounded summaries. Multiple matches require disambiguation."""
+def list_jobs(project_id:str|None=None,query:str='',
+              status:Literal['new','in_progress','review','blocked','completed','cancelled','active','all']|None='active',
+              limit:int=20,offset:int=0)->dict:
+    """Find tasks using bounded summaries. status selects one workflow state;
+    'active' (default) means not completed/cancelled, while 'all' or null applies
+    no status filter. Unknown values return INVALID_ARGUMENT. Multiple matches
+    require disambiguation."""
     return invoke('list_jobs',dict(project_id=project_id,query=query,status=status,limit=limit,offset=offset))
 
 @server.tool()

@@ -243,3 +243,23 @@ def test_orchestration_preserved_through_remote_cutover_and_rollback(remote_work
     assert Service(root).call('get_orchestration', dict(jid=jid)) == updated
     service.call('rollback_feishu', {})
     assert Service(root).call('get_orchestration', dict(jid=jid)) == updated
+
+
+def test_remote_query_status_contract_matches_local(remote_workspace):
+    root, p, j, rows = remote_workspace
+    store = RemoteStore(Workspace(root))
+    allowed = ('new', 'in_progress', 'review', 'blocked',
+               'completed', 'cancelled', 'active', 'all')
+    for status in ('', 'bogus'):
+        with pytest.raises(Error) as direct:
+            store.query(status=status)
+        assert direct.value.code == 'INVALID_ARGUMENT'
+        for value in allowed:
+            assert value in direct.value.message
+        # The service path applies the same shared validation before transport.
+        with pytest.raises(Error) as via_service:
+            Service(root).call('list_jobs', dict(status=status))
+        assert via_service.value.code == 'INVALID_ARGUMENT'
+        for value in allowed:
+            assert value in via_service.value.message
+    assert len(store.query(status=None)['items']) == len(store.query(status='all')['items']) == 1

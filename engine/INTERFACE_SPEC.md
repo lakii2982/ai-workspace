@@ -25,7 +25,7 @@
 
 - open_work(intent, project?, jid?, session_id?, query='', request_id?, create_project=false, new_task=false)：聊天会话的统一工作入口。intent 必填并在每个响应中原样返回；project 接受项目 ID、名称或别名（大小写不敏感）；显式 jid 与显式 project 优先于 session 绑定。参数：intent(str)、project(str,可选)、jid(str,可选)、session_id(str,可选)、query(str,默认'')、request_id(str,可选)、create_project(bool,默认false)、new_task(bool,默认false)。
 - status=opened：显式项目/别名唯一命中、已绑定 session 或显式 jid 时返回 work（与 resume_job 相同结构的接续载荷，含 work_context/scenarios/publication_decisions/context_entry），只读取目标任务，不扫描任务列表；created 报告本次是否新建了项目或任务。显式项目下唯一进行中任务视为相关工作直接打开；多任务命中返回候选。intent 与未绑定到该任务的个人场景标题本地匹配（子串或字符二字组重叠，纯本地、不调用模型）时附 `scenario_candidates`（≤3 条 scenario_id/version/title 与使用说明）；无匹配或场景已绑定时省略该字段，零额外开销。
-- status=candidates：project/jid/session 均无法定位时返回有界项目候选（≤8，附 has_more_projects）、原始 intent 与 created={'project':false,'task':false}；提供 query 时附跨项目任务线索（含 project_ids 归属）。歧义（多项目/多任务/别名撞名）返回 match=ambiguous 与可区分候选；未知 project 返回 unknown_project 与近似候选。候选路径零写入：不创建项目、任务、会话文件或创建请求；即使工作区只有一个项目也不代选。
+- status=candidates：project/jid/session 均无法定位时返回有界项目候选（≤8，附 has_more_projects）、原始 intent 与 created={'project':false,'task':false}；提供 query 时附跨项目任务线索（含 project_ids 归属）。query 只命中唯一活跃（未 completed/cancelled）任务时附 `suggested_task`（jid/project_id/title/status）与可直接执行的 `open`（operation=open_work、intent、jid、project），且 `match=task`；这只是建议，仍不绑定会话、不写检查点。多任务命中返回 `tasks`、`has_more_tasks=true` 与 `match=ambiguous`；零命中保留项目候选。歧义（多项目/多任务/别名撞名）返回 match=ambiguous 与可区分候选；未知 project 返回 unknown_project 与近似候选。候选路径零写入：不创建项目、任务、会话文件或创建请求；即使工作区只有一个项目也不代选。
 - 创建必须显式且幂等：new_task=true 且提供 request_id 才创建任务——标题取 intent 首行（≤80 字符），goal 保存完整 intent，scope 为单项目，复用 create_job 的 request_id 契约（同参重试返回原任务并带 replayed=true；同 request_id 不同参数返回 CONFLICT）。不同 request_id 是不同工作，绝不静默挂到已活跃任务上。缺 request_id 报 INVALID_ARGUMENT，不产生部分写入。
 - create_project=true 仅在名称/别名/ID 均未命中时按名称创建项目（命中即复用；PRJ- 前缀只作查找不作创建名）。该路径属于工作区级分配，走独占 gate 锁。
 - 会话只在成功打开时绑定；session 已绑定其他任务时打开新工作不改绑（state=elsewhere，附显式 bind_session 切换提示），候选路径原样报告绑定状态（bound/unbound）。
@@ -74,7 +74,7 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 
 ## 任务、时间线和飞书适配接口
 
-- list_jobs: project_id/query/status 可选，limit 默认20最大100，offset默认0。返回 items/has_more/next_offset；不返回附件和历史。旧完整列表显式 call list_jobs_full。
+- list_jobs: project_id/query/status 可选，limit 默认20最大100，offset默认0。`status` 只接受 `new`、`in_progress`、`review`、`blocked`、`completed`、`cancelled`、`active`、`all`：`active` 表示未 completed/cancelled（默认），`all` 与省略/null 等价表示不加状态条件；其他值（含空串）在本地与远端模式一律返回 `INVALID_ARGUMENT` 并列出合法值。返回 items/has_more/next_offset；不返回附件和历史。旧完整列表显式 call list_jobs_full。
 - resume_job 默认返回 brief，包括字符串形态的 `omitted` 值、`expand` 和未校验的 `integrity`。`detail='full'` 读取完整记录并校验产物 hash，聚合回包仍受预算约束。超过 16 KiB 的 brief 会先压缩，保留 `omitted`、主要工作位置、待审出版标识和 `brief_budget.expand`。
 - append_timeline: project_id/event_id/event_date/record_date/kind/summary/status/impact/owner/next_action/sources/expected_hash。项目内原子追加；旧hash冲突拒绝；相同事件重试去重；不确认建议为事实。
 - feishu_query: entity=projects或jobs，key/value精确过滤，limit默认20最大100，offset分页。
