@@ -1,11 +1,79 @@
+import multiprocessing as mp
 import subprocess
+from contextlib import contextmanager
+
 import pytest
+
 from aiws.core import Workspace, Error
 from aiws.git_store import GitStore
 
 
 def git(root, *args):
     return subprocess.check_output(['git', '-C', str(root), *args])
+
+
+def _observe_then_snapshot(workspace_root, project_id):
+    workspace = Workspace(workspace_root)
+    store = GitStore(workspace, project_id)
+    store.initialize()
+    (store.root / 'report.md').write_text('draft', encoding='utf-8')
+    checkpoint_ref = 'refs/aiws/checkpoints/review'
+    workspace_lock = workspace.lock
+    run_git = store._git
+    lock_keys = []
+    operations = []
+    active_lock = None
+
+    @contextmanager
+    def track_lock(key):
+        nonlocal active_lock
+        with workspace_lock(key):
+            lock_keys.append(key)
+            active_lock = len(lock_keys)
+            try:
+                yield
+            finally:
+                active_lock = None
+
+    def track_git(*args, **kwargs):
+        if args[0] == 'write-tree' or checkpoint_ref in args:
+            operations.append((args[0], active_lock))
+        return run_git(*args, **kwargs)
+
+    workspace.lock = track_lock
+    store._git = track_git
+    observation = store.observe()
+    checkpoint = store.snapshot('review')
+
+    lock_key = 'git:' + project_id
+    assert lock_keys == [lock_key, lock_key]
+    assert operations == [
+        ('write-tree', 1),
+        ('write-tree', 2),
+        ('rev-parse', 2),
+        ('update-ref', 2),
+    ], operations
+    assert checkpoint['ref'] == checkpoint_ref
+    assert checkpoint['commit'] == observation['commit']
+    for result in (observation, checkpoint):
+        assert git(store.root, 'rev-parse', result['ref']).decode().strip() == result['commit']
+
+
+def test_snapshot_publishes_checkpoint_under_observation_lock(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.init()
+    project_id = workspace.project_create('Checkpoint lock')['project_id']
+    # A same-key lock reentry must fail this test without hanging the runner.
+    process = mp.get_context('spawn').Process(target=_observe_then_snapshot, args=(tmp_path, project_id))
+    process.start()
+    try:
+        process.join(15)
+        assert not process.is_alive(), 'observe() followed by snapshot() did not return within 15 seconds'
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
 
 
 def test_git_snapshot_mixed_changes(tmp_path):
