@@ -57,8 +57,22 @@ def date_value(value):
     return value.astimezone(dt.timezone.utc).isoformat(timespec='milliseconds')
 
 def enabled(w):
-    p=w.path('.workspace/feishu.json')
-    return p.exists() and load(p).get('mode')=='active'
+    path = w.path('.workspace/feishu.json')
+    try:
+        stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        w._remote_enabled_cache = None
+        return False
+
+    # Detect both atomic replacements and in-place edits before reusing the mode.
+    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    cached = getattr(w, '_remote_enabled_cache', None)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+
+    active = load(path).get('mode') == 'active'
+    w._remote_enabled_cache = (signature, active)
+    return active
 
 class RemoteStore:
     def __init__(self,w):
