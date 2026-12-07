@@ -7,7 +7,7 @@ import difflib
 import re
 from html.parser import HTMLParser
 from .core import Error, now, load
-from .platform_runtime import read_shared_bytes
+from .platform_runtime import read_shared_bytes, resolve_path
 
 
 _HTML_CACHE_SUFFIX = '/html-v2'
@@ -419,7 +419,7 @@ class Retrieval:
         relative=Path(path)
         if '..' in relative.parts or (relative.anchor and not relative.is_absolute()):raise Error('OUT_OF_ROOT','Path must stay in the selected project')
         if relative.is_absolute():
-            try: relative=relative.resolve().relative_to(self.w.path(project['path']))
+            try: relative=resolve_path(relative).relative_to(self.w.path(project['path']))
             except ValueError:raise Error('OUT_OF_ROOT','File is outside the selected project') from None
         elif relative.parts[:1]==('项目',):
             try: relative=relative.relative_to(project['path'])

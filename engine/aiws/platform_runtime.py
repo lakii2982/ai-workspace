@@ -1,9 +1,11 @@
 """Primitives shared by the workspace service and its launcher."""
 from contextlib import contextmanager
 import hashlib
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
+from string import ascii_letters
 import sys
 import time
 
@@ -146,13 +148,46 @@ def is_path_alias(path):
     return os.name == 'nt' and bool(info.st_reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE)
 
 
-def invalid_windows_component(component):
-    if os.name != 'nt':
-        return False
-    if hasattr(os.path, 'isreserved'):
-        return os.path.isreserved(component)
-    return (component.endswith((' ', '.')) or Path(component).is_reserved()
+def _invalid_windows_component(component):
+    if hasattr(ntpath, 'isreserved'):
+        return ntpath.isreserved(component)
+    return (component.endswith((' ', '.')) or PureWindowsPath(component).is_reserved()
             or any(char in '<>:"|?*' or ord(char) < 32 for char in component))
+
+
+def invalid_windows_component(component):
+    return os.name == 'nt' and _invalid_windows_component(component)
+
+
+def resolve_path(path):
+    """Resolve a path and remove incidental Windows extended-length prefixes."""
+    resolved = path.resolve()
+    prefix = '\\\\?\\'
+    if (not isinstance(resolved, PureWindowsPath) or path.drive.startswith(prefix)
+            or not resolved.drive.startswith(prefix) or not resolved.root):
+        return resolved
+
+    # CPython can leave the prefix on a missing path when a concurrent mkdir
+    # changes the Win32 error from PATH_NOT_FOUND to FILE_NOT_FOUND.
+    drive = resolved.drive[len(prefix):]
+    components = resolved.parts[1:]
+    if drive[:4].upper() == 'UNC\\':
+        share = drive[4:]
+        unc_parts = share.split('\\')
+        if len(unc_parts) != 2 or not all(unc_parts):
+            return resolved
+        drive = '\\\\' + share
+        components = (*unc_parts, *components)
+    elif len(drive) != 2 or drive[0] not in ascii_letters or drive[1] != ':':
+        return resolved
+
+    # Ordinary Win32 paths can reinterpret names. Directory creation can also
+    # require the prefix past MAX_PATH minus 12 UTF-16 code units.
+    ordinary = drive + str(resolved)[len(resolved.drive):]
+    if (len(ordinary.encode('utf-16-le', errors='surrogatepass')) // 2 > 248
+            or any(part in ('.', '..') or _invalid_windows_component(part) for part in components)):
+        return resolved
+    return type(resolved)(ordinary)
 
 
 def directory_label(label):
