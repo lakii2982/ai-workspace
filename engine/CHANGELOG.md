@@ -2,6 +2,8 @@
 
 ## [未发布]
 
+## [0.3.0] - 2026-12-02
+
 ### 变更
 
 - `open_work` 打开任务时按 intent 本地匹配未绑定的个人场景并附 `scenario_candidates`（≤3 条），Agent 相关时 `read_scenario`/`apply_scenario` 复用做法；无匹配或已绑定时不返回该字段，零额外开销。
