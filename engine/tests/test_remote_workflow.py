@@ -105,6 +105,84 @@ def test_ambiguous_remote_write_reconcile(remote_workspace,monkeypatch):
     assert recovered['recovered']==[j['job_id']] and not recovered['unresolved']
     assert Service(root).call('resume_job',dict(jid=j['job_id']))['revision']==2
     assert len(rows['jobs'])==1
+    # Derived files are explicitly reported, not silently treated as aligned.
+    assert [item['job_id'] for item in recovered['derived_not_reconciled']]==[j['job_id']]
+    paths=recovered['derived_not_reconciled'][0]['paths']
+    assert paths[0].endswith('/checkpoints/') and paths[1].endswith('/HANDOFF.md')
+    checkpoint=Workspace(root).path(f'.workspace/jobs/{j["job_id"]}/checkpoints/00000002.json')
+    assert not checkpoint.exists()
+
+
+def test_write_visibility_poll_uses_one_retry_layer(remote_workspace,monkeypatch):
+    root,p,j,rows=remote_workspace
+    import aiws.remote_store as remote_store
+    from aiws.remote_store import RemoteStore
+    sleeps=[]
+    monkeypatch.setattr(remote_store.time,'sleep',lambda seconds:sleeps.append(seconds))
+    w=Workspace(root);store=RemoteStore(w)
+    pid=p['project_id']
+    row=next(r for r in rows['projects'].values() if r.get('项目ID')==pid)
+    data=store.decode('projects',row);data['status_note']='新说明'
+    calls={'rows':0,'command':0};original_rows=Feishu.rows
+    def counting_rows(self,*args,**kwargs):
+        calls['rows']+=1
+        return original_rows(self,*args,**kwargs)
+    def dropped_command(self,action,table,args):
+        # Acknowledge without making the update visible: every poll must miss.
+        calls['command']+=1
+        return dict(ok=True)
+    monkeypatch.setattr(Feishu,'rows',counting_rows)
+    monkeypatch.setattr(Feishu,'command',dropped_command)
+    with pytest.raises(Error,match='not yet visible'):
+        store.write('projects',pid,data,bootstrap=True)
+    # 1 pre-write lookup + 5 poll lookups (one layer) + 1 write. The old code
+    # nested 4 attempts inside each poll and took 24 reads + 1 write.
+    assert calls=={'rows':6,'command':1}
+    assert sum(sleeps)==7.5
+
+
+def test_read_row_default_is_a_single_attempt(remote_workspace,monkeypatch):
+    root,p,j,rows=remote_workspace
+    import aiws.remote_store as remote_store
+    from aiws.remote_store import RemoteStore
+    monkeypatch.setattr(remote_store.time,'sleep',lambda seconds:None)
+    calls=[];original_rows=Feishu.rows
+    def counting_rows(self,*args,**kwargs):
+        calls.append(args)
+        return original_rows(self,*args,**kwargs)
+    monkeypatch.setattr(Feishu,'rows',counting_rows)
+    store=RemoteStore(Workspace(root))
+    assert store.read_row('projects','PRJ-9999') is None
+    assert len(calls)==1
+    assert store.read_row('projects','PRJ-9999',retries=3) is None
+    assert len(calls)==5
+
+
+def test_reconcile_rewrites_project_mirror(remote_workspace):
+    import hashlib
+    from aiws.remote_store import RemoteStore, packed
+    root,p,j,rows=remote_workspace
+    w=Workspace(root);store=RemoteStore(w)
+    pid=p['project_id']
+    row=next(r for r in rows['projects'].values() if r.get('项目ID')==pid)
+    data=store.decode('projects',row)
+    data.update(name='演进-远端',status='paused',status_note='远端说明')
+    fields=store.fields('projects',data)
+    sha=hashlib.sha256(packed(data).encode()).hexdigest()
+    row.update({**fields,'执行数据':packed(data),'数据指纹':sha})
+    put_json(w.path('.workspace/remote-pending/projects-'+pid+'.json'),
+             dict(schema_version=1,hash=sha,fields=fields,identity=pid))
+    result=store.reconcile()
+    assert result['recovered']==[pid] and not result['unresolved']
+    assert result['derived_not_reconciled']==[]
+    local=json.loads(w.path(p['path']+'/.project.json').read_text())
+    assert local['name']=='演进-远端'
+    assert local['status']=='paused'
+    assert local['status_note']=='远端说明'
+    # Local schema version stays authoritative and the remote path is not mirrored.
+    assert local['schema_version']==1
+    assert 'path' not in local
+    assert not w.path('.workspace/remote-pending/projects-'+pid+'.json').exists()
 
 
 def test_project_update_hash_and_alias(remote_workspace):
