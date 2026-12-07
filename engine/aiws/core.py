@@ -95,7 +95,7 @@ class Workspace:
         return 'file:' + os.path.normcase(self.path(relative).relative_to(self.root).as_posix())
 
     def init(self):
-        for p in ['公司知识/公司档案','公司知识/产品与技术','公司知识/经营管理','公司知识/规章制度','公司知识/公司资质','专业知识/项目管理','专业知识/供应链管理','专业知识/招投标','专业知识/经营分析','专业知识/文档模板','项目','跨项目专题','待整理'] + ['.workspace/'+p for p in ['registry','index','jobs','locks','history','logs','backups']]:
+        for p in ['公司知识/公司档案','公司知识/产品与技术','公司知识/经营管理','公司知识/规章制度','公司知识/公司资质','专业知识/项目管理','专业知识/供应链管理','专业知识/招投标','专业知识/经营分析','专业知识/文档模板','项目','跨项目专题','待整理'] + ['.workspace/'+p for p in ['index','jobs','locks','history','backups']]:
             self.path(p).mkdir(parents=True, exist_ok=True)
         with self.lock('config'):
             p = self.path('.workspace/config.json')

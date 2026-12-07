@@ -123,7 +123,11 @@ def get_archive(sha, archive):
 
 
 def resolve_main():
-    # A reviewed commit can be pinned; otherwise follow main's tip.
+    """Testing seam over the preview channel resolution.
+
+    Production upgrade paths call ``resolve_channel`` directly; this wrapper
+    keeps the pinning contract (``AIWS_UPGRADE_SHA``) testable without network.
+    """
     return resolve_channel('preview')[0]
 
 
