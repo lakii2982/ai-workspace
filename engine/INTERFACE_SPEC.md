@@ -47,6 +47,8 @@
 
 基础命令：init；project list/create --name；index update；search --query --project（可重复）--company --professional；source read；job create/list/resume/checkpoint；artifact save；backup；restore；doctor。非快捷参数以 --params JSON 传入。通用 `call 操作名 --params JSON` 与 MCP 对应同名业务操作。
 
+`doctor` 默认执行全量检查，包括逐个核对任务产物的 SHA-256。`doctor --fast` 保留工作区元数据、SQLite、项目、任务和产物文件存在性检查，跳过产物内容校验，并返回 `mode: "fast"`。
+
 操作参数：
 - create_job: title(str), goal(str), scope(object), acceptance(list[str],可选), agent(str,可选)
 - resume_job: jid(str), detail('brief' | 'full', 默认 brief), section(str, 可选), cursor(str, 可选), project_id(str, 可选)

@@ -79,7 +79,7 @@ git clone https://github.com/lakii2982/ai-workspace.git aiws_core
 - WorkBuddy 通过自定义 MCP 接入。DeepSeek Harness 使用 desktop profile 的本地工具插件。豆包办公使用安装器生成的技能 ZIP 和本机 CLI，在桌面端“技能 → 添加 → 上传技能”导入。
 - 安装同时分发内置办公技能 `aiws-docx` / `aiws-xlsx`（Codex 插件、豆包技能 ZIP、Claude 的 `.claude/skills/`）。Agent 生成或修改 Word、Excel 工作稿时按需加载，用本机 python-docx / openpyxl 在受控工作副本上操作真实 Office 文件，不用时不占上下文。
 - 对已有 Office 主稿发起续写时，先领取工作副本。正式发布先发起版本确认。在已完成任务中说“把这次做法存下来”可创建个人场景，其他客户端按相同版本复用。
-- 启用员工版启动器后，可对 Agent 说“升级 AIWS”，或由 Agent 执行 `aiws upgrade`。默认从 `stable` 通道（最近一次发布）取固定提交；设置 `AIWS_CHANNEL=preview` 时改用 `main` 的最新提交，设置 `AIWS_UPGRADE_SHA=<40 位提交>` 可钉住已评审的提交。升级在已校验的备份副本上试运行，随后切换程序入口，升级日志同时记录发布包的 SHA-256。新版本须支持当前工作空间格式。升级之后重开桌面会话以刷新工具清单。
+- 启用员工版启动器后，可对 Agent 说“升级 AIWS”，或由 Agent 执行 `aiws upgrade`。默认从 `stable` 通道（最近一次发布）取固定提交。设置 `AIWS_CHANNEL=preview` 可改用 `main` 的最新提交，设置 `AIWS_UPGRADE_SHA=<40 位提交>` 可钉住已评审的提交。升级先快速检查工作区并验证备份，再切换程序入口并执行全量检查。验收失败时恢复原入口。新版本须支持当前工作空间格式，升级日志会记录发布包的 SHA-256。升级后重开桌面会话以刷新工具清单。
 
 各桌面客户端的真机重启和重复授权验收记录见 [Issue #8](https://github.com/lakii2982/ai-workspace/issues/8)。
 

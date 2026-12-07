@@ -1,6 +1,10 @@
+import json
+import subprocess
+import sys
 import tarfile
 
-from aiws.core import Workspace, Error
+from aiws import jobs as jobs_module
+from aiws.core import Workspace, Error, put_json
 from aiws.service import Service
 from aiws.jobs import Jobs
 from aiws.maintenance import Maintenance
@@ -69,3 +73,76 @@ def test_restore_preserves_artifact_integrity_after_a_case_only_rename(tmp_path)
     assert restored['health']['healthy'] == (not changed)
     assert restored['health']['preexisting_changed_artifacts'] == changed
     assert Maintenance(Workspace(destination)).doctor()['changed_artifacts'] == changed
+
+
+def test_doctor_fast_checks_artifact_files_without_reading_contents(tmp_path, monkeypatch):
+    w = Workspace(tmp_path)
+    w.init()
+    project = w.project_create('采购')
+    scope = dict(include_company=False, include_professional=False, project_ids=[project['project_id']])
+    job = Jobs(w).create('汇总报价', '持久化原稿', scope)
+    relative = f"{project['path']}/工作/{job['job_id']}/draft.txt"
+    Service(w.root).call('save_artifact', dict(jid=job['job_id'], relative=relative, content='original'))
+    path = w.path(relative)
+    digest = jobs_module.digest
+    digest_calls = []
+
+    def count_digest(artifact_path):
+        digest_calls.append(artifact_path)
+        return digest(artifact_path)
+
+    monkeypatch.setattr(jobs_module, 'digest', count_digest)
+    doctor = Maintenance(w)
+    healthy = dict(healthy=True, sqlite='ok', projects=1, jobs=1, changed_artifacts=[], issues=[],
+                   timeline_unstructured={}, memory_review={})
+    assert doctor.doctor(fast=True) == {**healthy, 'mode': 'fast'}
+    assert digest_calls == []
+    assert doctor.doctor() == healthy
+    assert digest_calls == [path]
+
+    path.write_text('modified', encoding='utf-8')
+    digest_calls.clear()
+    unhealthy = {**healthy, 'healthy': False, 'changed_artifacts': [relative]}
+    assert doctor.doctor(fast=True) == {**healthy, 'mode': 'fast'}
+    assert digest_calls == []
+    assert doctor.doctor() == unhealthy
+    assert digest_calls == [path]
+
+    path.unlink()
+    digest_calls.clear()
+    assert doctor.doctor(fast=True) == {**unhealthy, 'mode': 'fast'}
+    path.mkdir()
+    assert doctor.doctor(fast=True) == {**unhealthy, 'mode': 'fast'}
+    assert digest_calls == []
+
+
+def test_doctor_fast_preserves_workspace_diagnostics(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    project = w.project_create('采购')
+    pid = project['project_id']
+    job_store = Jobs(w)
+    job = job_store.create('汇总报价', '持久化原稿',
+                           dict(include_company=False, include_professional=False, project_ids=[pid]))
+    job_path = job_store.file(job['job_id'])
+    put_json(job_path, {**job, 'revision': 0})
+    memory = w.path(project['path']) / '记忆'
+    (memory / 'TIMELINE.md').write_text('<!-- event:legacy -->\n', encoding='utf-8')
+    (memory / '条目' / 'bad.md').write_text('Incomplete memory note', encoding='utf-8')
+
+    doctor = Maintenance(Workspace(tmp_path))
+    full = doctor.doctor()
+    assert full['sqlite'] == 'ok'
+    assert not full['healthy'] and full['projects'] == 1 and full['jobs'] == 0
+    assert full['issues'] == [dict(job_id=job['job_id'], path=job_path.relative_to(w.root).as_posix(),
+                                   code='INVALID_DATA', message='Invalid state/revision')]
+    assert full['timeline_unstructured'] == {pid: 1}
+    assert full['memory_review'][pid]['warnings'][0]['path'] == f"{project['path']}/记忆/条目/bad.md"
+    assert doctor.doctor(fast=True) == {**full, 'mode': 'fast'}
+
+
+def test_doctor_fast_cli(tmp_path):
+    Workspace(tmp_path).init()
+    result = subprocess.run([sys.executable, '-m', 'aiws', '--workspace', str(tmp_path), 'doctor', '--fast'],
+                            check=True, capture_output=True, text=True, encoding='utf-8')
+    assert json.loads(result.stdout) == {'ok': True, 'result': Maintenance(Workspace(tmp_path)).doctor(fast=True)}
