@@ -17,8 +17,6 @@ class Projects:
             raise Error('INVALID_ARGUMENT', 'Unknown project field')
         # Keep the CAS, name check and write in one lock for all metadata writers.
         with self.w.lock('projects'):
-            self.w._projects_cache = None
-            self.w._project_lookup.pop(project_id, None)
             p = self.get(project_id)
             if p.pop('state_hash') != expected_hash:
                 raise Error('CONFLICT', 'Project changed')
@@ -40,9 +38,8 @@ class Projects:
                     raise Error('INVALID_ARGUMENT', 'Invalid text')
                 updates[field] = value
             p.update(updates)
+            self.w.invalidate_projects_cache()
             if enabled(self.w):
                 RemoteStore(self.w).write('projects', project_id, p, expected_hash)
             put_json(self.w.path(p['path']+'/.project.json'), {k: v for k, v in p.items() if k != 'path'})
-            self.w._projects_cache = None
-            self.w._project_lookup.pop(project_id, None)
             return self.get(project_id)

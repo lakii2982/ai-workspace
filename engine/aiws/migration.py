@@ -43,6 +43,7 @@ class Migration:
         manifest=dict(schema_version=1,time=now(),projects=len(projects),jobs=len(jobs),assignments=assignments,status_notes=status_notes,verified=True)
         put_json(self.w.path('.workspace/migration/latest.json'),manifest)
         if activate:
+            self.w.invalidate_projects_cache()
             for j in jobs:put_json(Jobs(self.w).file(j['job_id']),j)
             config=remote.config;config.update(mode='active',authority='feishu',coordinator=platform.node()+':'+str(self.w.root))
             put_json(self.w.path('.workspace/feishu.json'),config)
@@ -52,6 +53,7 @@ class Migration:
         remote=RemoteStore(self.w)
         if list(self.w.path('.workspace/remote-pending').glob('*.json')):raise Error('REMOTE_UNCERTAIN','Resolve pending writes first')
         # Capture remote authority before switching to local; never resurrect stale cache.
+        self.w.invalidate_projects_cache()
         for project in remote.projects():
             put_json(self.w.path(project['path']+'/.project.json'),{k:v for k,v in project.items() if k!='path'})
         for path in self.w.path('.workspace/jobs').glob('JOB-*/job.json'):

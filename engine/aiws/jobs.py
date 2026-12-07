@@ -25,7 +25,9 @@ RUN_STATUSES={'running','succeeded','failed'}
 GRAPH_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 GRAPH_FIELDS={'jid','title','workRoot','version','createdAt','updatedAt','nodes','events','delivery','halt'}
 class Jobs:
-    def __init__(self,w):self.w=w
+    def __init__(self,w):
+        self.w=w
+        self._validated_orchestrations = {}
     @staticmethod
     def validate_context(context):
         allowed={'working_on','resume_note','working_files','memory_refs','reviewed_files',
@@ -176,13 +178,52 @@ class Jobs:
     def _orchestration_result(job):
         return {key: job.get(key) for key in ('job_id', 'revision', 'orchestration')}
 
+    @staticmethod
+    def _orchestration_hash(graph, lease_token=None):
+        request = json.dumps([lease_token, graph], sort_keys=True, ensure_ascii=False, allow_nan=False)
+        return hashlib.sha256(request.encode()).hexdigest()
+
+    @staticmethod
+    def _matches_orchestration_receipt(receipt, revision, fingerprint, field='hash'):
+        return (isinstance(receipt, dict) and type(receipt.get('revision')) is int
+                and receipt['revision'] == revision and receipt.get(field) == fingerprint)
+
     def get_orchestration(self, jid):
+        """Read the graph, reusing validation for its exact revision and contents."""
         job = self.get(jid)
         graph = job.get('orchestration')
-        if graph is not None:
+        revision = job['revision']
+        receipt = job.get('orchestration_receipt')
+        result = self._orchestration_result(job)
+        if graph is None:
+            if isinstance(receipt, dict) and isinstance(receipt.get('hash'), str):
+                raise Error('INVALID_DATA', 'Stored orchestration is missing')
+            return result
+
+        lease = job.get('lease')
+        lease_token = lease.get('token') if isinstance(lease, dict) else None
+        try:
+            fingerprint = self._orchestration_hash(graph, lease_token)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise Error('INVALID_DATA', 'Stored orchestration must be finite JSON data') from exc
+
+        key = (revision, fingerprint)
+        if isinstance(graph, dict) and graph.get('jid') == jid and (
+            self._matches_orchestration_receipt(receipt, revision, fingerprint)
+            or self._matches_orchestration_receipt(receipt, revision, fingerprint, 'graph_hash')
+            or self._validated_orchestrations.get(jid) == key
+        ):
+            return result
+
+        try:
             self._validate_orchestration(jid, graph)
-            self._validate_work_root(job, graph['workRoot'])
-        return self._orchestration_result(job)
+        except Error as exc:
+            raise Error('INVALID_DATA', exc.message) from exc
+        self._validate_work_root(job, graph['workRoot'])
+        # Service creates a fresh Jobs per request. Keep only proof of the
+        # exact revision and graph verified as part of this request.
+        self._validated_orchestrations[jid] = key
+        return result
 
     def save_orchestration(self, jid, revision, plan, lease_token=None):
         from .remote_store import enabled
@@ -197,22 +238,29 @@ class Jobs:
             self._validate_orchestration(jid, plan)
             self._validate_work_root(job, plan['workRoot'])
             try:
-                request = json.dumps([lease_token, plan], sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+                fingerprint = self._orchestration_hash(plan, lease_token)
             except (TypeError, ValueError, RecursionError) as exc:
                 raise Error('INVALID_ARGUMENT', 'Orchestration plan must be finite JSON data') from exc
-            receipt = {'revision': revision + 1, 'hash': hashlib.sha256(request).hexdigest()}
+            committed_revision = revision + 1
             if revision < job['revision']:
-                if job.get('orchestration_receipt') != receipt:
+                if not self._matches_orchestration_receipt(job.get('orchestration_receipt'), committed_revision,
+                                                           fingerprint):
                     # The job record is the commit point; a snapshot of a future
                     # revision alone cannot authorize replay of an interrupted write.
-                    checkpoint = path.parent / 'checkpoints' / f'{revision + 1:08}.json'
+                    checkpoint = path.parent / 'checkpoints' / f'{committed_revision:08}.json'
                     prior = load(checkpoint) if checkpoint.is_file() else {}
-                    if prior.get('orchestration_receipt') != receipt:
+                    if not self._matches_orchestration_receipt(prior.get('orchestration_receipt'), committed_revision,
+                                                               fingerprint):
                         raise Error('CONFLICT', 'Job revision changed')
                 return {**self._orchestration_result(job), 'replayed': True}
             if revision != job['revision']:
                 raise Error('CONFLICT', 'Job revision changed')
-            job.update(orchestration=plan, orchestration_receipt=receipt, revision=revision + 1, updated_at=now())
+            receipt = {'revision': committed_revision, 'hash': fingerprint}
+            if lease_token is not None and not job.get('lease'):
+                # Local unclaimed jobs accept tokens that readers cannot
+                # reconstruct. Keep the request hash for exact replay.
+                receipt['graph_hash'] = self._orchestration_hash(plan)
+            job.update(orchestration=plan, orchestration_receipt=receipt, revision=committed_revision, updated_at=now())
             return self._orchestration_result(self.persist(job))
 
     def scan(self):
@@ -236,11 +284,10 @@ class Jobs:
         if enabled(self.w):
             self.file(jid)
             return self.validate(RemoteStore(self.w).job(jid))
-        p=self.file(jid)
-        if not p.exists():raise Error('NOT_FOUND','Job not found')
-        return self.validate(load(p))
+        return self.w.read_job(jid, self.file(jid), self.validate)
     def persist(self,j):
         self.validate(j)
+        self.w.invalidate_job_cache(j['job_id'])
         from .remote_store import enabled, RemoteStore
         if enabled(self.w):RemoteStore(self.w).write_job(j,j['revision']-1)
         folder=self.file(j['job_id']).parent

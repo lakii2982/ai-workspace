@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from copy import deepcopy
+from unittest.mock import patch
 
 import pytest
 
@@ -43,6 +44,15 @@ def local_job(tmp_path):
     return service, project, job
 
 
+@pytest.fixture
+def validation_calls():
+    with (
+        patch.object(Jobs, '_validate_orchestration', wraps=Jobs._validate_orchestration) as graph,
+        patch.object(Jobs, '_validate_work_root', autospec=True, side_effect=Jobs._validate_work_root) as root,
+    ):
+        yield graph, root
+
+
 def test_orchestration_legacy_task_roundtrip_and_replay(local_job):
     service, project, job = local_job
     jid = job['job_id']
@@ -71,9 +81,111 @@ def test_orchestration_legacy_task_roundtrip_and_replay(local_job):
     assert stale.value.code == 'CONFLICT'
 
     newer = {**graph, 'version': 4, 'title': '后续计划'}
-    latest = fresh.call('save_orchestration', dict(jid=jid, revision=3, plan=newer))
+    latest_request = dict(jid=jid, revision=3, plan=newer, lease_token='optional-local-token')
+    latest = fresh.call('save_orchestration', latest_request)
+    assert fresh.call('save_orchestration', latest_request) == {**latest, 'replayed': True}
+    with pytest.raises(Error) as wrong_token:
+        fresh.call('save_orchestration', {**latest_request, 'lease_token': 'different-token'})
+    assert wrong_token.value.code == 'CONFLICT'
     assert fresh.call('save_orchestration', request) == {**latest, 'replayed': True}
     assert fresh.call('get_orchestration', dict(jid=jid)) == latest
+
+
+def test_orchestration_reuses_validation_receipt(local_job, validation_calls):
+    service, project, job = local_job
+    validate_graph, validate_root = validation_calls
+    jid = job['job_id']
+    jobs = Jobs(service.w)
+    path = jobs.file(jid)
+    graph = work_graph(jid, service.w.path(project['path'] + '/工作/' + job['directory_name']))
+    claim = service.call('claim_job', dict(jid=jid, owner='NEXT', revision=1))
+    saved = service.call('save_orchestration', dict(jid=jid, revision=claim['revision'], plan=graph,
+                                                   lease_token=claim['lease']['token']))
+    before = path.read_bytes()
+    assert (validate_graph.call_count, validate_root.call_count) == (1, 1)
+    assert service.call('get_orchestration', dict(jid=jid)) == saved
+    assert jobs.get_orchestration(jid) == saved
+    assert (validate_graph.call_count, validate_root.call_count) == (1, 1)
+    assert path.read_bytes() == before
+
+    legacy = load(path)
+    legacy.pop('orchestration_receipt')
+    put_json(path, legacy)
+    before = path.read_bytes()
+    assert jobs.get_orchestration(jid) == saved
+    assert (validate_graph.call_count, validate_root.call_count) == (2, 2)
+    assert jobs.get_orchestration(jid) == saved
+    assert (validate_graph.call_count, validate_root.call_count) == (2, 2)
+    for expected_calls in (3, 4):
+        assert service.call('get_orchestration', dict(jid=jid)) == saved
+        assert (validate_graph.call_count, validate_root.call_count) == (expected_calls, expected_calls)
+    assert path.read_bytes() == before
+
+
+def test_orchestration_validation_receipt_invalidates_on_revision_change(local_job, validation_calls):
+    service, project, job = local_job
+    validate_graph, validate_root = validation_calls
+    jid = job['job_id']
+    jobs = Jobs(service.w)
+    path = jobs.file(jid)
+    graph = work_graph(jid, service.w.path(project['path'] + '/工作/' + job['directory_name']))
+    saved = service.call('save_orchestration', dict(jid=jid, revision=1, plan=graph))
+    assert jobs.get_orchestration(jid) == saved
+    assert (validate_graph.call_count, validate_root.call_count) == (1, 1)
+
+    current = saved
+    # The first checkpoint invalidates the saved receipt. The second also
+    # invalidates the in-memory result of the first recomputation.
+    for expected_calls, next_step in enumerate(('继续检查', '完成复核'), start=2):
+        checkpoint = service.call('checkpoint_job', dict(jid=jid, revision=current['revision'],
+                                                         patch={'next_steps': [next_step]}))
+        assert checkpoint['revision'] == current['revision'] + 1
+        before = path.read_bytes()
+        current = {**current, 'revision': checkpoint['revision']}
+        assert jobs.get_orchestration(jid) == current
+        assert (validate_graph.call_count, validate_root.call_count) == (expected_calls, expected_calls)
+        assert jobs.get_orchestration(jid) == current
+        assert (validate_graph.call_count, validate_root.call_count) == (expected_calls, expected_calls)
+        assert path.read_bytes() == before
+
+
+def test_orchestration_validation_receipt_rejects_tampered_graph(local_job, validation_calls):
+    service, project, job = local_job
+    validate_graph, validate_root = validation_calls
+    jid = job['job_id']
+    jobs = Jobs(service.w)
+    path = jobs.file(jid)
+    graph = work_graph(jid, service.w.path(project['path'] + '/工作/' + job['directory_name']))
+    saved = service.call('save_orchestration', dict(jid=jid, revision=1, plan=graph))
+    assert jobs.get_orchestration(jid) == saved
+    assert (validate_graph.call_count, validate_root.call_count) == (1, 1)
+
+    edited = load(path)
+    edited['orchestration']['title'] = '现场调整'
+    put_json(path, edited)
+    before = path.read_bytes()
+    current = {**saved, 'orchestration': edited['orchestration']}
+    assert jobs.get_orchestration(jid) == current
+    assert (validate_graph.call_count, validate_root.call_count) == (2, 2)
+    assert jobs.get_orchestration(jid) == current
+    assert (validate_graph.call_count, validate_root.call_count) == (2, 2)
+    assert path.read_bytes() == before
+
+    edited['orchestration']['nodes']['01.Run']['dependencies'] = ['Review-1']
+    put_json(path, edited)
+    before = path.read_bytes()
+    with pytest.raises(Error, match='cycle') as failure:
+        jobs.get_orchestration(jid)
+    assert failure.value.code == 'INVALID_DATA'
+    assert validate_graph.call_count == 3
+    assert path.read_bytes() == before
+
+    edited.pop('orchestration')
+    for revision in (saved['revision'], saved['revision'] + 1):
+        put_json(path, {**edited, 'revision': revision})
+        with pytest.raises(Error) as missing:
+            jobs.get_orchestration(jid)
+        assert missing.value.code == 'INVALID_DATA'
 
 
 @pytest.mark.parametrize('invalid', ['jid', 'other-job', 'relative', 'symlink', 'identity', 'unknown-dependency',

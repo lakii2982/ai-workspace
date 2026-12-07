@@ -101,7 +101,8 @@ def test_windows_resolve_normalizes_absolute_project_file(windows_paths, monkeyp
     monkeypatch.setattr(retrieval, 'Path', path)
     workspace = Workspace(r'C:\workspace')
     project = {'project_id': 'PRJ-0001', 'path': '项目/PRJ-0001_并发'}
-    workspace._project_lookup[project['project_id']] = project
+    projects = {project['project_id']: project}
+    monkeypatch.setattr(workspace, 'project_for', projects.__getitem__)
     source = workspace.root / project['path'] / '资料/a0.txt'
     resolved_paths[source] = path(r'\\?\C:\workspace') / project['path'] / '资料/a0.txt'
     reader = retrieval.Retrieval(workspace)
