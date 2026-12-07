@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aiws"
-version = "0.3.0"
+version = "0.4.0"
 description = "Local tool-neutral knowledge and task workspace"
 requires-python = ">=3.11"
 license = "MIT"
