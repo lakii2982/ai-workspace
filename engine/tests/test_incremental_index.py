@@ -322,6 +322,77 @@ def test_corrupt_approval_event_is_reported_without_blocking_index_updates(tmp_p
     assert [match['source_status'] for match in repaired['matches']] == ['approved']
 
 
+def test_unchanged_history_events_are_not_reparsed(tmp_path, monkeypatch):
+    w=Workspace(tmp_path);w.init();p=w.project_create('Event cache')
+    rel=p['path']+'/成果/document.txt'
+    path=w.path(rel);path.write_text('cached approval')
+    event=w.path('.workspace/history/events/approve.json')
+    put_json(event,{'schema_version':1,'path':rel,'phase':'committed',
+                    'confirmed':True,'new_hash':digest(path)})
+    loads=[];real_load=retrieval_module.load
+
+    def counting_load(candidate):
+        if candidate.parent==event.parent:loads.append(candidate.name)
+        return real_load(candidate)
+
+    monkeypatch.setattr(retrieval_module,'load',counting_load)
+    r=Retrieval(w);scope=project_scope(p)
+    first=r.search('cached approval',scope)
+    assert first['matches'][0]['source_status']=='approved'
+    assert loads==['approve.json']
+
+    loads.clear()
+    assert r.search('cached approval',scope)['matches']==first['matches']
+    assert loads==[]
+    # A refresh for another root also reuses the parsed event.
+    assert r.update({**scope,'include_company':True})['failures']==[]
+    assert loads==[]
+
+
+def test_changed_history_event_is_reparsed(tmp_path, monkeypatch):
+    w=Workspace(tmp_path);w.init();p=w.project_create('Event update')
+    scope=project_scope(p)
+    old=w.path(p['path']+'/成果/old.txt');old.write_text('old evidence')
+    new=w.path(p['path']+'/成果/new.txt');new.write_text('new evidence')
+    event=w.path('.workspace/history/events/decision.json')
+    put_json(event,{'schema_version':1,'path':p['path']+'/成果/old.txt','phase':'committed',
+                    'confirmed':True,'new_hash':digest(old)})
+    r=Retrieval(w)
+    assert r.search('old evidence',scope)['matches'][0]['source_status']=='approved'
+    assert r.search('new evidence',scope)['matches'][0]['source_status']=='original'
+
+    loads=[];real_load=retrieval_module.load
+    monkeypatch.setattr(retrieval_module,'load',
+                        lambda candidate:(loads.append(candidate.name),real_load(candidate))[1])
+    # The extra key changes the file size, so the stat signature must differ.
+    put_json(event,{'schema_version':1,'path':p['path']+'/成果/new.txt','phase':'committed',
+                    'confirmed':True,'new_hash':digest(new),'revision':'changed'})
+    result=r.search('new evidence',scope)
+    assert loads==['decision.json']
+    assert result['matches'][0]['source_status']=='approved'
+    assert r.search('old evidence',scope)['matches'][0]['source_status']=='original'
+
+
+def test_deleted_history_event_is_evicted_from_cache(tmp_path):
+    w=Workspace(tmp_path);w.init();p=w.project_create('Event delete')
+    scope=project_scope(p)
+    rel=p['path']+'/成果/document.txt'
+    path=w.path(rel);path.write_text('evicted approval')
+    event=w.path('.workspace/history/events/doomed.json')
+    put_json(event,{'schema_version':1,'path':rel,'phase':'committed',
+                    'confirmed':True,'new_hash':digest(path)})
+    r=Retrieval(w)
+    assert r.search('evicted approval',scope)['matches'][0]['source_status']=='approved'
+    with r.connect() as db:
+        assert db.execute('SELECT approved_path FROM history_events WHERE name=?',
+                          ('doomed.json',)).fetchone()['approved_path']==rel
+    event.unlink()
+    assert r.search('evicted approval',scope)['matches'][0]['source_status']=='original'
+    with r.connect() as db:
+        assert db.execute('SELECT 1 FROM history_events WHERE name=?',
+                          ('doomed.json',)).fetchone() is None
+
+
 def test_read_returns_the_bytes_it_validated_even_during_a_concurrent_replace(tmp_path, monkeypatch):
     w=Workspace(tmp_path);w.init()
     p=w.project_create('Snapshot')

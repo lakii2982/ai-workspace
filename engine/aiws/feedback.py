@@ -18,6 +18,7 @@ import subprocess
 from urllib.parse import urlencode
 
 from .core import Error, atomic, now, put_json
+from .platform_runtime import read_utf8
 
 DEFAULT_REPOSITORY = 'lakii2982/ai-workspace'
 REPOSITORY_ENV = 'AIWS_ISSUE_REPO'
@@ -84,7 +85,7 @@ class Feedback:
         if client:
             lines.append(f'- 客户端: {client}')
         try:
-            schema = json.loads(self.w.path('.workspace/config.json').read_text(encoding='utf-8')).get('schema_version')
+            schema = json.loads(read_utf8(self.w.path('.workspace/config.json'))).get('schema_version')
         except (OSError, ValueError):
             schema = None
         if isinstance(schema, int):
@@ -145,7 +146,7 @@ class Feedback:
         folder = self.reports_dir()
         for path in sorted(folder.glob('ISS-*.json'), reverse=True)[:200]:
             try:
-                record = json.loads(path.read_text(encoding='utf-8'))
+                record = json.loads(read_utf8(path))
             except (OSError, ValueError):
                 continue
             if record.get('fingerprint') == fingerprint and record.get('status') == 'submitted':

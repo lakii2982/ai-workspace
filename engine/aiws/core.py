@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_utf8, replace_file
+from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_shared_bytes, read_utf8, replace_file
 
 class Error(Exception):
     def __init__(self, code, message):
@@ -27,7 +27,7 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return hashlib.sha256(read_shared_bytes(path)).hexdigest()
 
 def atomic(path, data):
     path = Path(path)

@@ -94,10 +94,15 @@ def replace_file(source, target):
         time.sleep(0.01)
 
 
-def read_utf8(path):
-    """Read an atomically replaced file without denying a rename on Windows."""
+def read_shared_bytes(path):
+    """Read bytes without denying a concurrent atomic replace on Windows.
+
+    A plain read opens the file without FILE_SHARE_DELETE on Windows, so a
+    ``replace_file`` racing with it can fail with WinError 32.  Every read of a
+    file that ``atomic()`` may rewrite should go through this helper.
+    """
     if os.name != 'nt':
-        return Path(path).read_text(encoding='utf-8')
+        return Path(path).read_bytes()
 
     share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     handle = create_file(os.fspath(path), GENERIC_READ, share, None,
@@ -110,8 +115,15 @@ def read_utf8(path):
         close_handle(handle)
         raise
     # The descriptor now owns the Windows handle.
-    with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+    with os.fdopen(descriptor, 'rb') as stream:
         return stream.read()
+
+
+def read_utf8(path):
+    """Read an atomically replaced file without denying a rename on Windows."""
+    # Text mode used to translate universal newlines here; keep that behaviour
+    # now that the bytes are decoded explicitly.
+    return read_shared_bytes(path).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
 
 
 def is_path_alias(path):
