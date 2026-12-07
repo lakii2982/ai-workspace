@@ -1,12 +1,15 @@
+import gzip
 import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
+from textwrap import dedent
 from urllib.error import HTTPError
 import pytest
 
-from aiws.core import Workspace
-from aiws.jobs import Jobs
+from aiws.core import Error, Workspace
+from aiws.jobs import Artifacts, Jobs
 
 engine = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('employee_upgrade', engine / 'upgrade.py')
@@ -66,6 +69,39 @@ def test_activation_preserves_workspace(tmp_path, monkeypatch, failure):
 
 
 @pytest.mark.usefixtures('real_installed_runtime')
+def test_upgrade_rejects_corrupted_backup_before_activation(tmp_path, monkeypatch):
+    root, workspace = tmp_path / 'core', tmp_path / 'Workspace'
+    Workspace(workspace).init()
+    (workspace / 'payload.txt').write_bytes(b'backup payload')
+    prior, target = 'a' * 40, 'b' * 40
+    releases, state = upgrade.directories(root, workspace)
+    state.mkdir(parents=True)
+    (releases / prior).mkdir()
+    marker = state / 'active'
+    marker.write_text(prior, encoding='utf-8')
+    monkeypatch.setattr(upgrade, 'resolve_channel', lambda: (target, 'stable'))
+    monkeypatch.setattr(upgrade, 'prepare', lambda *args: pytest.fail('corrupted backup reached candidate preparation'))
+
+    real_cli = upgrade.cli
+
+    def cli(release, workspace, *args):
+        result = real_cli(release, workspace, *args)
+        if args == ('backup',):
+            path = Path(result['path'])
+            archive = gzip.decompress(path.read_bytes())
+            assert archive.count(b'backup payload') == 1
+            # Change file contents while retaining the tar structure and manifest.
+            path.write_bytes(gzip.compress(archive.replace(b'backup payload', b'tamper payload')))
+        return result
+
+    monkeypatch.setattr(upgrade, 'cli', cli)
+    with pytest.raises(Error, match='Backup hash mismatch'):
+        upgrade.upgrade(root, workspace, state)
+    assert marker.read_text(encoding='utf-8') == prior
+    assert json.loads((state / 'upgrade.json').read_text(encoding='utf-8'))['phase'] == 'rolled_back'
+
+
+@pytest.mark.usefixtures('real_installed_runtime')
 def test_upgrade_backfills_memory_and_reports_custom_rules(tmp_path, monkeypatch):
     root = tmp_path / 'core'
     workspace = tmp_path / 'Workspace'
@@ -95,6 +131,97 @@ def test_upgrade_backfills_memory_and_reports_custom_rules(tmp_path, monkeypatch
     assert (project / '记忆/MEMORY.md').is_file()
     # The customized rules are reported, never overwritten.
     assert (workspace / 'AGENTS.md').read_text(encoding='utf-8') == '旧版定制规则\n'
+
+
+@pytest.mark.parametrize('tamper', [False, True], ids=['preserves-existing-drift', 'rolls-back-new-drift'])
+def test_upgrade_apply_runs_fast_preflight_and_full_final_doctor(tmp_path, monkeypatch, capsys, tamper):
+    root = tmp_path / 'core'
+    workspace = (tmp_path / 'Workspace').resolve()
+    w = Workspace(workspace)
+    w.init()
+    project = w.project_create('交付')
+    job = Jobs(w).create('任务', '接续', dict(project_ids=[project['project_id']], include_company=False,
+                                          include_professional=False, topic_ids=[]))
+    folder = f"{project['path']}/工作/{job['directory_name']}/工作稿"
+    artifacts = Artifacts(w)
+    intact, modified, missing = [artifacts.save(job['job_id'], f'{folder}/{name}.txt', b'original')['path']
+                                 for name in ('intact', 'modified', 'missing')]
+    (workspace / modified).write_bytes(b'edited!!')
+    (workspace / missing).unlink()
+
+    prior, target = 'a' * 40, 'b' * 40
+    releases, state = upgrade.directories(root, workspace)
+    state.mkdir(parents=True)
+    previous, candidate = releases / prior, releases / target
+    previous.mkdir()
+    candidate.mkdir()
+    marker = state / 'active'
+    marker.write_text(prior, encoding='utf-8')
+    monkeypatch.setattr(upgrade, '__file__', str(root / 'engine' / 'upgrade.py'))
+    monkeypatch.setattr(sys, 'argv', ['aiws', '--workspace', str(workspace), 'upgrade', '--apply'])
+    monkeypatch.setenv('AIWS_WORKSPACE', str(workspace))
+    monkeypatch.setenv('AIWS_LAUNCHER', str(root / 'aiws'))
+    monkeypatch.setenv('AIWS_UPGRADE_SHA', target)
+    monkeypatch.setenv('PYTHONPATH', str(engine))
+    monkeypatch.setattr(upgrade, 'prepare', lambda *args: candidate)
+
+    # Record doctor at the maintenance boundary so any call made inside restore
+    # counts too. The runtime still parses real CLI arguments and hashes real files.
+    trace = tmp_path / 'doctor.jsonl'
+    tracer = tmp_path / 'trace_cli.py'
+    tracer.write_text(dedent('''\
+        import json
+        from pathlib import Path
+        import sys
+
+        from aiws.cli import main
+        from aiws.maintenance import Maintenance
+
+        release, marker, trace, artifact = sys.argv[1:5]
+        del sys.argv[1:5]
+        doctor = Maintenance.doctor
+
+        def traced_doctor(self, fast=False):
+            active = Path(marker).read_text(encoding='utf-8')
+            if artifact and active == release and not fast:
+                # Equal size and different bytes require a content check.
+                Path(artifact).write_bytes(b'tampered')
+            result = doctor(self, fast=fast)
+            with Path(trace).open('a', encoding='utf-8') as stream:
+                print(json.dumps([release, str(self.w.root), active, fast, sorted(result['changed_artifacts'])]),
+                      file=stream)
+            return result
+
+        Maintenance.doctor = traced_doctor
+        main()
+        '''), encoding='utf-8')
+
+    def runtime_command(release, **launcher_options):
+        assert not launcher_options, 'upgrade --apply was forwarded to the workspace CLI'
+        return [sys.executable, tracer, release.name, marker, trace, str(workspace / intact) if tamper else '']
+
+    monkeypatch.setattr(upgrade, 'runtime_command', runtime_command)
+
+    if tamper:
+        with pytest.raises(ValueError, match='file fingerprints'):
+            upgrade.main()
+    else:
+        assert upgrade.main() == 0
+        assert json.loads(capsys.readouterr().out)['result']['phase'] == 'complete'
+
+    calls = [json.loads(line) for line in trace.read_text(encoding='utf-8').splitlines()]
+    final_changes = sorted([missing, modified, intact] if tamper else [missing, modified])
+    assert calls == [
+        [root.name, str(workspace), prior, True, [missing]],
+        [target, str(workspace), target, False, final_changes],
+    ]
+    record = json.loads((state / 'upgrade.json').read_text(encoding='utf-8'))
+    assert record['phase'] == ('rolled_back' if tamper else 'complete')
+    assert Path(record['backup']['path']).is_file()
+    assert upgrade.current(root, state) == (previous if tamper else candidate)
+    assert (workspace / modified).read_bytes() == b'edited!!'
+    assert not (workspace / missing).exists()
+    assert Jobs(w).get(job['job_id'])['title'] == '任务'
 
 
 def test_windows_prepare_uses_final_path_and_reuses_ready_candidate(tmp_path, monkeypatch):

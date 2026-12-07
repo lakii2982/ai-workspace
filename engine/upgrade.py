@@ -224,6 +224,9 @@ def cli(release, workspace, *args):
 
 def verify(release, workspace, expected):
     actual = cli(release, workspace, 'doctor')
+    if any(key == 'changed_artifacts' or key.startswith('changed_artifacts/')
+           for key in actual.get('truncation', {})):
+        raise ValueError('Workspace verification failed: incomplete file fingerprints')
     for key in ('sqlite', 'projects', 'jobs'):
         if actual[key] != expected[key]:
             raise ValueError(f'Workspace verification failed: {key}')
@@ -255,6 +258,9 @@ def rules_note(release, workspace):
 
 
 def upgrade(root, workspace, state):
+    from aiws.core import Workspace
+    from aiws.maintenance import Maintenance
+
     previous = current(root, state)
     journal = state / 'upgrade.json'
     marker = state / 'active'
@@ -273,22 +279,33 @@ def upgrade(root, workspace, state):
     record = dict(schema_version=1, phase='preparing', target=sha, previous=prior, channel=channel)
     put_json(journal, record)
     try:
+        # The bootstrap's runtime supports fast doctor even when the active
+        # or requested release predates the flag. An adopted legacy launcher
+        # can still run this script in its original, older environment.
+        maintenance = Maintenance(Workspace(workspace))
+        verify_backup = getattr(maintenance, 'verify_upgrade_backup', None)
+        live = None
+        if verify_backup is not None:
+            bootstrap_release = Path(__file__).resolve().parents[1]
+            live = cli(bootstrap_release, workspace, 'doctor', '--fast')
+            if live['sqlite'] != 'ok':
+                raise ValueError('Workspace verification failed: sqlite')
         backup = cli(previous, workspace, 'backup')
         record.update(phase='backup_created', backup=backup)
         put_json(journal, record)
         with tempfile.TemporaryDirectory(dir=state) as stage:
             scratch = Path(stage)
-            trial = scratch / 'trial'
-            cli(previous, workspace, 'restore', '--params', json.dumps(dict(archive=backup['path'], destination=str(trial))))
-            baseline = cli(previous, trial, 'doctor')
+            if live is None:
+                restored = cli(previous, workspace, 'restore', '--params', json.dumps(
+                    dict(archive=backup['path'], destination=str(scratch / 'trial'))))
+                live = restored['health']
+            else:
+                live['changed_artifacts'] = verify_backup(backup['path'], scratch)
             candidate = prepare(root, sha, scratch)
             archive = candidate / '.archive-sha256'
             if archive.is_file():
                 record.update(archive_sha256=archive.read_text().strip())
                 put_json(journal, record)
-            verify(candidate, trial, baseline)
-            live = cli(previous, workspace, 'doctor')
-            verify(candidate, workspace, live)
             record.update(phase='activating')
             put_json(journal, record)
             atomic(marker, sha.encode())
@@ -371,7 +388,7 @@ def main():
     operation = [arg for i, arg in enumerate(args) if arg != '--workspace' and
                  not arg.startswith('--workspace=') and (i == 0 or args[i-1] != '--workspace')]
     session_lock = state / 'session.lock'
-    if operation == ['upgrade']:
+    if operation in (['upgrade'], ['upgrade', '--apply']):
         with file_lock(session_lock):
             result = upgrade(root, workspace, state)
         print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))

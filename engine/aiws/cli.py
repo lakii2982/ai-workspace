@@ -12,6 +12,7 @@ def main():
     p=argparse.ArgumentParser(prog='aiws',description='Local scoped knowledge and persistent tasks')
     p.add_argument('--workspace',default=os.environ.get('AIWS_WORKSPACE'))
     p.add_argument('--debug',action='store_true',help='Print a traceback to stderr on failure')
+    p.add_argument('--fast', action='store_true', help='Skip artifact content hashing for doctor')
     p.add_argument('command',choices=['init','project','index','search','source','job','artifact','backup','restore','doctor','call'])
     p.add_argument('action',nargs='?')
     p.add_argument('--name');p.add_argument('--query');p.add_argument('--project',action='append',default=[])
@@ -35,6 +36,10 @@ def main():
         elif a.command=='artifact':op='save_artifact' if a.action=='save' else None
         else:
             op={'create':'create_job','list':'list_jobs','resume':'resume_job','checkpoint':'checkpoint_job'}.get(a.action)
+        if a.fast:
+            if op != 'doctor':
+                raise Error('INVALID_ARGUMENT', '--fast is only supported for doctor')
+            args['fast'] = True
         result=Service(a.workspace).call(op,args)
         print(json.dumps({'ok':True,'result':result},ensure_ascii=False,indent=2))
     except Error as e:
