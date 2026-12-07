@@ -26,6 +26,29 @@ def indexed_git_source(tmp_path):
     return git, source, retrieval, scope, hit
 
 
+def test_git_retrieval_observations_skip_worktree_status(tmp_path, monkeypatch):
+    workspace, project, git, scope = setup(tmp_path)
+    relative = '资料/采购.txt'
+    body = '采购三十天'
+    (git.root / relative).write_text(body, encoding='utf-8')
+    retrieval = Retrieval(workspace)
+    scans = []
+    original_git = GitStore._git
+
+    def record_scans(self, *args, **kwargs):
+        if args[0] == 'status' or '--ignored' in args:
+            scans.append(args)
+        return original_git(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitStore, '_git', record_scans)
+    hit, = retrieval.search('采购', scope)['matches']
+    assert retrieval.read_project_file(project['project_id'], relative)['text'] == body
+
+    monkeypatch.setattr(GitStore, 'blob_oid', lambda self, path, data: None)
+    assert retrieval.read(hit['source_id'], scope) == hit
+    assert scans == []
+
+
 def test_git_indexed_read_uses_at_most_three_git_commands(indexed_git_source, monkeypatch):
     _, source, retrieval, scope, hit = indexed_git_source
     git_commands = []

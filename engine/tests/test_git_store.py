@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import os
 import subprocess
 from contextlib import contextmanager
 
@@ -10,6 +11,185 @@ from aiws.git_store import GitStore
 
 def git(root, *args):
     return subprocess.check_output(['git', '-C', str(root), *args])
+
+
+@pytest.fixture
+def project_git_store(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.init()
+    project_id = workspace.project_create('Observation')['project_id']
+    store = GitStore(workspace, project_id)
+    store.initialize()
+    git(store.root, 'config', '--local', 'user.name', 'Test')
+    git(store.root, 'config', '--local', 'user.email', 'test@example.com')
+    (store.root / '.gitignore').write_text('*.tmp\n', encoding='utf-8')
+    (store.root / 'report.md').write_bytes(b'before\n')
+    git(store.root, 'add', '.')
+    git(store.root, 'commit', '-m', 'baseline')
+    return store
+
+
+def test_observe_without_status_reuses_unchanged_tree(project_git_store, monkeypatch):
+    store = project_git_store
+    (store.root / 'draft.md').write_bytes(b'untracked\n')
+    (store.root / 'private.tmp').write_bytes(b'ignored\n')
+    run_git = GitStore._git
+    commands = []
+
+    def track_git(self, *args, **kwargs):
+        commands.append(args)
+        return run_git(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitStore, '_git', track_git)
+    first = store.observe(include_status=False)
+    assert all('status' not in args and '--ignored' not in args for args in commands), commands
+    assert 'draft.md' in first['files']
+    assert 'private.tmp' not in first['files']
+    assert first['ignored'] == []
+    assert 'git_status' not in first
+
+    fresh_store = GitStore(Workspace(store.w.root), store.project['project_id'])
+    for observer, base in ((store, None), (fresh_store, None), (fresh_store, first['head'])):
+        commands.clear()
+        expected = first if base is None else {
+            **first, 'changes': [{'path': 'draft.md', 'old_path': None, 'type': 'A'}],
+        }
+        assert observer.observe(base, include_status=False) == expected
+        assert len(commands) <= 4, commands
+        assert all('status' not in args and '--ignored' not in args for args in commands), commands
+
+    draft = store.root / 'draft.md'
+    stat = draft.stat()
+    os.utime(draft, ns=(stat.st_atime_ns, stat.st_mtime_ns - 10_000_000_000))
+    commands.clear()
+    assert fresh_store.observe(include_status=False) == first
+    assert len(commands) <= 4, commands
+
+
+def test_observe_without_status_tracks_worktree_changes(project_git_store):
+    store = project_git_store
+    root = store.root
+    report = root / 'report.md'
+    # Preserve the Git index stat match while changing the reported bytes.
+    git(root, 'config', '--local', 'core.trustctime', 'false')
+    old_mtime = report.stat().st_mtime_ns - 10_000_000_000
+    os.utime(report, ns=(old_mtime, old_mtime))
+    (root / 'delete.md').write_bytes(b'delete me\n')
+    (root / 'rename.md').write_bytes(b'rename me\n')
+    git(root, 'add', '.')
+    git(root, 'commit', '-m', 'files for worktree changes')
+    first = store.observe(include_status=False)
+    index = (root / '.git/index').read_bytes()
+
+    report.write_bytes(b'edited\n')
+    os.utime(report, ns=(old_mtime, old_mtime))
+    assert git(root, 'diff-files', '--name-only', '--', 'report.md') == b''
+    (root / 'delete.md').unlink()
+    (root / 'rename.md').rename(root / 'renamed.md')
+    (root / 'draft.md').write_bytes(b'new\n')
+
+    observed = store.observe(first['commit'], include_status=False)
+    assert {change['path']: (change['type'], change['old_path']) for change in observed['changes']} == {
+        'delete.md': ('D', None),
+        'draft.md': ('A', None),
+        'renamed.md': ('R', 'rename.md'),
+        'report.md': ('M', None),
+    }
+    assert 'delete.md' not in observed['files'] and 'rename.md' not in observed['files']
+    assert observed['files']['renamed.md'] == first['files']['rename.md']
+    assert observed['files']['report.md'] != first['files']['report.md']
+    assert store.read_version(observed['commit'], 'report.md') == b'edited\n'
+    assert store.read_version(observed['commit'], 'draft.md') == b'new\n'
+    assert (root / '.git/index').read_bytes() == index
+
+
+def test_observe_without_status_tracks_head_advance_and_switch(project_git_store):
+    store = project_git_store
+    root = store.root
+    first = store.observe(include_status=False)
+    git(root, 'commit', '--allow-empty', '-m', 'advance HEAD without changing files')
+    same_files = store.observe(first['commit'], include_status=False)
+    assert same_files == {**first, 'head': git(root, 'rev-parse', 'HEAD').decode().strip(), 'changes': []}
+    assert same_files['head'] != first['head']
+
+    (root / 'report.md').write_bytes(b'committed update\n')
+    git(root, 'add', 'report.md')
+    git(root, 'commit', '-m', 'advance HEAD with changed files')
+    advanced = store.observe(first['commit'], include_status=False)
+    assert advanced['head'] == git(root, 'rev-parse', 'HEAD').decode().strip()
+    assert advanced['commit'] != first['commit']
+    assert advanced['commit'] == git(root, 'rev-parse', 'refs/aiws/observations/latest').decode().strip()
+    assert advanced['files']['report.md'] == git(root, 'rev-parse', 'HEAD:report.md').decode().strip()
+    assert advanced['changes'] == [{'path': 'report.md', 'old_path': None, 'type': 'M'}]
+
+    git(root, 'checkout', '--quiet', '--detach', first['head'])
+    switched = store.observe(advanced['commit'], include_status=False)
+    assert switched['head'] == first['head']
+    assert switched['commit'] != advanced['commit']
+    assert switched['commit'] == git(root, 'rev-parse', 'refs/aiws/observations/latest').decode().strip()
+    assert switched['files'] == first['files']
+    assert switched['changes'] == advanced['changes']
+
+
+def test_observe_without_status_rechecks_git_index_and_attributes(project_git_store):
+    store = project_git_store
+    root = store.root
+    (root / 'report.md').write_bytes(b'before\r\n')
+    (root / 'private.tmp').write_bytes(b'ignored\n')
+    first = store.observe(include_status=False)
+    assert store.read_version(first['commit'], 'report.md') == b'before\r\n'
+    assert 'private.tmp' not in first['files']
+
+    git(root, 'add', '-f', 'private.tmp')
+    staged = store.observe(include_status=False)
+    assert store.read_version(staged['commit'], 'private.tmp') == b'ignored\n'
+    assert staged == store.observe(include_status=False)
+
+    (root / '.git/info/attributes').write_text('*.md text eol=lf\n', encoding='ascii')
+    normalized = store.observe(include_status=False)
+    assert normalized['commit'] != staged['commit']
+    assert store.read_version(normalized['commit'], 'report.md') == b'before\n'
+    assert normalized == store.observe(include_status=False)
+
+    git(root, 'rm', '--cached', 'private.tmp')
+    unstaged = store.observe(include_status=False)
+    assert 'private.tmp' not in unstaged['files']
+    assert unstaged['files'] == store.observe()['files']
+
+
+def test_observe_default_preserves_ignored_and_optional_git_status(project_git_store):
+    store = project_git_store
+    root = store.root
+    (root / 'report.md').write_bytes(b'edited\n')
+    (root / 'draft.md').write_bytes(b'untracked\n')
+    (root / 'private.tmp').write_bytes(b'ignored\n')
+
+    default = store.observe()
+    commit = git(root, 'rev-parse', 'refs/aiws/observations/latest').decode().strip()
+    files = store.file_oids(commit)
+    assert 'private.tmp' not in files
+    assert default == {
+        'commit': commit,
+        'ref': f'refs/aiws/observations/{commit}',
+        'files': files,
+        'changes': [{'path': path, 'old_path': None, 'type': 'A'} for path in files],
+        'ignored': ['private.tmp'],
+        'head': git(root, 'rev-parse', 'HEAD').decode().strip(),
+        'unsupported_repositories': [],
+    }
+    assert store.observe(include_status=True) == {
+        **default,
+        'git_status': {
+            'enabled': True,
+            'head': default['head'],
+            'branch': git(root, 'symbolic-ref', '--short', 'HEAD').decode().strip(),
+            'status': [
+                {'path': 'report.md', 'index': ' ', 'worktree': 'M'},
+                {'path': 'draft.md', 'index': '?', 'worktree': '?'},
+            ],
+            'ignored': ['private.tmp'],
+        },
+    }
 
 
 def _observe_then_snapshot(workspace_root, project_id):
@@ -178,6 +358,7 @@ def test_ignored_already_tracked_and_nested_repo(tmp_path):
     second=s.observe(first['commit'])
     assert second['unsupported_repositories'] == ['nested']
     assert 'nested' not in second['files'] and 'nested/doc.md' not in second['files']
+    assert s.observe(first['commit'], include_status=False) == {**second, 'ignored': []}
 
 
 def test_ignored_parent_with_unborn_nested_repository(tmp_path):

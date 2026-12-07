@@ -290,7 +290,7 @@ class Retrieval:
         if pid:
             from .git_store import GitStore
             git=GitStore(self.w,pid)
-            if git.enabled:observation=git.observe()
+            if git.enabled:observation=git.observe(include_status=False)
         if observation is not None:
             candidates=((root+'/'+path,'git:'+oid,path) for path,oid in observation['files'].items())
         else:
@@ -431,7 +431,7 @@ class Retrieval:
         git=GitStore(self.w,project_id)
         version=commit
         if commit is not None or git.enabled:
-            if version is None:version=git.observe()['commit']
+            if version is None:version=git.observe(include_status=False)['commit']
             content=git.read_version(version,relative.as_posix())
         else:
             if not target.is_file():raise Error('NOT_FOUND','Project file missing')
@@ -499,7 +499,7 @@ class Retrieval:
                     return content
         except (OSError, subprocess.TimeoutExpired):
             pass
-        observation = git.observe()
+        observation = git.observe(include_status=False)
         if observation['files'].get(local) != expected:
             raise Error('STALE_INDEX', 'Original changed; search again')
         return git.read_version(observation['commit'], local)
