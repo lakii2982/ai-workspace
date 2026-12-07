@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_utf8, replace_file
+from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_shared_bytes, read_utf8, replace_file
 
 class Error(Exception):
     def __init__(self, code, message):
@@ -27,7 +27,7 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return hashlib.sha256(read_shared_bytes(path)).hexdigest()
 
 def atomic(path, data):
     path = Path(path)
@@ -95,7 +95,7 @@ class Workspace:
         return 'file:' + os.path.normcase(self.path(relative).relative_to(self.root).as_posix())
 
     def init(self):
-        for p in ['公司知识/公司档案','公司知识/产品与技术','公司知识/经营管理','公司知识/规章制度','公司知识/公司资质','专业知识/项目管理','专业知识/供应链管理','专业知识/招投标','专业知识/经营分析','专业知识/文档模板','项目','跨项目专题','待整理'] + ['.workspace/'+p for p in ['registry','index','jobs','locks','history','logs','backups']]:
+        for p in ['公司知识/公司档案','公司知识/产品与技术','公司知识/经营管理','公司知识/规章制度','公司知识/公司资质','专业知识/项目管理','专业知识/供应链管理','专业知识/招投标','专业知识/经营分析','专业知识/文档模板','项目','跨项目专题','待整理'] + ['.workspace/'+p for p in ['index','jobs','locks','history','backups']]:
             self.path(p).mkdir(parents=True, exist_ok=True)
         with self.lock('config'):
             p = self.path('.workspace/config.json')
@@ -178,13 +178,21 @@ class Workspace:
         return {**created,'git':{'enabled':False,'hint':'Call initialize_project_git to enable change tracking for this project'}}
 
     def scope(self, scope):
-        required = {'include_company','include_professional','project_ids','topic_ids'}
-        if not isinstance(scope,dict) or set(scope)!=required:
-            raise Error('INVALID_SCOPE','Explicit complete scope required')
-        if any(type(scope[k]) is not bool for k in ['include_company','include_professional']) or any(not isinstance(scope[k],list) or any(not isinstance(x,str) for x in scope[k]) for k in ['project_ids','topic_ids']):
-            raise Error('INVALID_SCOPE','Incorrect scope field types')
-        for pid in scope['project_ids']:self.project_for(pid)
-        if scope['topic_ids']: raise Error('INVALID_SCOPE','V1 topic registration not enabled; use explicit project scopes')
+        required = {'include_company', 'include_professional', 'project_ids'}
+        supported = required | {'topic_ids'}
+        if not isinstance(scope, dict) or not required <= scope.keys() <= supported:
+            raise Error('INVALID_SCOPE', 'Explicit complete scope required')
+        topic_ids = scope.get('topic_ids', [])
+        if (any(type(scope[key]) is not bool for key in ('include_company', 'include_professional'))
+                or any(not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)
+                       for ids in (scope['project_ids'], topic_ids))):
+            raise Error('INVALID_SCOPE', 'Incorrect scope field types')
+        for project_id in scope['project_ids']:
+            self.project_for(project_id)
+        if topic_ids:
+            raise Error('INVALID_SCOPE', 'V1 topic registration not enabled; use explicit project scopes')
+        # Job records and creation requests persist this same scope object.
+        scope.setdefault('topic_ids', topic_ids)
         return scope
 
     def classify(self, relative):

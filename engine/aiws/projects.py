@@ -8,7 +8,6 @@ class Projects:
     def __init__(self,w):self.w=w
     def get(self,project_id):
         p=self.w.project_for(project_id)
-        if not p:raise Error('NOT_FOUND','Project not found')
         if enabled(self.w):
             r=RemoteStore(self.w);row=r.read_row('projects',project_id);data=r.decode('projects',row)
             return {**data,'state_hash':row['数据指纹']}

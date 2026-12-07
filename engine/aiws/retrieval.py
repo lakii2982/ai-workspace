@@ -7,6 +7,7 @@ import difflib
 import re
 from html.parser import HTMLParser
 from .core import Error, now, load
+from .platform_runtime import read_shared_bytes
 
 
 _HTML_CACHE_SUFFIX = '/html-v2'
@@ -95,7 +96,7 @@ class _HTMLExtractor(HTMLParser):
 
 def extract_html(path):
     try:
-        text=path.read_text(encoding='utf-8-sig')
+        text=read_shared_bytes(path).decode('utf-8-sig')
     except UnicodeDecodeError as error:
         raise Error('PARSE_LIMITED','HTML is not UTF-8 text') from error
     parser=_HTMLExtractor()
@@ -109,7 +110,7 @@ def extract_html(path):
 def extract(path):
     ext=path.suffix.lower()
     if ext in ('.md','.txt'):
-        return [(f'line:{i}',line) for i,line in enumerate(path.read_text(encoding='utf-8-sig').splitlines(),1) if line.strip()]
+        return [(f'line:{i}',line) for i,line in enumerate(read_shared_bytes(path).decode('utf-8-sig').splitlines(),1) if line.strip()]
     if ext in ('.html','.htm'):
         return extract_html(path)
     if ext=='.docx':
@@ -179,6 +180,15 @@ class Retrieval:
                 )
             """)
             db.execute('CREATE TABLE IF NOT EXISTS history_event_failures (name TEXT PRIMARY KEY, signature TEXT NOT NULL)')
+            # Parsed event files are cacheable by stat signature: once an event
+            # is committed its payload never changes, so a warm refresh reuses
+            # the approval without reopening it.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS history_events (
+                    name TEXT PRIMARY KEY, signature TEXT NOT NULL,
+                    approved_path TEXT, new_hash TEXT
+                )
+            """)
             yield db
             db.commit()
         except BaseException:
@@ -212,20 +222,38 @@ class Retrieval:
         approvals={};failures=[];bad={}
         folder=self.w.path('.workspace/history/events')
         # Share the failure signatures across callers and report each new bad
-        # version once. Release this lock before doing any source parsing.
+        # version once. Parsed events are cached by stat signature, so an
+        # append-only history costs one read per file instead of one per
+        # refresh. Release this lock before doing any source parsing.
         with self.w.lock('index-history-events'), self.connect() as db:
-            cached=dict(db.execute('SELECT name, signature FROM history_event_failures'))
+            cached_failures=dict(db.execute('SELECT name, signature FROM history_event_failures'))
+            cached_events={r['name']:dict(r) for r in db.execute(
+                'SELECT name, signature, approved_path, new_hash FROM history_events')}
+            present=set();upserts=[];stale=set()
             for event in sorted(folder.glob('*.json')):
+                name=event.name
+                present.add(name)
                 try:
                     signature=_stat_signature(event)
                 except OSError:
                     signature=None
-                if not strict and signature is not None and cached.get(event.name)==signature:
-                    bad[event.name]=signature
+                prior=cached_events.get(name)
+                if signature is not None and prior and prior['signature']==signature:
+                    path,new_hash=prior['approved_path'],prior['new_hash']
+                    if path is not None and new_hash is not None and path.startswith(root+'/'):
+                        by_path=approvals.setdefault(path.casefold(),{})
+                        by_path.setdefault(path,set()).add(new_hash)
+                    continue
+                if not strict and signature is not None and cached_failures.get(name)==signature:
+                    bad[name]=signature
                     continue
                 try:
                     record=load(event)
                     if record.get('phase')!='committed' or not record.get('confirmed'):
+                        # Remember irrelevant-but-valid events too: they must
+                        # not be reparsed on every refresh either.
+                        (upserts.append((name,signature,None,None)) if signature is not None
+                         else stale.add(name))
                         continue
                     path=record.get('path');new_hash=record.get('new_hash')
                     if not isinstance(path,str) or not isinstance(new_hash,str):
@@ -233,17 +261,27 @@ class Retrieval:
                 except Error as error:
                     failures.append({'path':event.relative_to(self.w.root).as_posix(),'code':error.code})
                     if signature is not None and not isinstance(error.__cause__, OSError):
-                        bad[event.name]=signature
+                        bad[name]=signature
+                    stale.add(name)
                     continue
+                if signature is not None:
+                    upserts.append((name,signature,path,new_hash))
+                else:
+                    stale.add(name)
                 if path.startswith(root+'/'):
                     by_path=approvals.setdefault(path.casefold(),{})
                     by_path.setdefault(path,set()).add(new_hash)
-            removed=cached.keys()-bad.keys()
-            changed=[(name, signature) for name,signature in bad.items() if cached.get(name)!=signature]
+            removed=cached_failures.keys()-bad.keys()
+            changed=[(name, signature) for name,signature in bad.items() if cached_failures.get(name)!=signature]
             if removed:
                 db.executemany('DELETE FROM history_event_failures WHERE name=?',[(name,) for name in removed])
             if changed:
                 db.executemany('INSERT OR REPLACE INTO history_event_failures VALUES (?,?)',changed)
+            stale |= cached_events.keys()-present
+            if stale:
+                db.executemany('DELETE FROM history_events WHERE name=?',[(name,) for name in stale])
+            if upserts:
+                db.executemany('INSERT OR REPLACE INTO history_events VALUES (?,?,?,?)',upserts)
         return approvals,failures
 
     def _update_root(self, root, pid, strict):
@@ -309,7 +347,7 @@ class Retrieval:
                             and not retry_html):
                         version = indexed_version
                     else:
-                        content = path.read_bytes()
+                        content = read_shared_bytes(path)
                         version = hashlib.sha256(content).hexdigest()
                         if not before or before['signature'] != signature:
                             signatures.append((root, rel, signature))
@@ -396,7 +434,7 @@ class Retrieval:
             content=git.read_version(version,relative.as_posix())
         else:
             if not target.is_file():raise Error('NOT_FOUND','Project file missing')
-            content=target.read_bytes()
+            content=read_shared_bytes(target)
         result={'project_id':project_id,'path':relative.as_posix(),'source_path':project['path']+'/'+relative.as_posix(),'commit':version,
                 'sha256':hashlib.sha256(content).hexdigest()}
         try:
@@ -462,7 +500,7 @@ class Retrieval:
             chunks=dict(self._extract_bytes(git.read_version(observation['commit'],local),path.suffix))
         else:
             try:
-                content=path.read_bytes()
+                content=read_shared_bytes(path)
             except FileNotFoundError:
                 raise Error('STALE_INDEX','Original changed; update index and search again') from None
             if hashlib.sha256(content).hexdigest()!=value['sha256']:

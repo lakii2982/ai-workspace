@@ -51,14 +51,14 @@
 - create_job: title(str), goal(str), scope(object), acceptance(list[str],可选), agent(str,可选)
 - resume_job: jid(str), detail('brief' | 'full', 默认 brief), section(str, 可选), cursor(str, 可选), project_id(str, 可选)
 - `checkpoint_job(jid, revision, patch, reopen=false, lease_token?, completed_mode='replace')`。CLI 和 Service 接受顶层 `completed_mode`，MCP 将该选项放在 `patch` 中。两处同时提供时以 `patch` 中的值为准。
-- search_sources: query(str), scope(object) 或 project_id(str), limit(int,默认20), offset(int,默认0), strict(bool,默认false)。MCP 的 scope 沿用原对象（project_ids、include_company、include_professional，topic_ids 可省略并按 [] 适配）；已由 open_work 选定单项目时可改传 project_id。两种形式必须二选一，缺失则返回可操作的 INVALID_ARGUMENT。CLI 与核心仍使用完整四字段 scope。查询去除首尾空白后匹配。limit 须为 1 到 100 的整数，offset 须为非负整数，违规返回 INVALID_ARGUMENT。常规搜索枚举当前范围，未变化的本地文件用设备、文件标识、大小与修改/状态时间复用已有索引。strict=true 或显式 index update 重新校验文件内容。read_source 引用前始终回读原件并核对指纹。旧索引在首次访问时自动补齐派生缓存。
+- search_sources: query(str), scope(object) 或 project_id(str), limit(int,默认20), offset(int,默认0), strict(bool,默认false)。MCP 已由 open_work 选定单项目时可改传 project_id。MCP 的两种形式必须二选一，缺失则返回可操作的 INVALID_ARGUMENT。CLI 与核心使用下述 scope 对象。查询去除首尾空白后匹配。limit 须为 1 到 100 的整数，offset 须为非负整数，违规返回 INVALID_ARGUMENT。常规搜索枚举当前范围，未变化的本地文件用设备、文件标识、大小与修改/状态时间复用已有索引。strict=true 或显式 index update 重新校验文件内容。read_source 引用前始终回读原件并核对指纹。旧索引在首次访问时自动补齐派生缓存。
 - read_source: source_id(str), scope(object) 或 project_id(str), expected_hash(str,可选)。MCP 的 scope/project_id 选择与 search_sources 相同；复核已保存的引用时传入当时的 sha256，原件换版后返回 STALE_INDEX。
 - save_artifact: jid(str), relative(str), content(str)或content_base64(str), expected_hash(str|null,默认null表示必须不存在), confirm(bool,默认false), purpose(str,默认draft)
 - receive_source: jid(str), project_id(str), name(str,单个文件名), content(str)或content_base64(str)或copy_id(str)，三者严格互斥；expected_hash(str|null,默认null表示必须不存在), confirm(bool,默认false), lease_token(str,可选), source_ref(str,可选)。聊天附件原件收件：宿主把实际读到的字节按文件名存入项目 资料/，也可仅传 `checkout_draft` 返回的受控副本 ID；后者逐项核验任务、项目、文件名和副本相对路径，绝不读取任意主机路径，且不会创建工作稿。宿主未能读取原始附件链接时必须如实告知用户，不得凭空生成内容。新收原件标记为 original。同一工作同内容重试复用首次登记。替换旧文件需 confirm=true 及旧指纹，历史原文保留。source_ref 记录原始附件出处（如聊天文件标识）写入历史事件。收件后按既有检索链路 search_sources/read_source 回读；原件变化按 STALE_INDEX 回查；范围隔离与 search_sources 相同。
 - recover_artifacts: jid(str), lease_token?(str)。仅从受控保存留下的 committed journal 回填缺失 artifact 清单。当前文件 hash、任务 scope 和记录的 artifact 必须全匹配，绝不覆盖或回滚人工改动；飞书启用时仍须有效租约，远端 pending 仍按 reconcile_remote 处理。
 - restore: archive(str), destination(str,必须为不存在目录)
 
-scope 必须包含 include_company(bool)、include_professional(bool)、project_ids(list[str])、topic_ids(list[str]，当前仅空)。未明确范围不全库回退。工作草稿默认不索引；正式成果归入项目范围。查询阶段SQL过滤，回读再次校验范围、路径和原件hash。
+scope 必须包含 include_company(bool)、include_professional(bool) 和 project_ids(list[str])。topic_ids 可省略，默认为 []，显式提供时也只接受 []。未明确范围不全库回退。工作草稿默认不索引；正式成果归入项目范围。查询阶段SQL过滤，回读再次校验范围、路径和原件hash。
 
 job.json schema_version=1：job_id/title/goal/status/last_agent/updated_at 为必填字符串；scope为必填对象；revision为正整数；acceptance/completed/next_steps/open_issues/decisions为字符串数组；artifacts为path/hash/purpose/status字符串对象数组；sources为source_id/locator/hash字符串对象数组。所有字段必填，未知schema拒绝而非猜测迁移。checkpoint禁止变更ID和scope；当前变更scope需创建新任务。HANDOFF从权威状态派生。快照先写，job.json原子替换为提交点；不能将未提交快照当成最新状态。
 

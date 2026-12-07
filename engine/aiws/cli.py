@@ -11,7 +11,6 @@ def main():
     configure_utf8_stdio()
     p=argparse.ArgumentParser(prog='aiws',description='Local scoped knowledge and persistent tasks')
     p.add_argument('--workspace',default=os.environ.get('AIWS_WORKSPACE'))
-    p.add_argument('--json',action='store_true',help='All output is structured JSON')
     p.add_argument('--debug',action='store_true',help='Print a traceback to stderr on failure')
     p.add_argument('command',choices=['init','project','index','search','source','job','artifact','backup','restore','doctor','call'])
     p.add_argument('action',nargs='?')

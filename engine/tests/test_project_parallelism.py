@@ -204,22 +204,16 @@ def test_timeline_records_reference_same_snapshot_as_their_hash(tmp_path, monkey
     changed = original + b'another writer committed\n'
     atomic(path, original)
     real_read = Path.read_bytes
-    real_read_text = Path.read_text
+    from aiws import platform_runtime
+    real_shared_read = platform_runtime._read_file_bytes
 
     def read_then_replace(candidate):
-        contents = real_read(candidate)
-        if candidate == path:
+        contents = real_shared_read(candidate)
+        if Path(candidate) == path:
             atomic(path, changed)
         return contents
 
-    def text_then_replace(candidate, *args, **kwargs):
-        contents = real_read_text(candidate, *args, **kwargs)
-        if candidate == path:
-            atomic(path, changed)
-        return contents
-
-    monkeypatch.setattr(Path, 'read_bytes', read_then_replace)
-    monkeypatch.setattr(Path, 'read_text', text_then_replace)
+    monkeypatch.setattr(platform_runtime, '_read_file_bytes', read_then_replace)
     legacy, = Timeline(Workspace(tmp_path)).list_memory(project_id)['legacy']
     assert 'another writer' not in legacy['text']
     assert legacy['hash'] == hashlib.sha256(original).hexdigest()

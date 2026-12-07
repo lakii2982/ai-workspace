@@ -4,7 +4,7 @@ import re
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 from .core import Error, atomic, digest, load, now, put_json
-from .platform_runtime import directory_label
+from .platform_runtime import directory_label, read_shared_bytes
 
 STATES={'new','in_progress','review','completed','blocked','cancelled'}
 PROGRESS_LISTS=('completed','next_steps','open_issues','decisions')
@@ -582,10 +582,10 @@ class Artifacts:
             if receive and source_ref is not None:event['source_ref']=source_ref
             event_id=hashlib.sha256((relative+now()).encode()).hexdigest()
             if target.exists():
-                atomic(self.w.path(f'.workspace/history/files/{actual}'),target.read_bytes())
+                atomic(self.w.path(f'.workspace/history/files/{actual}'),read_shared_bytes(target))
                 if kind=='project' and sub[0]=='成果':
                     archive=target.parent/'历史版本'/(target.stem+'_'+actual[:12]+target.suffix)
-                    atomic(archive,target.read_bytes())
+                    atomic(archive,read_shared_bytes(target))
             put_json(self.w.path(f'.workspace/history/events/{event_id}.json'),{**event,'phase':'prepared'})
             recovery_key=hashlib.sha256(relative.encode()).hexdigest()
             recovery_record=self.w.path(f'.workspace/recovery/{jid}/{recovery_key}.json')

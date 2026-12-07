@@ -11,6 +11,35 @@
 - 任务检查点支持按顺序追加 `completed` 并按精确字符串去重。回包提供本次更新的列表计数，包括完成记录实际增删数量。
 - 任务支持 `new → review` 和 `in_progress → completed`。检查点可传 `status="auto"` 推导阶段，完成仍需显式提交并通过验收和交付校验。检查点回包提供 `status_source`，任务摘要在进展与阶段可能不一致时提供 `status_hint`。
 
+### 新增
+
+- 读回包统一体积预算：默认 64 KiB、硬上限 256 KiB，可用 `AIWS_RESULT_BUDGET` 调整；超限按固定顺序裁剪并返回 `truncation`/`expand`，身份字段（`job_id`/`status`/`revision`/`source_hash` 等）永不裁剪。`resume_job` 支持 `section` 与 `cursor` 分段分页取全，另有 `read_result_page` 展开超限读取。
+- `list_jobs` 的 `status` 收敛为枚举（`new`/`in_progress`/`review`/`blocked`/`completed`/`cancelled`/`active`/`all`），本地与远端共用同一校验，未知值列出合法值。
+- `open_work` 纯任务名查询命中唯一活跃任务时返回 `suggested_task` 与可直接执行的 `open`，多命中返回 `has_more_tasks`；候选路径仍然零写入。
+- `scripts/release.py --changelog X.Y.Z` 归档 CHANGELOG（幂等）；发布工作流在提交版本前调用，并在上传后断言 `.whl` 与 `tar.gz` 齐备，失败自动开 issue。
+- 安装时把托管规则指纹写入 `.workspace/config.json`，不再依赖硬编码的历史哈希列表分辨用户自定义规则。
+
+### 修复
+
+- `save_work_checkpoint` 校验失败时回滚已写入的 checkpoint ref，同一 revision 可重试；快照索引与 ref 写入收拢到同一项目锁内。
+- `create_job` 的幂等记录改为任务落盘后写入，并校验脏记录（缺失或指向别的任务时重建），不再永久 `NOT_FOUND` 或返回错任务。
+- `read_sent_version` 按 `sent_id` 直接定位，不再受前 100 条发送记录限制。
+- `receive_source(copy_id=...)` 收件即关闭对应 checkout，工作稿的 `move`/`delete` 不再被永久阻塞。
+- 检索索引对损坏的历史事件逐条容错并记录 `failures`；解析重试成功后不再误清 stat 签名缓存；历史事件按文件签名增量解析。
+- HTML 抽取支持省略 `</td>`/`</tr>` 的合法 HTML5，正文不再重复收录标题与单元格文本；`search` 先 `strip` 再分流，`limit`/`offset` 严格校验。
+- `update_project` 与创建共享名称规范（NFC、去空白、禁止路径分隔符、重名冲突）并在项目锁内完成。
+- 记忆条目的存在性判定移入锁内，并发删除返回 `NOT_FOUND`；保存与删除复用同一次扫描。
+- `Timeline` 与工作稿共用规范路径锁键，坏替代事件不再重复出现在待审与历史视图。
+- `load()` 区分"文件不存在"（`NOT_FOUND`）与"数据损坏"（`INVALID_DATA`）；空路径统一返回 `INVALID_SCOPE`。
+- 远端存储取消嵌套重试（最坏 24 次 `lark-cli` 子进程降到 10 次），`reconcile` 回写本地项目镜像并标注派生数据不回写；迁移不再覆盖用户 `status_note`。
+- Windows 共享读取助手 `read_shared_bytes` 覆盖运行期文件读取，避免与原子替换撞共享冲突。
+- 工具清单收敛：`READ_OPERATIONS` 只保留已注册的只读工具，`WARM_OPERATIONS` 扩到 52 项，Codex 安装的默认放行清单补齐到 58 项。
+
+### 运维
+
+- `scope` 允许省略 `topic_ids`（按 `[]` 处理），非空仍拒绝。
+- 删除死代码：`Workflow.session`、`GitStore.file_oid`、`Projects.get` 不可达分支、CLI `--json`、`.workspace/registry`/`logs` 目录创建。
+
 ## [0.3.0] - 2026-12-02
 
 ### 变更
