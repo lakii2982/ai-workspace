@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import re
 from .core import Error, atomic, now
+from .platform_runtime import read_shared_bytes, read_utf8
 
 TYPES = ('user', 'feedback', 'project', 'reference')
 TYPE_NOTES = {
@@ -165,7 +166,7 @@ class Memories:
                 if path.is_symlink() or not path.is_file():
                     warnings.append(dict(path=relative, state='needs_review', reason='Not a regular file'))
                     continue
-                raw = path.read_bytes()
+                raw = read_shared_bytes(path)
                 try:
                     item = parse_memory(raw.decode('utf-8'), path.name[:-3])
                 except UnicodeDecodeError:
@@ -179,7 +180,7 @@ class Memories:
         index_text = None
         previous = []
         if index_path.exists():
-            index_text = index_path.read_text(encoding='utf-8')
+            index_text = read_utf8(index_path)
             previous = [m.group(2) for m in map(INDEX_LINE.match, index_text.splitlines()) if m]
         known = {entry['name'] for entry in entries}
         order = [name for name in previous if name in known]
@@ -318,14 +319,14 @@ class Memories:
         target = self.w.path(relative)
         with self.w.lock('memory:' + project_id):
             exists = target.is_file()
-            actual = hashlib.sha256(target.read_bytes()).hexdigest() if exists else None
+            actual = hashlib.sha256(read_shared_bytes(target)).hexdigest() if exists else None
             if expected_hash != actual:
                 raise Error('CONFLICT', 'Memory changed; read it again and retry with the current hash')
             created = now()
             previous = None
             if exists:
                 try:
-                    previous = parse_memory(target.read_text(encoding='utf-8'), name)
+                    previous = parse_memory(read_utf8(target), name)
                 except (Error, UnicodeDecodeError):
                     previous = None
                 if previous:
@@ -355,7 +356,7 @@ class Memories:
         with self.w.lock('memory:' + project_id):
             if not target.is_file():
                 raise Error('NOT_FOUND', 'Memory not found; list_memory_notes shows the current index')
-            actual = hashlib.sha256(target.read_bytes()).hexdigest()
+            actual = hashlib.sha256(read_shared_bytes(target)).hexdigest()
             if expected_hash != actual:
                 raise Error('CONFLICT', 'Memory changed; read it again and retry with the current hash')
             _, _, _, entries, _, _, _ = self._scan(project_id)

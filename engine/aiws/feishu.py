@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from .core import Error, load
+from .platform_runtime import read_utf8
 
 PROJECT_FIELDS=['项目ID','项目名称','别名','目标与边界','状态','项目目录','时间线入口','负责人','状态说明']
 JOB_FIELDS=['任务ID','所属项目ID','标题','关键词','目标','验收条件','状态','等待原因','进度摘要','下一动作','有效约束','工作目录','成果目录','执行者','认领有效期','更新时间','操作ID','版本号','所属项目名称']
@@ -65,5 +66,5 @@ class Feishu:
             if filters:args+=['--filter-json',json.dumps({'logic':'and','conditions':filters},ensure_ascii=False)]
             result=self.command('+record-list',self.config[entity+'_table'],args)
             if not dest.exists():raise Error('REMOTE_ERROR','Missing record file')
-            rows=[json.loads(line) for line in dest.read_text(encoding='utf-8').splitlines() if line.strip()]
+            rows=[json.loads(line) for line in read_utf8(dest).splitlines() if line.strip()]
             return {'items':rows,'has_more':result.get('has_more',False),'next_offset':result.get('next_offset')}
