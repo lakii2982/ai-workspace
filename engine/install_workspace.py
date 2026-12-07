@@ -13,6 +13,7 @@ import tomllib
 from desktop_install import (
     CLIENTS, codex_config, configure, config_json, detect, launcher_command, launcher_entry, office_skills, path_guard, save,
 )
+from aiws.platform_runtime import is_path_alias
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -39,12 +40,8 @@ PREVIOUS_RULES = {
 RULES_FINGERPRINT = "managed_rules_sha256"
 
 
-def is_link(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
-
-
 def check_file(path: Path, content: str) -> None:
-    if is_link(path) or (path.exists() and (
+    if is_path_alias(path) or (path.exists() and (
         not path.is_file() or path.read_text(encoding="utf-8") != content
     )):
         raise ValueError(f"Existing file differs: {path}. Choose a new workspace or resolve the conflict.")
@@ -199,7 +196,7 @@ def install(workspace: Path, agent: str) -> None:
     launcher = source / ("aiws.cmd" if sys.platform == "win32" else "aiws")
     state = workspace / ".workspace"
     marker = state / "config.json"
-    initialized = not is_link(state) and not is_link(marker) and marker.is_file()
+    initialized = not is_path_alias(state) and not is_path_alias(marker) and marker.is_file()
     if workspace.exists() and (not workspace.is_dir() or (any(workspace.iterdir()) and not initialized)):
         raise ValueError("Choose a new or empty workspace directory.")
 
@@ -216,7 +213,7 @@ def install(workspace: Path, agent: str) -> None:
     if "claude" in agent.split(","):
         documents.append((workspace / "CLAUDE.md", "@AGENTS.md\n"))
     for path, _ in documents:
-        if is_link(path) or (path.exists() and not path.is_file()):
+        if is_path_alias(path) or (path.exists() and not path.is_file()):
             raise ValueError(f"Refusing to write workspace document: {path}")
 
     clients = agent.split(",")

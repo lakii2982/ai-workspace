@@ -13,6 +13,7 @@
 ## 配置与排障
 
 - Codex 在数据目录下写入 `.codex/config.toml`。默认的同级 `aiws_core/` 与 `Workspace/` 布局也在安装根目录注册同一个服务。Claude Code 使用数据目录内的 `.mcp.json`。服务通过 `AIWS_WORKSPACE` 绑定数据目录。Windows 客户端配置直接启动安装环境中的 `python.exe` 和升级入口，macOS/Linux 使用核心目录的 `aiws --mcp`。客户端配置参考 [Codex MCP](https://developers.openai.com/codex/mcp) 和 [Claude Code MCP](https://code.claude.com/docs/en/mcp)。
+- 安装器按目录链接解析后的实际位置检查客户端配置，允许的范围包括用户目录、系统临时目录、数据目录，以及标准布局下的安装根目录中的 Codex 注册位置。配置文件本身必须使用常规路径。安装器会拒绝配置文件位置上的符号链接或 Windows 目录联接。
 - 在 Codex 的绑定入口，`required = true` 要求核心在会话启动时连通。所有 AIWS 项目任务从其中一个绑定目录开会话，在会话内通过核心选择项目。已有会话、直接打开的项目子目录和其他 Codex 项目应先验证绑定。核心不可用时暂停任务。
 - 安装可以重复执行。安装器更新旧版默认 Agent 规则。在标准安装根目录首次生成一段指向工作空间的开工说明。已有自定义说明和审批设置均保留；安装回执的 custom_instructions 会列出需要启用 AIWS 插件或补充 open_work 约定的入口。
 - Python 或依赖安装失败时修复网络或代理后重试。CLI 报异常时用核心入口执行 `doctor`。MCP 启动失败时核对客户端配置中的核心入口与数据目录。

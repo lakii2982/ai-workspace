@@ -249,6 +249,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         for name, text in office.items():
             save(plugin / 'skills' / name / 'SKILL.md', text.encode(), workspace)
         catalog = workspace / '.agents/plugins/marketplace.json'
+        path_guard(catalog, workspace)
         market = json.loads(catalog.read_text(encoding='utf-8')) if catalog.exists() else {'name': 'workspace', 'plugins': []}
         source = {'source': 'local', 'path': './plugins/aiws'}
         existing = next((p for p in market['plugins'] if p['name'] == 'aiws'), None)
@@ -261,6 +262,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         root = workspace.parent
         if workspace == launcher.parent.parent / 'Workspace':
             root_catalog = root / '.agents/plugins/marketplace.json'
+            path_guard(root_catalog, workspace, (root,))
             root_market = (json.loads(root_catalog.read_text(encoding='utf-8')) if root_catalog.exists()
                            else {'name': 'workspace-root', 'plugins': []})
             root_source = {'source': 'local', 'path': './Workspace/plugins/aiws'}
