@@ -1,13 +1,70 @@
 import copy
 import json
+import os
 import time
 import pytest
+from aiws import remote_store
 from aiws.core import Workspace, Error, put_json
 from aiws.jobs import Jobs
 from aiws.service import Service
 from aiws.remote_store import RemoteStore
 from aiws.feishu import Feishu
 from aiws.maintenance import Maintenance
+
+def test_remote_enabled_cache_tracks_config_changes(tmp_path, monkeypatch):
+    w = Workspace(tmp_path)
+    config = w.path('.workspace/feishu.json')
+    reads = []
+    load = remote_store.load
+
+    def count_load(path):
+        reads.append(path)
+        return load(path)
+
+    monkeypatch.setattr(remote_store, 'load', count_load)
+    assert remote_store.enabled(w) is False
+    assert remote_store.enabled(w) is False
+    assert reads == []
+
+    put_json(config, {'schema_version': 1, 'mode': 'staging'})
+    assert remote_store.enabled(w) is False
+    assert remote_store.enabled(w) is False
+    assert reads == [config]
+
+    config.write_text('{"schema_version": 1, "mode": "active"}', encoding='utf-8')
+    assert remote_store.enabled(w) is True
+    assert remote_store.enabled(w) is True
+    assert reads == [config] * 2
+
+    # An external editor can replace the file while retaining its size and mtime.
+    previous = config.stat()
+    replacement = config.with_suffix('.tmp')
+    replacement.write_text('{"schema_version": 1, "mode": "shadow"}', encoding='utf-8')
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(config)
+    assert remote_store.enabled(w) is False
+    assert reads == [config] * 3
+
+    config.unlink()
+    assert remote_store.enabled(w) is False
+    assert reads == [config] * 3
+
+    put_json(config, {'schema_version': 1, 'mode': 'active'})
+    assert remote_store.enabled(w) is True
+    assert remote_store.enabled(Workspace(tmp_path)) is True
+    assert reads == [config] * 5
+
+
+def test_remote_enabled_surfaces_invalid_config_after_cached_mode(tmp_path):
+    w = Workspace(tmp_path)
+    config = w.path('.workspace/feishu.json')
+    put_json(config, {'schema_version': 1, 'mode': 'active'})
+    assert remote_store.enabled(w) is True
+
+    config.write_text('{', encoding='utf-8')
+    with pytest.raises(Error, match='Cannot read feishu.json'):
+        remote_store.enabled(w)
+
 
 @pytest.fixture
 def remote_workspace(tmp_path,monkeypatch):

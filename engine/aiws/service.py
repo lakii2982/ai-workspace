@@ -1,16 +1,12 @@
 import base64
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
+from importlib import import_module
 import json
 import os
 from .core import Workspace, Error
-from .entry import Entry
-from .retrieval import Retrieval
-from .jobs import Jobs, Artifacts
-from .maintenance import Maintenance
 from .platform_runtime import file_lock
-from .timeline import Timeline
-from contextlib import nullcontext
 
 
 # These operations change workspace-wide allocation/authority, or reconcile
@@ -29,6 +25,58 @@ _JOB_WRITES = {
 }
 _PROJECT_OPERATIONS = {'get_project', 'update_project', 'append_timeline', 'initialize_project_git',
                        'save_memory_note', 'delete_memory_note'}
+
+# Keep routing metadata at module scope, and load and construct only the target
+# service. Instances belong to the Workspace passed to the current dispatch.
+_METHODS = {
+    'get_project': ('projects', 'Projects', 'get'),
+    'update_project': ('projects', 'Projects', 'update'),
+    'get_project_overview': ('context', 'Context', 'overview'),
+    'mark_context_read': ('context', 'Context', 'mark_read'),
+    'save_work_checkpoint': ('context', 'Context', 'save'),
+    'write_work_file': ('files', 'Files', 'write'),
+    'publish_file': ('files', 'Files', 'publish'),
+    'move_work_file': ('files', 'Files', 'move'),
+    'delete_work_file': ('files', 'Files', 'delete'),
+    'job_directories': ('files', 'Files', 'directories'),
+    'recover_artifacts': ('jobs', 'Artifacts', 'recover'),
+    'create_job': ('jobs', 'Jobs', 'create'),
+    'list_jobs': ('jobs', 'Jobs', 'query'),
+    'list_jobs_full': ('jobs', 'Jobs', 'list'),
+    'record_task_feedback': ('jobs', 'Jobs', 'record_feedback'),
+    'get_orchestration': ('jobs', 'Jobs', 'get_orchestration'),
+    'save_orchestration': ('jobs', 'Jobs', 'save_orchestration'),
+    'claim_job': ('workflow', 'Workflow', 'claim'),
+    'renew_claim': ('workflow', 'Workflow', 'renew'),
+    'release_job': ('workflow', 'Workflow', 'release'),
+    'resolve_job': ('workflow', 'Workflow', 'resolve'),
+    'bind_session': ('workflow', 'Workflow', 'bind'),
+    'prepare_handoff': ('workflow', 'Workflow', 'prepare_handoff'),
+    'read_handoff': ('workflow', 'Workflow', 'read_handoff'),
+    'accept_handoff': ('workflow', 'Workflow', 'accept_handoff'),
+    'acknowledge_handoff': ('workflow', 'Workflow', 'acknowledge_handoff'),
+    'append_timeline': ('timeline', 'Timeline', 'append'),
+    'list_project_memory': ('timeline', 'Timeline', 'list_memory'),
+    'read_project_memory': ('timeline', 'Timeline', 'read_memory'),
+    'list_memory_notes': ('memories', 'Memories', 'list'),
+    'read_memory_note': ('memories', 'Memories', 'read'),
+    'save_memory_note': ('memories', 'Memories', 'save'),
+    'delete_memory_note': ('memories', 'Memories', 'delete'),
+    'update_index': ('retrieval', 'Retrieval', 'update'),
+    'search_sources': ('retrieval', 'Retrieval', 'search'),
+    'read_source': ('retrieval', 'Retrieval', 'read'),
+    'read_project_file': ('retrieval', 'Retrieval', 'read_project_file'),
+    'compare_project_file': ('retrieval', 'Retrieval', 'compare_project_file'),
+    'doctor': ('maintenance', 'Maintenance', 'doctor'),
+    'report_issue': ('feedback', 'Feedback', 'report_issue'),
+    **{name: ('scenarios', 'Scenarios', name) for name in (
+        'record_host_binding', 'list_host_bindings', 'request_publication',
+        'resolve_publication', 'list_decisions', 'record_sent', 'list_sent',
+        'read_sent_version', 'checkout_draft', 'commit_draft', 'list_scenarios',
+        'read_scenario', 'save_scenario', 'apply_scenario',
+    )},
+}
+_RECORD_LOOKUPS = {'list_decisions': ('decision_id', 'decisions'), 'list_sent': ('sent_id', 'sent')}
 
 READ_OPERATIONS = frozenset({
     'list_projects', 'get_project', 'get_project_overview', 'get_orchestration',
@@ -514,8 +562,10 @@ class Service:
         w=Workspace(self.w.root)
         if operation=='init':return w.init()
         if not w.path('.workspace/config.json').exists():raise Error('NOT_FOUND','Run init first')
-        if operation=='backup':return Maintenance(w).backup()
-        if operation=='restore':return Maintenance(w).restore(**args)
+        if operation in ('backup', 'restore'):
+            from .maintenance import Maintenance
+            maintenance = Maintenance(w)
+            return maintenance.backup() if operation == 'backup' else maintenance.restore(**args)
         gate=w.path('.workspace/gate.lock')
         # open_work creates a project only when the caller explicitly passes
         # create_project; that workspace-wide allocation needs the exclusive gate.
@@ -567,115 +617,124 @@ class Service:
             args=dict(args)
             args.setdefault('projection',['项目ID','项目名称','状态'] if args.get('entity')=='projects' else ['任务ID','标题','所属项目ID','所属项目名称','状态','版本号'])
             return Feishu(w).rows(**args)
-        from .workflow import Workflow
-        flow=Workflow(w)
-        from .files import Files
-        files=Files(w)
-        from .scenarios import Scenarios
-        desktop = Scenarios(w)
-        from .projects import Projects
-        projects=Projects(w)
-        from .memories import Memories
-        memories=Memories(w)
-        from .context import Context
-        from .git_store import GitStore
-        from .feedback import Feedback
-        context=Context(w)
-        jobs=Jobs(w)
-        retrieval=Retrieval(w)
-        timeline=Timeline(w)
-        feedback=Feedback(w)
+        if operation == 'list_projects':
+            return w.project_query(**args)
+        if operation == 'create_project':
+            return w.project_create(**args)
+        if operation in ('resume_job', 'resume_session', 'open_work'):
+            def resume(jid,detail='brief',project_id=None,section=None,cursor=None):
+                if detail not in ('brief', 'full'):
+                    raise Error('INVALID_ARGUMENT', 'detail must be brief or full')
+                if section is not None and (not isinstance(section, str) or section not in _RESUME_SECTIONS):
+                    raise Error('INVALID_ARGUMENT', 'Unknown resume section')
+                if cursor is not None and section is None:
+                    raise Error('INVALID_ARGUMENT', 'A resume cursor requires a section')
+                from .jobs import Jobs
 
-        def resume(jid,detail='brief',project_id=None,section=None,cursor=None):
-            if detail not in ('brief', 'full'):
-                raise Error('INVALID_ARGUMENT', 'detail must be brief or full')
-            if section is not None and (not isinstance(section, str) or section not in _RESUME_SECTIONS):
-                raise Error('INVALID_ARGUMENT', 'Unknown resume section')
-            if cursor is not None and section is None:
-                raise Error('INVALID_ARGUMENT', 'A resume cursor requires a section')
-            jobs.file(jid)  # Validate identity before using it as a lock key.
-            with w.lock('service-job:'+jid):
-                job=jobs.get(jid)
-                if section is not None:
-                    project_ids = job['scope']['project_ids']
-                    if project_id is not None and project_id not in project_ids:
-                        raise Error('INVALID_SCOPE', 'Project outside task')
-                    if project_id is None and len(project_ids) != 1 and section in ('memory', 'reading_queue'):
-                        raise Error('INVALID_SCOPE', 'Select a project_id in the task scope for this section')
-                    if section == 'artifacts':
-                        data = job['artifacts']
-                    elif section == 'integrity':
-                        data = list(jobs.artifact_integrity(job))
-                    elif section == 'memory':
-                        data = context.memories(project_id or project_ids[0])
-                    else:
-                        data = context.prepare_record(job, detail='full', project_id=project_id)
-                        if section == 'reading_queue':
-                            data = data.get('reading_queue')
-                    action = _action('resume_job', jid=jid, section=section,
-                                     **({'project_id': project_id} if project_id else {}))
-                    identity = {key: job[key] for key in ('job_id', 'status', 'revision', 'scope')}
-                    if project_id or len(project_ids) == 1:
-                        identity['project_id'] = project_id or project_ids[0]
-                    return _read_page(data, cursor, name=section, identity={**identity, 'section': section},
-                                      action=action)
-                result=jobs.resume_record(job, detail=detail)
-                recovery=Artifacts(w).recovery_status(jid, job)
-                if recovery['recoverable'] or recovery['pending']:
-                    result['recovery']={**recovery,
-                        'next_action':dict(operation='recover_artifacts',jid=jid)}
-                result['work_context']=context.prepare_record(job,detail=detail,project_id=project_id)
-                result['scenarios'] = desktop.bindings(jid)
-                result['publication_decisions'] = {
-                    pid: desktop.list_decisions(pid, jid=jid, limit=10)
-                    for pid in job['scope']['project_ids']
-                    if w.path(f'.workspace/decisions/{pid}/{jid}').is_dir()
-                }
-                if len(job['scope']['project_ids'])!=1 or not result['work_context'].get('observation'):
-                    result['context_entry']=dict(operation='prepare_work_context',jid=jid)
-                return _brief_omissions(result, job, project_id=project_id) if detail=='brief' else result
-
-        def open_resume(jid, detail='brief', project_id=None):
-            result = resume(jid, detail, project_id)
-            return bound_brief_payload(result, project_id=project_id) if detail == 'brief' else result
-
-        def resume_session(session_id):
-            return resume(flow.session_job_id(session_id))
-
-        def prepare_context(project_id=None,jid=None,session_id=None,intent='',detail='brief'):
-            # Resolve the binding once; it could be rebound during this call.
-            if session_id and not jid:
-                jid=flow.session_job_id(session_id,missing_ok=True)
-            if jid:
-                jobs.file(jid)
+                jobs = Jobs(w)
+                jobs.file(jid)  # Validate identity before using it as a lock key.
                 with w.lock('service-job:'+jid):
-                    return context.prepare(project_id=project_id,jid=jid,intent=intent,detail=detail)
-            return context.prepare(project_id=project_id,intent=intent,detail=detail)
+                    job=jobs.get(jid)
+                    if section is not None:
+                        project_ids = job['scope']['project_ids']
+                        if project_id is not None and project_id not in project_ids:
+                            raise Error('INVALID_SCOPE', 'Project outside task')
+                        if project_id is None and len(project_ids) != 1 and section in ('memory', 'reading_queue'):
+                            raise Error('INVALID_SCOPE', 'Select a project_id in the task scope for this section')
+                        if section == 'artifacts':
+                            data = job['artifacts']
+                        elif section == 'integrity':
+                            data = list(jobs.artifact_integrity(job))
+                        else:
+                            from .context import Context
 
-        extra={'prepare_work_context':prepare_context,'get_project_overview':context.overview,
-               'list_project_memory':timeline.list_memory,'read_project_memory':timeline.read_memory,
-               'list_memory_notes':memories.list,'read_memory_note':memories.read,
-               'save_memory_note':memories.save,'delete_memory_note':memories.delete,
-               'mark_context_read':context.mark_read,'save_work_checkpoint':context.save,
-               'get_orchestration':jobs.get_orchestration,'save_orchestration':jobs.save_orchestration,
-               'read_project_file':retrieval.read_project_file,'compare_project_file':retrieval.compare_project_file}
+                            context = Context(w)
+                            if section == 'memory':
+                                data = context.memories(project_id or project_ids[0])
+                            else:
+                                data = context.prepare_record(job, detail='full', project_id=project_id)
+                                if section == 'reading_queue':
+                                    data = data.get('reading_queue')
+                        action = _action('resume_job', jid=jid, section=section,
+                                         **({'project_id': project_id} if project_id else {}))
+                        identity = {key: job[key] for key in ('job_id', 'status', 'revision', 'scope')}
+                        if project_id or len(project_ids) == 1:
+                            identity['project_id'] = project_id or project_ids[0]
+                        return _read_page(data, cursor, name=section, identity={**identity, 'section': section},
+                                          action=action)
+                    from .context import Context
+                    from .jobs import Artifacts
+                    from .scenarios import Scenarios
+
+                    result=jobs.resume_record(job, detail=detail)
+                    recovery=Artifacts(w).recovery_status(jid, job)
+                    if recovery['recoverable'] or recovery['pending']:
+                        result['recovery']={**recovery,
+                            'next_action':dict(operation='recover_artifacts',jid=jid)}
+                    result['work_context']=Context(w).prepare_record(job,detail=detail,project_id=project_id)
+                    desktop = Scenarios(w)
+                    result['scenarios'] = desktop.bindings(jid)
+                    result['publication_decisions'] = {
+                        pid: desktop.list_decisions(pid, jid=jid, limit=10)
+                        for pid in job['scope']['project_ids']
+                        if w.path(f'.workspace/decisions/{pid}/{jid}').is_dir()
+                    }
+                    if len(job['scope']['project_ids'])!=1 or not result['work_context'].get('observation'):
+                        result['context_entry']=dict(operation='prepare_work_context',jid=jid)
+                    return _brief_omissions(result, job, project_id=project_id) if detail=='brief' else result
+
+            if operation == 'resume_job':
+                return resume(**args)
+            if operation == 'resume_session':
+                from .workflow import Workflow
+
+                def resume_session(session_id):
+                    return resume(Workflow(w).session_job_id(session_id))
+
+                return resume_session(**args)
+
+            from .entry import Entry
+
+            def open_resume(jid, detail='brief', project_id=None):
+                result = resume(jid, detail, project_id)
+                return bound_brief_payload(result, project_id=project_id) if detail == 'brief' else result
+
+            return Entry(w, open_resume).open(**args)
+        if operation == 'prepare_work_context':
+            def prepare_context(project_id=None,jid=None,session_id=None,intent='',detail='brief'):
+                # Resolve the binding once; it could be rebound during this call.
+                if session_id and not jid:
+                    from .workflow import Workflow
+
+                    jid=Workflow(w).session_job_id(session_id,missing_ok=True)
+                from .context import Context
+
+                context = Context(w)
+                if jid:
+                    from .jobs import Jobs
+
+                    Jobs(w).file(jid)
+                    with w.lock('service-job:'+jid):
+                        return context.prepare(project_id=project_id,jid=jid,intent=intent,detail=detail)
+                return context.prepare(project_id=project_id,intent=intent,detail=detail)
+
+            return prepare_context(**args)
         if operation=='initialize_project_git':
+            from .git_store import GitStore
             return GitStore(w,args['project_id']).initialize()
         if operation=='read_memory_version':
-            return retrieval.read_project_file(args['project_id'],'记忆/TIMELINE.md',args['commit'])
+            from .retrieval import Retrieval
+            return Retrieval(w).read_project_file(args['project_id'],'记忆/TIMELINE.md',args['commit'])
         if operation == 'checkpoint_job':
+            from .jobs import Jobs
+
+            jobs = Jobs(w)
             result = jobs.checkpoint(**args, _include_receipt=True)
             brief = jobs.brief_record(result)
             brief.update(list_changes=result['list_changes'], status_source=result['status_source'])
             if 'completed_mode' in result:
                 brief['completed_mode'] = result['completed_mode']
             return brief
-        methods={'get_project':projects.get,'update_project':projects.update,'write_work_file':files.write,'publish_file':files.publish,'move_work_file':files.move,'delete_work_file':files.delete,'recover_artifacts':Artifacts(w).recover,'job_directories':files.directories,'claim_job':flow.claim,'renew_claim':flow.renew,'release_job':flow.release,'resolve_job':flow.resolve,'bind_session':flow.bind,'resume_session':resume_session,'prepare_handoff':flow.prepare_handoff,'read_handoff':flow.read_handoff,'accept_handoff':flow.accept_handoff,'acknowledge_handoff':flow.acknowledge_handoff,'append_timeline':timeline.append,'list_projects':w.project_query,'create_project':w.project_create,'update_index':retrieval.update,'search_sources':retrieval.search,'read_source':retrieval.read,'create_job':jobs.create,'list_jobs':jobs.query,'list_jobs_full':jobs.list,'resume_job':resume,'record_task_feedback':jobs.record_feedback,'doctor':Maintenance(w).doctor,'report_issue':feedback.report_issue,'open_work':Entry(w, open_resume).open}
-        methods.update(extra)
-        for name in ('record_host_binding', 'list_host_bindings', 'request_publication', 'resolve_publication', 'list_decisions', 'record_sent', 'list_sent', 'read_sent_version',
-                     'checkout_draft', 'commit_draft', 'list_scenarios',
-                     'read_scenario', 'save_scenario', 'apply_scenario'):
-            methods[name] = getattr(desktop, name)
         if operation in ('save_artifact','receive_source'):
             args=dict(args)
             content=args.pop('content',None);encoded=args.pop('content_base64',None)
@@ -684,22 +743,29 @@ class Service:
                 raise Error('INVALID_ARGUMENT','Supply text, base64, or controlled copy_id, exclusively')
             if copy_id is None:
                 args['content']=base64.b64decode(encoded,validate=True) if encoded is not None else content.encode('utf-8')
-            return (files.receive if operation=='receive_source' else Artifacts(w).save)(**args)
-        if operation not in methods:raise Error('INVALID_ARGUMENT','Unknown operation')
-        record_ids = {'list_decisions': ('decision_id', 'decisions'), 'list_sent': ('sent_id', 'sent')}
-        if operation in record_ids:
-            id_field, folder = record_ids[operation]
+            if operation == 'receive_source':
+                from .files import Files
+                return Files(w).receive(**args)
+            from .jobs import Artifacts
+            return Artifacts(w).save(**args)
+        route = _METHODS.get(operation)
+        if route is None:
+            raise Error('INVALID_ARGUMENT','Unknown operation')
+        if operation in _RECORD_LOOKUPS:
+            id_field, folder = _RECORD_LOOKUPS[operation]
             args = dict(args)
             record_id = args.pop(id_field, None)
             if record_id is not None:
                 from .core import load
                 from .desk import identifier
+                from .scenarios import Scenarios
                 project_id, jid = args['project_id'], args.get('jid')
                 if any(args.get(key) is not None for key in ('state', 'name', 'source_hash')) or args.get('offset', 0):
                     raise Error('INVALID_ARGUMENT', 'Read by ID uses project_id and optional jid without filters or offset')
                 w.project_for(project_id)
                 identifier(record_id)
                 directory = w.path(f'.workspace/{folder}/{project_id}')
+                desktop = Scenarios(w) if jid or operation == 'list_sent' else None
                 if jid:
                     desktop.task_folder(jid, project_id)
                     paths = [directory / jid / (record_id + '.json')]
@@ -715,11 +781,14 @@ class Service:
                             result.update(total=1, pending_total=int(record['state'] == 'pending'))
                         return result
                 raise Error('NOT_FOUND', 'Record not found in the selected scope')
-        result=methods[operation](**args)
+        module_name, class_name, method_name = route
+        module = import_module('.' + module_name, __package__)
+        target = getattr(module, class_name)(w)
+        result = getattr(target, method_name)(**args)
         if operation in ('get_project','create_job'):
             result['context_entry']=dict(operation='prepare_work_context',**({'jid':result['job_id']} if operation=='create_job' else {'project_id':result['project_id']}))
         if operation == 'release_job':
-            return jobs.brief(args['jid'])
+            return target.jobs.brief(args['jid'])
         if operation in ('claim_job','renew_claim'):
             return {'job_id':result['job_id'],'revision':result['revision'],'lease':result['lease']}
         return result
