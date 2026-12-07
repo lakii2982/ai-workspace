@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: release
@@ -20,15 +21,19 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        id: checkout
         with:
           ref: main
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
+        id: setup_uv
       - name: Install locked runtime
+        id: install
         run: |
           uv venv --python 3.12 engine/.venv
           uv pip install --python engine/.venv/bin/python -r engine/requirements.lock -e engine
       - name: Test main before releasing
+        id: test
         run: engine/.venv/bin/python -m pytest engine/tests -q
       - name: Compute next version
         id: next
@@ -36,6 +41,7 @@ jobs:
           version=$(engine/.venv/bin/python scripts/release.py --next)
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Publish
+        id: publish
         if: steps.next.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,7 +50,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           engine/.venv/bin/python scripts/release.py --apply "$VERSION"
-          git add engine/pyproject.toml
+          engine/.venv/bin/python scripts/release.py --changelog "$VERSION"
+          git add engine/pyproject.toml engine/CHANGELOG.md
           git commit -m "chore(release): v$VERSION"
           git tag "v$VERSION"
           git push origin HEAD:main
@@ -53,3 +60,67 @@ jobs:
           gh release create "v$VERSION" --generate-notes --title "v$VERSION"
           (cd engine && uv build)
           gh release upload "v$VERSION" engine/dist/* --clobber
+      - name: Verify release assets
+        id: assets
+        if: steps.next.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          names=$(gh release view "v$VERSION" --json assets --jq '.assets[].name')
+          printf '%s\n' "$names"
+          has_wheel=false
+          has_sdist=false
+          while IFS= read -r name; do
+            case "$name" in
+              *.whl) has_wheel=true ;;
+              *.tar.gz) has_sdist=true ;;
+            esac
+          done <<< "$names"
+          if [ "$has_wheel" != true ] || [ "$has_sdist" != true ]; then
+            echo "Release v$VERSION is missing a wheel or sdist asset" >&2
+            exit 1
+          fi
+      # failure() keeps this to real failures and leaves the job's original
+      # failed conclusion intact; continue-on-error ensures a reporting error
+      # never masks (or replaces) the step that actually failed.
+      - name: Report release failure
+        id: report_failure
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.next.outputs.version }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_UV_OUTCOME: ${{ steps.setup_uv.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          NEXT_OUTCOME: ${{ steps.next.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          ASSETS_OUTCOME: ${{ steps.assets.outcome }}
+        run: |
+          steps=(
+            "Checkout=$CHECKOUT_OUTCOME"
+            "Set up uv=$SETUP_UV_OUTCOME"
+            "Install locked runtime=$INSTALL_OUTCOME"
+            "Test main before releasing=$TEST_OUTCOME"
+            "Compute next version=$NEXT_OUTCOME"
+            "Publish=$PUBLISH_OUTCOME"
+            "Verify release assets=$ASSETS_OUTCOME"
+          )
+          failed_step="unknown"
+          for entry in "${steps[@]}"; do
+            if [ "${entry##*=}" = "failure" ]; then
+              failed_step="${entry%%=*}"
+              break
+            fi
+          done
+          version="${VERSION:-unknown}"
+          gh issue create \
+            --title "Release v$version failed at $failed_step" \
+            --body "The release workflow failed.
+
+          - Version: v$version
+          - Failed step: $failed_step
+          - Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          - Commit: $GITHUB_SHA"
