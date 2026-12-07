@@ -9,6 +9,9 @@ from html.parser import HTMLParser
 from .core import Error, now, load
 
 
+_HTML_CACHE_SUFFIX = '/html-v2'
+
+
 def _clean_html_text(parts):
     return re.sub(r'\s+', ' ', ''.join(parts)).strip()
 
@@ -30,11 +33,15 @@ class _HTMLExtractor(HTMLParser):
         elif tag=='title':self.in_title+=1;self.title=[]
         elif tag in ('h1','h2','h3','h4','h5','h6'):
             self.headings.append((tag,[]))
+            self.body.append('\n')
         elif tag=='table':
             self.table_count+=1;self.tables.append({'number':self.table_count,'row':0,'cell':0})
+            self.body.append('\n')
         elif tag=='tr' and self.tables:
+            self._close_cell()
             self.tables[-1]['row']+=1;self.tables[-1]['cell']=0
         elif tag in ('td','th') and self.tables:
+            self._close_cell()
             table=self.tables[-1];table['cell']+=1
             self.cells.append((table['number'],table['row'],table['cell'],[]))
         elif tag=='br':
@@ -58,12 +65,18 @@ class _HTMLExtractor(HTMLParser):
             if text:
                 self.heading_counts[level]=self.heading_counts.get(level,0)+1
                 self.out.append((f'heading:{level}:{self.heading_counts[level]}',text))
-        elif tag in ('td','th') and self.cells:
-            number,row,cell,parts=self.cells.pop();text=_clean_html_text(parts)
+        elif tag in ('td','th','tr','table') and self.tables:
+            self._close_cell()
+            if tag=='table':
+                self.tables.pop()
+                self.body.append('\n')
+
+    def _close_cell(self):
+        if self.cells and self.cells[-1][0] == self.tables[-1]['number']:
+            number,row,cell,parts=self.cells.pop()
+            text=_clean_html_text(parts)
             if text:
                 self.out.append((f'table:{number}/row:{row}/cell:{cell}',text))
-        elif tag=='table' and self.tables:
-            self.tables.pop()
 
     def handle_data(self, data):
         if not self.ignored:
@@ -73,7 +86,7 @@ class _HTMLExtractor(HTMLParser):
         if self.in_title:self.title.append(data)
         if self.headings:self.headings[-1][1].append(data)
         if self.cells:self.cells[-1][3].append(data)
-        if not self.in_head:self.body.append(data)
+        if not (self.in_head or self.in_title or self.headings or self.cells):self.body.append(data)
 
     def chunks(self):
         body=_clean_html_text(self.body)
@@ -135,6 +148,12 @@ def extract(path):
         return out
     raise Error('PARSE_UNSUPPORTED',f'Unsupported format {ext}')
 
+
+def _stat_signature(path):
+    stat = path.stat()
+    return f'{stat.st_dev}/{stat.st_ino}/{stat.st_size}/{stat.st_mtime_ns}/{stat.st_ctime_ns}'
+
+
 class Retrieval:
     def __init__(self,w): self.w=w
     @contextlib.contextmanager
@@ -159,6 +178,7 @@ class Retrieval:
                     PRIMARY KEY(root,path)
                 )
             """)
+            db.execute('CREATE TABLE IF NOT EXISTS history_event_failures (name TEXT PRIMARY KEY, signature TEXT NOT NULL)')
             yield db
             db.commit()
         except BaseException:
@@ -176,17 +196,55 @@ class Retrieval:
         if scope is None or scope['include_company']:roots.append(('公司知识', None))
         if scope is None or scope['include_professional']:roots.append(('专业知识', None))
         roots += [(p['path'],p['project_id']) for p in projects]
-        changed=0;failures=[]
+        changed=0;failures={}
         for root,pid in roots:
             # A slow file parser may delay another search in this root, but
             # does not exclude work in unrelated roots or hold a SQLite writer.
             with self.w.lock('index-root:'+root):
                 n,errors=self._update_root(root,pid,strict)
             changed+=n
-            failures.extend(errors)
+            failures.update((error['path'],error) for error in errors)
         with self.connect() as db:
             count=db.execute('SELECT count(*) FROM sources').fetchone()[0]
-        return {'sources':count,'changed_files':changed,'failures':failures}
+        return {'sources':count,'changed_files':changed,'failures':list(failures.values())}
+
+    def _read_approvals(self, root, strict):
+        approvals={};failures=[];bad={}
+        folder=self.w.path('.workspace/history/events')
+        # Share the failure signatures across callers and report each new bad
+        # version once. Release this lock before doing any source parsing.
+        with self.w.lock('index-history-events'), self.connect() as db:
+            cached=dict(db.execute('SELECT name, signature FROM history_event_failures'))
+            for event in sorted(folder.glob('*.json')):
+                try:
+                    signature=_stat_signature(event)
+                except OSError:
+                    signature=None
+                if not strict and signature is not None and cached.get(event.name)==signature:
+                    bad[event.name]=signature
+                    continue
+                try:
+                    record=load(event)
+                    if record.get('phase')!='committed' or not record.get('confirmed'):
+                        continue
+                    path=record.get('path');new_hash=record.get('new_hash')
+                    if not isinstance(path,str) or not isinstance(new_hash,str):
+                        raise Error('INVALID_DATA','Confirmed history event requires a path and hash')
+                except Error as error:
+                    failures.append({'path':event.relative_to(self.w.root).as_posix(),'code':error.code})
+                    if signature is not None and not isinstance(error.__cause__, OSError):
+                        bad[event.name]=signature
+                    continue
+                if path.startswith(root+'/'):
+                    by_path=approvals.setdefault(path.casefold(),{})
+                    by_path.setdefault(path,set()).add(new_hash)
+            removed=cached.keys()-bad.keys()
+            changed=[(name, signature) for name,signature in bad.items() if cached.get(name)!=signature]
+            if removed:
+                db.executemany('DELETE FROM history_event_failures WHERE name=?',[(name,) for name in removed])
+            if changed:
+                db.executemany('INSERT OR REPLACE INTO history_event_failures VALUES (?,?)',changed)
+        return approvals,failures
 
     def _update_root(self, root, pid, strict):
         git=None;observation=None
@@ -209,16 +267,8 @@ class Retrieval:
                 'SELECT DISTINCT source_path FROM sources WHERE source_path>=? AND source_path<?',
                 (root+'/',root+'0'))}
 
-        approvals={}
-        for event in self.w.path('.workspace/history/events').glob('*.json'):
-            record=load(event)
-            if (record.get('phase')=='committed' and record.get('confirmed')
-                    and record['path'].startswith(root+'/')):
-                approved_path = record['path']
-                by_path = approvals.setdefault(approved_path.casefold(), {})
-                by_path.setdefault(approved_path, set()).add(record['new_hash'])
-
-        seen=set(); replacements=[]; status_updates=[]; failures=[]; changed=0
+        approvals,failures=self._read_approvals(root,strict)
+        seen=set(); replacements=[]; status_updates=[]; changed=0
         signatures = []
         for rel,version,local in candidates:
             parts=Path(rel).parts
@@ -228,9 +278,15 @@ class Retrieval:
                 continue
             seen.add(rel)
             before=cached.get(rel)
-            retry_html = (Path(rel).suffix.lower() in ('.html', '.htm') and before
-                          and before['error'] == 'PARSE_UNSUPPORTED')
-            rows=[];status=None;code=None
+            is_html=Path(rel).suffix.lower() in ('.html','.htm')
+            retry_html=is_html and before and before['error']=='PARSE_UNSUPPORTED'
+            indexed_version=before['version'] if before else None
+            if is_html and indexed_version:
+                # The cache key tracks the extractor revision. References in
+                # sources still use the original content hash or Git object ID.
+                indexed_version=(indexed_version.removesuffix(_HTML_CACHE_SUFFIX)
+                                 if indexed_version.endswith(_HTML_CACHE_SUFFIX) else None)
+            rows=[];status=None;code=None;signature=None
             try:
                 path=self.w.path(rel)
                 kind,project_id,status=self.w.classify(rel)
@@ -246,13 +302,12 @@ class Retrieval:
                     approved_versions.update(hashes)
                 content=None
                 if local is None:
-                    stat = path.stat()
-                    signature = f'{stat.st_dev}/{stat.st_ino}/{stat.st_size}/{stat.st_mtime_ns}/{stat.st_ctime_ns}'
+                    signature = _stat_signature(path)
                     if (not strict and before and before['signature'] == signature
-                            and before['version'] and not before['version'].startswith('git:')
+                            and indexed_version and not indexed_version.startswith('git:')
                             and before['error'] in (None, 'PARSE_UNSUPPORTED', 'PARSE_LIMITED')
                             and not retry_html):
-                        version = before['version']
+                        version = indexed_version
                     else:
                         content = path.read_bytes()
                         version = hashlib.sha256(content).hexdigest()
@@ -264,7 +319,7 @@ class Retrieval:
                     content = git.read_version(observation['commit'], local)
                     if hashlib.sha256(content).hexdigest() in approved_versions:
                         status = 'approved'
-                if before and before['version']==version:
+                if before and indexed_version==version:
                     if before['error'] is None:
                         if before['status']!=status:status_updates.append((status,rel))
                         continue
@@ -281,8 +336,13 @@ class Retrieval:
             except Exception as e:
                 code=e.code if isinstance(e,Error) else 'PARSE_ERROR'
                 failures.append({'path':rel,'code':code})
-                if before and before['version']==version and before['error']==code:continue
-            replacements.append((rel,version,status,code,rows))
+                if before and indexed_version==version and before['error']==code:continue
+            # Replacement removes the previous stats row even if the retry
+            # succeeded on the same bytes.
+            if signature is not None and before and before['signature']==signature:
+                signatures.append((root,rel,signature))
+            cache_version=version+_HTML_CACHE_SUFFIX if is_html and version is not None else version
+            replacements.append((rel,cache_version,status,code,rows))
         removed=(old|cached.keys())-seen
         if not (replacements or removed or status_updates or signatures):return changed,failures
         with self.connect() as db:
@@ -326,6 +386,8 @@ class Retrieval:
         elif relative.parts[:1]==('项目',):
             try: relative=relative.relative_to(project['path'])
             except ValueError:raise Error('INVALID_SCOPE','File belongs to another project') from None
+        if not relative.parts:
+            raise Error('INVALID_SCOPE','Path is not a managed knowledge path')
         target=self.w.path(project['path']+'/'+relative.as_posix())
         git=GitStore(self.w,project_id)
         version=commit
@@ -357,18 +419,29 @@ class Retrieval:
             clauses.append('(scope_type=\'project\' AND project_id IN ('+','.join('?' for _ in scope['project_ids'])+'))')
             args.extend(scope['project_ids'])
         return '('+' OR '.join(clauses or ['0'])+')',args
-    def search(self,query,scope,limit=20,strict=False):
-        if not isinstance(query,str) or not query.strip() or len(query)>500: raise Error('INVALID_ARGUMENT','Query length must be 1–500')
+    def search(self,query,scope,limit=20,strict=False,offset=0):
+        if not isinstance(query,str):raise Error('INVALID_ARGUMENT','Query length must be 1–500')
+        query=query.strip()
+        if not 1<=len(query)<=500:raise Error('INVALID_ARGUMENT','Query length must be 1–500')
+        if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:
+            raise Error('INVALID_ARGUMENT','Invalid pagination')
         clause,args=self.clause(scope)
         if type(strict) is not bool: raise Error('INVALID_ARGUMENT','strict must be a boolean')
         report=self.update(scope, strict=strict)
+        if offset >= 2**63:
+            return {'matches':[],'index':report}
         with self.connect() as db:
             # Literal matching keeps punctuation and SQL/FTS operators as data.
             if len(query)>=3:
                 literal='"'+query.replace('"','""')+'"'
-                rows=db.execute('SELECT * FROM sources WHERE '+clause+' AND (source_id IN (SELECT source_id FROM terms WHERE terms MATCH ?) OR instr(lower(title),lower(?))>0) LIMIT ?',args+[literal,query,min(max(int(limit),1),100)]).fetchall()
+                condition='source_id IN (SELECT source_id FROM terms WHERE terms MATCH ?)'
+                match=literal
             else:
-                rows=db.execute('SELECT * FROM sources WHERE '+clause+' AND (instr(lower(snippet),lower(?))>0 OR instr(lower(title),lower(?))>0) LIMIT ?',args+[query,query,min(max(int(limit),1),100)]).fetchall()
+                condition='instr(lower(snippet),lower(?))>0'
+                match=query
+            rows=db.execute('SELECT * FROM sources WHERE '+clause+' AND ('+condition+
+                            ' OR instr(lower(title),lower(?))>0) ORDER BY rowid LIMIT ? OFFSET ?',
+                            args+[match,query,limit,offset]).fetchall()
         return {'matches':[dict(r) for r in rows],'index':report}
     def read(self,source_id,scope,expected_hash=None):
         clause,args=self.clause(scope)

@@ -8,7 +8,7 @@ import sys
 import threading
 from typing import Literal
 from typing_extensions import NotRequired, TypedDict
-from pydantic import ConfigDict
+from pydantic import ConfigDict, SkipValidation
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
 
@@ -253,11 +253,12 @@ def list_projects(query:str='',limit:int=20,offset:int=0)->dict:
     """Discover stable project identities. Never infer project scope from the working directory."""
     return invoke('list_projects',dict(query=query,limit=limit,offset=offset))
 @server.tool()
-def search_sources(query:str,scope:SourceScope|None=None,limit:int=20,strict:bool=False,
-                   project_id:str|None=None)->dict:
+def search_sources(query:str,scope:SourceScope|None=None,limit:SkipValidation[int]=20,strict:bool=False,
+                   project_id:str|None=None,offset:SkipValidation[int]=0)->dict:
     """Search either the original scope object (project_ids and both switches; topic_ids may be omitted) or one selected project_id from open_work. Do not combine them."""
+    # Preserve pagination types so the core can return INVALID_ARGUMENT.
     resolved,error=source_scope(scope,project_id)
-    return error or invoke('search_sources',dict(query=query,scope=resolved,limit=limit,strict=strict))
+    return error or invoke('search_sources',dict(query=query,scope=resolved,limit=limit,strict=strict,offset=offset))
 @server.tool()
 def read_source(source_id:str,scope:SourceScope|None=None,expected_hash:str|None=None,
                 project_id:str|None=None)->dict:
