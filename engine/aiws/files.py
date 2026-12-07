@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 import re
 from .core import Error, atomic, digest, load, now, put_json
-from .platform_runtime import replace_file
+from .platform_runtime import read_shared_bytes, replace_file
 from .jobs import Jobs, Artifacts
 
 WORK_KINDS={'draft':'工作稿','process':'过程材料'}
@@ -40,7 +40,7 @@ class Files:
                 raise Error('INVALID_STATE','Controlled copy was already committed as a draft')
             copy_path=self.w.path(expected_copy)
             if not copy_path.is_file():raise Error('NOT_FOUND','Controlled attachment copy missing')
-            content=copy_path.read_bytes()
+            content=read_shared_bytes(copy_path)
         if not isinstance(content,bytes):raise Error('INVALID_ARGUMENT','Source content must be bytes')
         result=Artifacts(self.w).save(jid,relative,content,expected_hash=expected_hash,
                                       confirm=confirm,purpose='source',lease_token=lease_token,
@@ -99,7 +99,7 @@ class Files:
         directory=self._directory(jid,project_id)
         source_path=self.w.path(source)
         if not Path(source).is_relative_to(directory['work']):raise Error('INVALID_SCOPE','Source outside job')
-        source_bytes=source_path.read_bytes()
+        source_bytes=read_shared_bytes(source_path)
         if hashlib.sha256(source_bytes).hexdigest()!=source_hash:raise Error('CONFLICT','Source version changed')
         if not name or Path(name).name!=name or name in ('.','..'):raise Error('INVALID_ARGUMENT','Single filename required')
         target=directory['deliverables']+'/'+name
@@ -150,7 +150,7 @@ class Files:
             if not path.is_file():raise Error('NOT_FOUND','File missing')
             actual=digest(path)
             if expected_hash!=actual:raise Error('CONFLICT','File changed; pass the current hash')
-            atomic(self.w.path(f'.workspace/history/files/{actual}'),path.read_bytes())
+            atomic(self.w.path(f'.workspace/history/files/{actual}'),read_shared_bytes(path))
             event=dict(schema_version=1,job_id=jid,path=relative,old_hash=actual,new_hash=actual,
                        confirmed=False,action='delete',actor=j['last_agent'],time=now())
             record=self._event(jid,j,event)

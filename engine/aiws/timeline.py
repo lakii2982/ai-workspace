@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 from .core import Error, atomic, digest
+from .platform_runtime import read_shared_bytes, read_utf8
 
 CATEGORIES = {'decision', 'constraint', 'conclusion', 'experience', 'hypothesis', 'question'}
 STATES = {'established', 'tentative', 'resolved', 'withdrawn'}
@@ -64,7 +65,7 @@ class Timeline:
         chunk = (marker + '\n<!-- aiws-memory:' + encoded + ' -->\n'
                  + body + '<!-- /aiws-event -->\n')
         with self.w.lock(self.w.path_lock_key(relative)):
-            old = path.read_text(encoding='utf-8') if path.exists() else '# Project timeline\n'
+            old = read_utf8(path) if path.exists() else '# Project timeline\n'
             if f'<!-- event:{event_id} ' in old:
                 if chunk.strip() not in old:
                     raise Error('CONFLICT', 'Event ID already recorded with different content; use a new event ID')
@@ -83,7 +84,7 @@ class Timeline:
         # An append can atomically replace the file while another job reads it.
         # Parse and fingerprint the same snapshot, not two reads of the path.
         try:
-            content = path.read_bytes()
+            content = read_shared_bytes(path)
         except FileNotFoundError:
             text, sha = '', None
         else:
@@ -169,7 +170,7 @@ class Timeline:
         _, path = self._path(project_id)
         if not path.exists():
             return 0
-        text = path.read_text(encoding='utf-8')
+        text = read_utf8(path)
         return max(0, len(re.findall(r'<!-- event:', text)) - len(BLOCK.findall(text)))
 
     def list_memory(self, project_id, query='', categories=None, view='current', limit=20, offset=0):

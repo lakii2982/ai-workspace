@@ -22,6 +22,43 @@ def test_paths(tmp_path):
         assert error.value.code == 'OUT_OF_ROOT'
 
 
+def test_create_job_defaults_topic_ids(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    service = Service(tmp_path)
+    scope = dict(include_company=True, include_professional=False, project_ids=[])
+    params = dict(title='资料整理', goal='整理公司知识', request_id='default-topics')
+
+    job = service.call('create_job', dict(**params, scope=scope.copy()))
+    assert job['scope'] == {**scope, 'topic_ids': []}
+
+    retry = service.call('create_job', dict(**params, scope={**scope, 'topic_ids': []}))
+    assert retry == {**job, 'replayed': True}
+
+
+@pytest.mark.parametrize('topic_ids, message', [
+    (None, 'Incorrect scope field types'),
+    ([1], 'Incorrect scope field types'),
+    (['TOPIC-1'], 'V1 topic registration not enabled'),
+])
+def test_scope_rejects_invalid_topic_ids(tmp_path, topic_ids, message):
+    scope = dict(include_company=True, include_professional=False, project_ids=[], topic_ids=topic_ids)
+
+    with pytest.raises(Error, match=message) as error:
+        Workspace(tmp_path).scope(scope)
+    assert error.value.code == 'INVALID_SCOPE'
+
+
+@pytest.mark.parametrize('missing', ['include_company', 'include_professional', 'project_ids'])
+def test_scope_requires_explicit_company_professional_and_projects(tmp_path, missing):
+    scope = dict(include_company=True, include_professional=False, project_ids=[])
+    del scope[missing]
+
+    with pytest.raises(Error, match='Explicit complete scope required') as error:
+        Workspace(tmp_path).scope(scope)
+    assert error.value.code == 'INVALID_SCOPE'
+
+
 @pytest.mark.parametrize('relative', ['', '.'])
 def test_root_is_not_a_managed_knowledge_path(tmp_path, relative):
     w = Workspace(tmp_path)

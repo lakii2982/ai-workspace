@@ -1,4 +1,5 @@
 import atexit
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from pydantic import ConfigDict, SkipValidation
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
 
-from .platform_runtime import workspace_release_key
+from . import platform_runtime
 from .service import READ_OPERATIONS
 
 server=FastMCP('AI WorkSpace', instructions=(
@@ -55,12 +56,27 @@ READ_TIMEOUT = 60
 WRITE_TIMEOUT = 180
 OPERATION_TIMEOUTS = {
     'backup': 600, 'restore': 600, 'upgrade_core': 900,
-    'verify_desktop_binding': READ_TIMEOUT,
     'resume_job': WRITE_TIMEOUT, 'resume_session': WRITE_TIMEOUT,
     'prepare_work_context': WRITE_TIMEOUT, 'read_result_page': WRITE_TIMEOUT,
 }
+# Keep standalone workspace lifecycle operations (init, create_project,
+# upgrade, backup/restore, migration and reconciliation) off the shared worker.
+# Index refreshes, full rollups, Git setup, and explicit repair can require lengthy scans.
+# Generic result paging can repeat those reads, and issue reports can wait on GitHub.
 WARM_OPERATIONS = frozenset({
-    'list_projects', 'resolve_job', 'get_orchestration', 'save_orchestration',
+    'compare_project_file', 'get_orchestration', 'get_project', 'list_decisions',
+    'list_jobs', 'list_memory_notes', 'list_project_memory', 'list_projects',
+    'list_scenarios', 'list_sent', 'read_handoff', 'read_memory_note',
+    'read_project_file', 'read_project_memory', 'read_scenario',
+    'read_sent_version', 'read_source', 'resolve_job', 'resume_job', 'resume_session',
+    'accept_handoff', 'acknowledge_handoff', 'append_timeline', 'apply_scenario',
+    'bind_session', 'checkout_draft', 'checkpoint_job', 'claim_job', 'commit_draft',
+    'create_job', 'delete_memory_note', 'delete_work_file',
+    'mark_context_read', 'move_work_file', 'open_work', 'prepare_handoff', 'publish_file',
+    'receive_source', 'record_host_binding', 'record_sent', 'record_task_feedback',
+    'release_job', 'renew_claim', 'request_publication', 'resolve_publication',
+    'save_artifact', 'save_memory_note', 'save_orchestration', 'save_scenario',
+    'save_work_checkpoint', 'update_project', 'write_work_file',
 })
 
 
@@ -158,16 +174,58 @@ def timeout_for(operation):
     return READ_TIMEOUT if operation in READ_OPERATIONS else WRITE_TIMEOUT
 
 
+def _launcher_paths(workspace):
+    launcher = os.environ.get('AIWS_LAUNCHER')
+    if launcher:
+        path = Path(launcher).resolve()
+        root = path.parents[1] if path.suffix.lower() == '.py' else path.parent
+        state = root / '.aiws-releases' / 'workspaces' / platform_runtime.workspace_release_key(workspace)
+        return root, state
+    return None
+
+
+@contextmanager
+def _try_launcher_session(workspace):
+    # A busy or uninitialized launcher must fall back to the timed subprocess.
+    # Waiting here would put the session lock outside the operation timeout.
+    try:
+        paths = _launcher_paths(workspace)
+        stream = (paths[1] / 'session.lock').open('r+b') if paths else None
+    except (OSError, ValueError):
+        yield False
+        return
+    if stream is None:
+        yield True
+        return
+    with stream:
+        try:
+            if os.name == 'nt':
+                handle = platform_runtime.msvcrt.get_osfhandle(stream.fileno())
+                offset = platform_runtime.Overlapped()
+                acquired = platform_runtime.lock_range(
+                    handle, 0x0001, 0, 1, 0, platform_runtime.ctypes.byref(offset))  # LOCKFILE_FAIL_IMMEDIATELY
+            else:
+                fcntl = platform_runtime.fcntl
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                acquired = True
+        except OSError:
+            acquired = False
+        yield acquired  # Closing the handle releases the shared lock.
+
+
 def active_runtime_matches(workspace):
     """Avoid serving old code after the public launcher switches releases."""
-    launcher = os.environ.get('AIWS_LAUNCHER')
-    if not launcher:
-        return True
     try:
-        launch_path = Path(launcher).resolve()
-        root = launch_path.parents[1] if launch_path.suffix.lower() == '.py' else launch_path.parent
-        key = workspace_release_key(workspace)
-        marker = root / '.aiws-releases' / 'workspaces' / key / 'active'
+        paths = _launcher_paths(workspace)
+        if paths is None:
+            return True
+        root, state = paths
+        journal = state / 'upgrade.json'
+        if journal.exists():
+            record = json.loads(journal.read_text(encoding='utf-8'))
+            if not isinstance(record, dict) or record.get('phase') == 'activating':
+                return False  # Only the launcher can recover a partial activation.
+        marker = state / 'active'
         if not marker.exists():
             active = root
         else:
@@ -201,13 +259,15 @@ def launcher_arguments(launcher):
 
 
 def invoke(operation,args,timeout=None):
-    # Fresh process shares current CLI code after upgrades; no long-lived stale writer.
     workspace=os.environ.get('AIWS_WORKSPACE')
     if not workspace:
         return {'ok':False,'error':{'code':'ENTRY_UNAVAILABLE','message':'AIWS_WORKSPACE is not set'}}
     limit=timeout or timeout_for(operation)
-    if can_warm(operation, workspace):
-        return warm_worker.call(workspace, operation, args, limit)
+    if operation in WARM_OPERATIONS:
+        with _try_launcher_session(workspace) as acquired:
+            if acquired and can_warm(operation, workspace):
+                return warm_worker.call(workspace, operation, args, limit)
+    # A fresh process follows the public launcher after a release switch.
     launcher=os.environ.get('AIWS_LAUNCHER')
     entry=launcher_arguments(launcher) if launcher else [sys.executable,'-m','aiws']
     try:
@@ -225,7 +285,7 @@ def invoke(operation,args,timeout=None):
 
 
 class SourceScope(TypedDict):
-    """MCP search scope; topic_ids is optional only for this compatibility edge."""
+    """Keep the structured MCP schema for clients that send an explicit scope."""
     project_ids: list[str]
     include_company: bool
     include_professional: bool
@@ -234,6 +294,8 @@ class SourceScope(TypedDict):
 
 def source_scope(scope, project_id):
     """Accept exactly one of the original scope object or one selected project."""
+    # The adapter preserves the MCP project_id shorthand and normalizes both
+    # forms before dispatch. Core callers can also omit topic_ids directly.
     if scope is not None and project_id is not None:
         return None, {'ok':False,'error':{'code':'INVALID_ARGUMENT',
             'message':'Supply scope or project_id, not both'}}

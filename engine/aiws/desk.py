@@ -8,6 +8,7 @@ from pathlib import Path
 from .core import Error, atomic, digest, load, now, put_json
 from .files import Files
 from .jobs import Artifacts, Jobs
+from .platform_runtime import read_shared_bytes
 from .remote_store import enabled
 from .workflow import check_lease
 
@@ -77,7 +78,7 @@ class Desktop:
             raise Error('CONFLICT', 'Draft already exists')
         if not exists and not create:
             raise Error('NOT_FOUND', 'Draft does not exist')
-        data = source.read_bytes() if exists else b''
+        data = read_shared_bytes(source) if exists else b''
         copy_id = uuid.uuid4().hex
         folder = Path('.workspace/edits', jid, copy_id)
         copy = folder / 'content' / name
@@ -97,7 +98,7 @@ class Desktop:
             return {**record['committed'], 'job_revision': self.jobs.get(jid)['revision']}
         if 'received' in record:
             raise Error('INVALID_STATE', 'Controlled copy was already received as an original')
-        data = self.w.path(record['path']).read_bytes()
+        data = read_shared_bytes(self.w.path(record['path']))
         target = self.w.path(record['source'])
         incoming = hashlib.sha256(data).hexdigest()
         existing = next((a for a in self.jobs.get(jid)['artifacts']
@@ -237,7 +238,7 @@ class Desktop:
         version = self.sent_version(record)
         if version['state'] == 'unavailable':
             raise Error('NOT_FOUND', 'Recorded version is unavailable')
-        content=self.w.path(version['path']).read_bytes()
+        content=read_shared_bytes(self.w.path(version['path']))
         if hashlib.sha256(content).hexdigest()!=version['hash']:
             raise Error('CONFLICT','File version changed during read')
         return {**version, 'content_hex':content.hex(), 'encoding':'hex'}
