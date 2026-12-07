@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import sqlite3
 from pathlib import Path
+import subprocess
 import tempfile
 import difflib
 import re
@@ -481,6 +482,28 @@ class Retrieval:
                             ' OR instr(lower(title),lower(?))>0) ORDER BY rowid LIMIT ? OFFSET ?',
                             args+[match,query,limit,offset]).fetchall()
         return {'matches':[dict(r) for r in rows],'index':report}
+
+    def _read_git_source(self, value, path):
+        from .git_store import GitStore
+
+        git = GitStore(self.w, value['project_id'])
+        local = Path(value['source_path']).relative_to(git.project['path']).as_posix()
+        expected = value['sha256'][4:]
+        try:
+            if git.enabled and path.is_file():
+                content = read_shared_bytes(path)
+                oid = git.blob_oid(local, content)
+                if oid is not None:
+                    if oid != expected:
+                        raise Error('STALE_INDEX', 'Original changed; search again')
+                    return content
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        observation = git.observe()
+        if observation['files'].get(local) != expected:
+            raise Error('STALE_INDEX', 'Original changed; search again')
+        return git.read_version(observation['commit'], local)
+
     def read(self,source_id,scope,expected_hash=None):
         clause,args=self.clause(scope)
         with self.connect() as db:
@@ -492,12 +515,7 @@ class Retrieval:
         self.w.allowed(value['source_path'],scope)
         path=self.w.path(value['source_path'])
         if value['sha256'].startswith('git:'):
-            from .git_store import GitStore
-            git=GitStore(self.w,value['project_id']);observation=git.observe()
-            project=self.w.project_for(value['project_id'])
-            local=Path(value['source_path']).relative_to(project['path']).as_posix()
-            if observation['files'].get(local)!=value['sha256'][4:]:raise Error('STALE_INDEX','Original changed; search again')
-            chunks=dict(self._extract_bytes(git.read_version(observation['commit'],local),path.suffix))
+            content=self._read_git_source(value,path)
         else:
             try:
                 content=read_shared_bytes(path)
@@ -505,7 +523,7 @@ class Retrieval:
                 raise Error('STALE_INDEX','Original changed; update index and search again') from None
             if hashlib.sha256(content).hexdigest()!=value['sha256']:
                 raise Error('STALE_INDEX','Original changed; update index and search again')
-            chunks=dict(self._extract_bytes(content,path.suffix))
+        chunks=dict(self._extract_bytes(content,path.suffix))
         if value['locator'] not in chunks: raise Error('STALE_INDEX','Locator no longer exists')
         value['snippet']=chunks[value['locator']]
         return value

@@ -1,5 +1,6 @@
 """Project-local Git versions without changing the user's index or branch."""
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -20,12 +21,60 @@ class GitStore:
     def enabled(self):
         return (self.root / '.git').is_dir()
 
-    def _git(self, *args, env=None, check=True):
+    def _git(self, *args, env=None, check=True, input=None):
         r = subprocess.run(['git', '-C', str(self.root), *args], capture_output=True,
-                           env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', **(env or {})}, timeout=120)
+                           env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0', **(env or {})},
+                           timeout=120, input=input)
         if check and r.returncode:
             raise Error('GIT_ERROR', r.stderr.decode(errors='replace').strip())
         return r
+
+    def blob_oid(self, path, content):
+        """Return a blob OID when the captured worktree bytes are already canonical."""
+        if not self.enabled or any(os.path.lexists(self.root / parent / '.git')
+                                   for parent in Path(path).parents if parent.parts):
+            return None
+        # Confirm the exact Git path is tracked or visible to Git. An ignored
+        # path can still be tracked in HEAD, which the observation can resolve.
+        listed = self._git('--git-dir=.git', '--work-tree=.', 'ls-files', '-t', '-z',
+                           '--cached', '--others', '--exclude-standard', '--',
+                           ':(literal)' + path, check=False)
+        entries = listed.stdout.split(b'\0')
+        filename = os.fsencode(path)
+        tracked = b'H ' + filename in entries
+        if listed.returncode or not (tracked or b'? ' + filename in entries):
+            return None
+        # hash-object does not enforce these git add checks.
+        settings = self._git('config', '--type=bool', '--null', '--get-regexp',
+                             r'^core\.(safecrlf|sparsecheckout|ignorecase)$', check=False)
+        if (settings.returncode not in (0, 1)
+                or b'core.safecrlf\ntrue\0' in settings.stdout
+                or b'core.sparsecheckout\ntrue\0' in settings.stdout):
+            return None
+        # The user's index can retain the pre-rename spelling on a
+        # case-insensitive filesystem. Check the actual path before using it.
+        if tracked and b'core.ignorecase\ntrue\0' in settings.stdout and not self._matches_spelling(path):
+            return None
+        result = self._git('-c', 'core.autocrlf=false', 'hash-object', '--stdin',
+                           '--path=' + path, input=content, check=False)
+        if result.returncode or not self.enabled:
+            return None
+        oid = result.stdout.decode().strip()
+        # git add can preserve existing CRLF using its index, even when
+        # hash-object normalizes it. Let observe resolve any conversion.
+        algorithm = 'sha1' if len(oid) == 40 else 'sha256'
+        digest = hashlib.new(algorithm, f'blob {len(content)}\0'.encode(), usedforsecurity=False)
+        digest.update(content)
+        return oid if digest.hexdigest() == oid else None
+
+    def _matches_spelling(self, path):
+        directory = self.root
+        for part in Path(path).parts:
+            with os.scandir(directory) as entries:
+                if not any(entry.name == part for entry in entries):
+                    return False
+            directory /= part
+        return True
 
     def initialize(self):
         with self.w.lock('git:' + self.project['project_id']):
