@@ -20,13 +20,19 @@ class Migration:
         if unresolved:raise Error('UNASSIGNED_JOBS','Explicit project assignments required: '+','.join(unresolved))
         if not list(self.w.path('.workspace/backups').glob('backup-*.tar.gz')):raise Error('BACKUP_REQUIRED','Create backup before migration')
         remote=RemoteStore(self.w)
-        results=[]
+        results=[];status_notes=[]
         for p in projects:
-            data={**p,'status_note':'由aiws统一维护；文件保留原目录'}
+            # A user-authored note is durable project state, not migration output.
+            # Only fill a missing/blank note; never overwrite it (rollback cannot
+            # restore the original after the cutover).
+            note=p.get('status_note')
+            preserved=isinstance(note,str) and bool(note.strip())
+            data={**p,'status_note':note if preserved else '由aiws统一维护；文件保留原目录'}
             results.append(remote.write('projects',p['project_id'],data,bootstrap=True))
+            status_notes.append({'project_id':p['project_id'],'status_note_preserved':preserved})
         for j in jobs:
             # Migration alone may adopt an explicitly named staging record, never an arbitrary record.
-            row=remote.read_row('jobs',j['job_id'])
+            row=remote.read_row('jobs',j['job_id'],retries=3)
             adopt=adopt_staging.get(j['job_id'])
             if row and not row.get('执行数据') and adopt!=row.get('操作ID'):
                 raise Error('CONFLICT','Unmanaged remote row')
@@ -34,7 +40,7 @@ class Migration:
             actual=remote.job(j['job_id'])
             if actual!=j:raise Error('INVALID_DATA','Migration roundtrip mismatch '+j['job_id'])
             results.append({'job_id':j['job_id'],'revision':j['revision'],'verified':True})
-        manifest=dict(schema_version=1,time=now(),projects=len(projects),jobs=len(jobs),assignments=assignments,verified=True)
+        manifest=dict(schema_version=1,time=now(),projects=len(projects),jobs=len(jobs),assignments=assignments,status_notes=status_notes,verified=True)
         put_json(self.w.path('.workspace/migration/latest.json'),manifest)
         if activate:
             for j in jobs:put_json(Jobs(self.w).file(j['job_id']),j)

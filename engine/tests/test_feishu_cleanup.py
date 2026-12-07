@@ -44,3 +44,31 @@ def test_migration_requires_explicit_staging_adoption(remote_workspace):
     result=Migration(w).run(adopt_staging={j['job_id']:'stage-op-1'})
     assert result['verified'] is True
     assert '执行数据' in rows['jobs']['rec-stage']
+
+
+def test_migration_preserves_user_status_note(remote_workspace):
+    w,j,rows=remote_workspace
+    w=Workspace(w.root)
+    p=w.projects()[0]
+    local=json.loads(w.path(p['path']+'/.project.json').read_text())
+    local['status_note']='用户填写的项目说明'
+    put_json(w.path(p['path']+'/.project.json'),local)
+    w._projects_cache=None
+    result=Migration(w).run()
+    assert result['status_notes']==[{'project_id':p['project_id'],'status_note_preserved':True}]
+    row=next(r for r in rows['projects'].values() if r.get('项目ID')==p['project_id'])
+    assert json.loads(row['执行数据'])['status_note']=='用户填写的项目说明'
+
+
+def test_migration_fills_only_missing_status_note(remote_workspace):
+    w,j,rows=remote_workspace
+    w=Workspace(w.root)
+    p=w.projects()[0]
+    local=json.loads(w.path(p['path']+'/.project.json').read_text())
+    local['status_note']='   '
+    put_json(w.path(p['path']+'/.project.json'),local)
+    w._projects_cache=None
+    result=Migration(w).run()
+    assert result['status_notes']==[{'project_id':p['project_id'],'status_note_preserved':False}]
+    row=next(r for r in rows['projects'].values() if r.get('项目ID')==p['project_id'])
+    assert json.loads(row['执行数据'])['status_note']=='由aiws统一维护；文件保留原目录'

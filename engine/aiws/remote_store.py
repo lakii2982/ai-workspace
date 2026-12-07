@@ -14,6 +14,21 @@ from .feishu import Feishu
 
 PROJECT_STATUS={'new':'待启动','active':'进行中','paused':'暂停','completed':'已完成','archived':'已归档'}
 JOB_STATUS={'new':'待处理','in_progress':'进行中','blocked':'等待','review':'待验收','completed':'已完成','cancelled':'已取消'}
+READ_RETRY_DELAYS=(.3,.7,1.5)
+WRITE_VISIBILITY_DELAYS=(0,.5,1,2,4)
+
+def _retry(fn,delays,done):
+    """Single retry layer: run fn once per delay, stopping when done(value) is true.
+
+    Returns the last value even when it never became ready, so callers keep the
+    same "last observed row" semantics. Delays are sleeps between attempts.
+    """
+    value=None
+    for delay in delays:
+        if delay:time.sleep(delay)
+        value=fn()
+        if done(value):break
+    return value
 
 def packed(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
 
@@ -37,15 +52,15 @@ class RemoteStore:
         self.w=w;self.transport=Feishu(w);self.config=self.transport.config
         if self.config.get('mode')=='active' and self.config.get('coordinator')!=platform.node()+':'+str(w.root):
             raise Error('WRONG_COORDINATOR','Use the original coordinator; restored copies are not writers')
-    def read_row(self,entity,identity):
+    def read_row(self,entity,identity,retries=0):
+        """Read one row; retries are opt-in so nested layers cannot multiply."""
         key='任务ID' if entity=='jobs' else '项目ID'
-        for delay in (0,.3,.7,1.5):
-            if delay:time.sleep(delay)
+        def read():
             found=self.transport.rows(entity,key,identity,limit=2,system=True)
             if found['has_more'] or len(found['items'])>1:raise Error('CONFLICT','Duplicate remote identity')
-            row=found['items'][0] if found['items'] else None
-            if self.config.get('mode')!='active' or (row and row.get('执行数据')):return row
-        return row
+            return found['items'][0] if found['items'] else None
+        delays=(0,)+READ_RETRY_DELAYS[:max(0,retries)]
+        return _retry(read,delays,lambda row:self.config.get('mode')!='active' or bool(row and row.get('执行数据')))
     def decode(self,entity,row):
         if not row or not row.get('执行数据'):raise Error('REMOTE_NOT_READY','Missing canonical remote data')
         try: data=json.loads(row['执行数据'])
@@ -64,7 +79,7 @@ class RemoteStore:
         dirs=data.get('directories',[])
         return {'任务ID':data['job_id'],'所属项目ID':data.get('project_links',[]),'标题':data['title'],'关键词':'\n'.join(data.get('keywords',[])),'目标':data['goal'],'验收条件':'\n'.join(data['acceptance']),'状态':[JOB_STATUS[data['status']]],'等待原因':'\n'.join(data['open_issues']),'进度摘要':'\n'.join(data['completed']),'下一动作':'\n'.join(data['next_steps']),'有效约束':'\n'.join(data['decisions']),'工作目录':'\n'.join(x['work'] for x in dirs),'成果目录':'\n'.join(x['deliverables'] for x in dirs),'执行者':data.get('lease',{}).get('owner') or data['last_agent'],'认领有效期':date_value(data.get('lease',{}).get('expires')),'更新时间':date_value(data['updated_at']),'版本号':data['revision']}
     def job(self,jid):
-        data=self.decode('jobs',self.read_row('jobs',jid))
+        data=self.decode('jobs',self.read_row('jobs',jid,retries=3))
         manifest=self.w.path('.workspace/manifests/'+data.pop('manifest_hash')+'.json')
         content=load(manifest)
         if hashlib.sha256(packed(content).encode()).hexdigest()!=manifest.stem:raise Error('INVALID_DATA','Manifest changed')
@@ -80,7 +95,7 @@ class RemoteStore:
         data['manifest_hash']=sha
         links=[]
         for pid in j['scope']['project_ids']:
-            project=self.read_row('projects',pid)
+            project=self.read_row('projects',pid,retries=3)
             if not project:raise Error('REMOTE_NOT_READY','Project must be registered first')
             links.append({'id':project['record_id']})
         data['project_links']=links
@@ -93,7 +108,11 @@ class RemoteStore:
         op=hashlib.sha256((entity+identity+sha).encode()).hexdigest()
         if entity=='jobs':fields['操作ID']=op
         pending=self.w.path('.workspace/remote-pending/'+entity+'-'+identity+'.json')
-        row=self.read_row(entity,identity)
+        # One retry layer only. This pre-write lookup may take 4 subprocess reads;
+        # the visibility poll below takes 5 more (never nested), plus 1 write:
+        # worst case 10 lark-cli subprocesses and 10s of sleep, versus the old
+        # 24 nested reads + 1 write (25 subprocesses) and ~22.5s of sleep.
+        row=self.read_row(entity,identity,retries=3)
         if pending.exists():
             previous=load(pending)
             if row and row.get('数据指纹')==previous['hash']:
@@ -110,19 +129,21 @@ class RemoteStore:
         args=['--json',json.dumps(fields,ensure_ascii=False)]
         if row:args+=['--record-id',row['record_id']]
         self.transport.command('+record-upsert',self.config[entity+'_table'],args)
-        # Feishu can acknowledge before reads reflect the update.
-        for delay in (0,.5,1,2,4):
-            if delay:time.sleep(delay)
+        # Feishu can acknowledge before reads reflect the update. Poll in one
+        # layer with the original total backoff (7.5s), never retrying inside.
+        def visible():
             latest=self.read_row(entity,identity)
-            if latest and latest.get('数据指纹')==sha:
-                self.decode(entity,latest);pending.unlink()
-                return {'record_id':latest['record_id'],'verified':True}
+            return latest if latest and latest.get('数据指纹')==sha else None
+        latest=_retry(visible,WRITE_VISIBILITY_DELAYS,lambda value:value is not None)
+        if latest:
+            self.decode(entity,latest);pending.unlink()
+            return {'record_id':latest['record_id'],'verified':True}
         raise Error('REMOTE_UNCERTAIN','Write acknowledged but not yet visible; reconcile before continuing')
 
     def query(self,project_id=None,query='',status='active',limit=20,offset=0):
         conditions=[]
         if project_id:
-            p=self.read_row('projects',project_id)
+            p=self.read_row('projects',project_id,retries=3)
             if not p:raise Error('INVALID_SCOPE','Unknown project')
             conditions.append(['所属项目ID','intersects',[{'id':p['record_id']}]])
         if query:conditions.append(['任务ID','==',query] if query.startswith('JOB-') else ['标题','intersects',query])
@@ -146,15 +167,34 @@ class RemoteStore:
         return result
 
     def reconcile(self):
-        recovered=[];unresolved=[]
+        recovered=[];unresolved=[];derived_not_reconciled=[]
         for path in self.w.path('.workspace/remote-pending').glob('*.json'):
             item=load(path);entity='jobs' if path.name.startswith('jobs-') else 'projects'
-            row=self.read_row(entity,item['identity'])
+            row=self.read_row(entity,item['identity'],retries=3)
             if not row or row.get('数据指纹')!=item['hash']:
                 unresolved.append(item['identity']);continue
-            self.decode(entity,row)
+            data=self.decode(entity,row)
             if entity=='jobs':
                 from .jobs import Jobs
-                data=self.job(item['identity']);put_json(Jobs(self.w).file(item['identity']),data)
+                mirror=Jobs(self.w).file(item['identity'])
+                put_json(mirror,self.job(item['identity']))
+                # Derived, not reconciled: checkpoints/ are immutable snapshots
+                # of local commit events, and HANDOFF.md is a view rebuilt by the
+                # next persist. Rewriting them here would fabricate a local
+                # commit and hide that this mirror was repaired from the remote
+                # authority, so callers are told they remain stale instead.
+                folder=mirror.parent.relative_to(self.w.root).as_posix()
+                derived_not_reconciled.append({
+                    'job_id':item['identity'],
+                    'paths':[folder+'/checkpoints/',folder+'/HANDOFF.md'],
+                    'reason':'Derived from job.json; rebuilt by the next local persist'})
+            else:
+                target=self.w.path(data['path']+'/.project.json')
+                local=load(target) if target.exists() else {}
+                mirror={k:v for k,v in data.items() if k!='path'}
+                mirror['schema_version']=local.get('schema_version',data.get('schema_version',1))
+                put_json(target,mirror)
+                self.w._projects_cache=None
+                self.w._project_lookup.pop(item['identity'],None)
             path.unlink();recovered.append(item['identity'])
-        return {'recovered':recovered,'unresolved':unresolved}
+        return {'recovered':recovered,'unresolved':unresolved,'derived_not_reconciled':derived_not_reconciled}
