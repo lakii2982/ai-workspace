@@ -54,7 +54,7 @@ _PROSE_LISTS = {
     'open_issues', 'pending_updates',
 }
 _PROTECTED_FIELDS = {
-    'jid', 'job_id', 'status', 'revision', 'project_id', 'decision_id', 'source_hash',
+    'jid', 'job_id', 'status', 'status_hint', 'revision', 'project_id', 'decision_id', 'source_hash',
     'scope', 'directories', 'has_more', 'next_offset', 'next_cursor', 'omitted',
     'expand', 'brief_budget', 'totals', 'truncation', 'artifact_count',
 }
@@ -135,11 +135,19 @@ class _BudgetChanges:
                 expand.append(action)
         result['expand'] = expand
         truncation = dict(result.get('truncation', {}))
+        omitted = result.get('omitted')
+        if isinstance(omitted, dict):
+            omitted = result['omitted'] = dict(omitted)
+        else:
+            omitted = {}
         for path, info in self.changes.items():
             label = _path_label(path)
             prior = truncation.get(label)
             if prior and prior['reason'] == info['reason']:
                 info = {**info, 'total': max(info['total'], prior['total'])}
+            if len(path) == 1 and isinstance(omitted.get(path[0]), dict):
+                info = {**info, 'total': max(info['total'], omitted[path[0]]['total'])}
+                omitted[path[0]] = info
             if info['reason'] in ('section omitted', 'list truncated'):
                 for child in list(truncation):
                     if child.startswith(label + '/'):
@@ -477,13 +485,15 @@ def _brief_omissions(result, job, *, project_id=None):
         return result
     args = {'jid': job['job_id'], **({'project_id': project_id} if project_id else {})}
     changes = _BudgetChanges()
-    for key in omitted_fields:
+    for key, omission in omitted_fields.items():
         values = result[key]
-        if isinstance(values, str):
+        if isinstance(omission, dict):
+            changes.add((key,), **omission)
+        elif isinstance(values, str):
             changes.add((key,), len(values), len(job[key]), 'text truncated')
-        else:
-            if len(values) < len(job[key]):
-                changes.add((key,), len(values), len(job[key]), 'list truncated')
+        elif len(values) < len(job[key]):
+            changes.add((key,), len(values), len(job[key]), 'list truncated')
+        if isinstance(values, list):
             originals = job[key][-len(values):] if key == 'completed' else job[key]
             for index, (shown, original) in enumerate(zip(values, originals)):
                 if len(shown) < len(original):
@@ -647,7 +657,14 @@ class Service:
             return GitStore(w,args['project_id']).initialize()
         if operation=='read_memory_version':
             return retrieval.read_project_file(args['project_id'],'记忆/TIMELINE.md',args['commit'])
-        methods={'get_project':projects.get,'update_project':projects.update,'write_work_file':files.write,'publish_file':files.publish,'move_work_file':files.move,'delete_work_file':files.delete,'recover_artifacts':Artifacts(w).recover,'job_directories':files.directories,'claim_job':flow.claim,'renew_claim':flow.renew,'release_job':flow.release,'resolve_job':flow.resolve,'bind_session':flow.bind,'resume_session':resume_session,'prepare_handoff':flow.prepare_handoff,'read_handoff':flow.read_handoff,'accept_handoff':flow.accept_handoff,'acknowledge_handoff':flow.acknowledge_handoff,'append_timeline':timeline.append,'list_projects':w.project_query,'create_project':w.project_create,'update_index':retrieval.update,'search_sources':retrieval.search,'read_source':retrieval.read,'create_job':jobs.create,'list_jobs':jobs.query,'list_jobs_full':jobs.list,'resume_job':resume,'checkpoint_job':jobs.checkpoint,'record_task_feedback':jobs.record_feedback,'doctor':Maintenance(w).doctor,'report_issue':feedback.report_issue,'open_work':Entry(w, open_resume).open}
+        if operation == 'checkpoint_job':
+            result = jobs.checkpoint(**args, _include_receipt=True)
+            brief = jobs.brief_record(result)
+            brief.update(list_changes=result['list_changes'], status_source=result['status_source'])
+            if 'completed_mode' in result:
+                brief['completed_mode'] = result['completed_mode']
+            return brief
+        methods={'get_project':projects.get,'update_project':projects.update,'write_work_file':files.write,'publish_file':files.publish,'move_work_file':files.move,'delete_work_file':files.delete,'recover_artifacts':Artifacts(w).recover,'job_directories':files.directories,'claim_job':flow.claim,'renew_claim':flow.renew,'release_job':flow.release,'resolve_job':flow.resolve,'bind_session':flow.bind,'resume_session':resume_session,'prepare_handoff':flow.prepare_handoff,'read_handoff':flow.read_handoff,'accept_handoff':flow.accept_handoff,'acknowledge_handoff':flow.acknowledge_handoff,'append_timeline':timeline.append,'list_projects':w.project_query,'create_project':w.project_create,'update_index':retrieval.update,'search_sources':retrieval.search,'read_source':retrieval.read,'create_job':jobs.create,'list_jobs':jobs.query,'list_jobs_full':jobs.list,'resume_job':resume,'record_task_feedback':jobs.record_feedback,'doctor':Maintenance(w).doctor,'report_issue':feedback.report_issue,'open_work':Entry(w, open_resume).open}
         methods.update(extra)
         for name in ('record_host_binding', 'list_host_bindings', 'request_publication', 'resolve_publication', 'list_decisions', 'record_sent', 'list_sent', 'read_sent_version',
                      'checkout_draft', 'commit_draft', 'list_scenarios',
@@ -695,7 +712,7 @@ class Service:
         result=methods[operation](**args)
         if operation in ('get_project','create_job'):
             result['context_entry']=dict(operation='prepare_work_context',**({'jid':result['job_id']} if operation=='create_job' else {'project_id':result['project_id']}))
-        if operation in ('checkpoint_job','release_job'):
+        if operation == 'release_job':
             return jobs.brief(args['jid'])
         if operation in ('claim_job','renew_claim'):
             return {'job_id':result['job_id'],'revision':result['revision'],'lease':result['lease']}
