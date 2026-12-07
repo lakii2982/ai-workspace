@@ -1,6 +1,9 @@
+import subprocess
+
 import pytest
 from docx import Document
 from aiws.core import Workspace, Error
+from aiws import retrieval as retrieval_module
 from aiws.git_store import GitStore
 from aiws.retrieval import Retrieval
 
@@ -10,6 +13,239 @@ def setup(tmp_path):
     g=GitStore(w,p['project_id']);g.initialize()
     scope={'include_company':False,'include_professional':False,'project_ids':[p['project_id']],'topic_ids':[]}
     return w,p,g,scope
+
+
+@pytest.fixture
+def indexed_git_source(tmp_path):
+    workspace, _, git, scope = setup(tmp_path)
+    source = git.root / '资料/采购 Report.txt'
+    source.write_text('采购三十天', encoding='utf-8')
+    retrieval = Retrieval(workspace)
+    hit, = retrieval.search('采购', scope)['matches']
+    assert hit['sha256'].startswith('git:')
+    return git, source, retrieval, scope, hit
+
+
+def test_git_retrieval_observations_skip_worktree_status(tmp_path, monkeypatch):
+    workspace, project, git, scope = setup(tmp_path)
+    relative = '资料/采购.txt'
+    body = '采购三十天'
+    (git.root / relative).write_text(body, encoding='utf-8')
+    retrieval = Retrieval(workspace)
+    scans = []
+    original_git = GitStore._git
+
+    def record_scans(self, *args, **kwargs):
+        if args[0] == 'status' or '--ignored' in args:
+            scans.append(args)
+        return original_git(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitStore, '_git', record_scans)
+    hit, = retrieval.search('采购', scope)['matches']
+    assert retrieval.read_project_file(project['project_id'], relative)['text'] == body
+
+    monkeypatch.setattr(GitStore, 'blob_oid', lambda self, path, data: None)
+    assert retrieval.read(hit['source_id'], scope) == hit
+    assert scans == []
+
+
+def test_git_indexed_read_uses_at_most_three_git_commands(indexed_git_source, monkeypatch):
+    _, source, retrieval, scope, hit = indexed_git_source
+    git_commands = []
+    source_reads = []
+    original_git = GitStore._git
+    original_read = retrieval_module.read_shared_bytes
+
+    def count_git(self, *args, **kwargs):
+        git_commands.append(args)
+        return original_git(self, *args, **kwargs)
+
+    def count_source_reads(path):
+        if path == source:
+            source_reads.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(GitStore, '_git', count_git)
+    monkeypatch.setattr(retrieval_module, 'read_shared_bytes', count_source_reads)
+
+    assert retrieval.read(hit['source_id'], scope) == hit
+    assert len(git_commands) <= 3, git_commands
+    assert source_reads == [source]
+
+
+@pytest.mark.parametrize('replace_during_hash', [False, True], ids=['before-read', 'during-hash'])
+def test_git_indexed_read_rejects_replaced_source(
+    indexed_git_source, tmp_path, monkeypatch, replace_during_hash,
+):
+    _, source, retrieval, scope, hit = indexed_git_source
+    replacement = tmp_path / 'replacement.txt'
+    replacement.write_text('采购六十天', encoding='utf-8')
+    if replace_during_hash:
+        original_git = GitStore._git
+
+        def replace_while_hashing(self, *args, **kwargs):
+            if 'hash-object' in args and '--stdin' in args:
+                replacement.replace(source)
+            return original_git(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(GitStore, '_git', replace_while_hashing)
+            assert retrieval.read(hit['source_id'], scope) == hit
+        assert source.read_text(encoding='utf-8') == '采购六十天'
+    else:
+        replacement.replace(source)
+
+    with pytest.raises(Error, match='^Original changed; search again$') as error:
+        retrieval.read(hit['source_id'], scope)
+    assert error.value.code == 'STALE_INDEX'
+
+
+@pytest.mark.parametrize('condition', [
+    'deleted', 'no repository', 'hash failure', 'case rename', 'staged case rename',
+    'ignored', 'nested repository',
+])
+def test_git_indexed_read_observes_when_fast_path_unavailable(
+    indexed_git_source, tmp_path, monkeypatch, condition,
+):
+    git, source, retrieval, scope, hit = indexed_git_source
+    observed = []
+    original_observe = GitStore.observe
+
+    def record_observe(self, *args, **kwargs):
+        observed.append(self.root)
+        return original_observe(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitStore, 'observe', record_observe)
+
+    if condition == 'deleted':
+        source.unlink()
+    elif condition == 'no repository':
+        (git.root / '.git').rename(tmp_path / 'moved-git')
+    elif condition in ('case rename', 'staged case rename'):
+        if condition == 'staged case rename':
+            git._git('add', '--', source.relative_to(git.root).as_posix())
+        temporary = source.with_name('case-rename.txt')
+        source.rename(temporary)
+        temporary.rename(source.with_name('采购 report.txt'))
+    elif condition == 'ignored':
+        (git.root / '.gitignore').write_text('*.txt\n', encoding='utf-8')
+    elif condition == 'nested repository':
+        subprocess.run(['git', '-C', str(source.parent), 'init', '--quiet'], check=True)
+    elif condition == 'hash failure':
+        failed_hashes = []
+        original_git = GitStore._git
+
+        def fail_hash(self, *args, **kwargs):
+            if 'hash-object' in args and '--stdin' in args:
+                failed_hashes.append(args)
+                return original_git(self, *args, '--aiws-invalid-test-option', **kwargs)
+            return original_git(self, *args, **kwargs)
+
+        monkeypatch.setattr(GitStore, '_git', fail_hash)
+
+    if condition == 'hash failure':
+        assert retrieval.read(hit['source_id'], scope) == hit
+        assert len(failed_hashes) == 1
+    else:
+        with pytest.raises(Error) as error:
+            retrieval.read(hit['source_id'], scope)
+        if condition == 'no repository':
+            assert error.value.code == 'GIT_NOT_INITIALIZED'
+        else:
+            assert error.value.code == 'STALE_INDEX'
+            assert error.value.message == 'Original changed; search again'
+    assert observed == [git.root]
+
+
+@pytest.mark.parametrize('use_git_filters', [False, True], ids=['plain', 'utf16-clean'])
+def test_git_indexed_read_matches_observation_with_git_filters(tmp_path, monkeypatch, use_git_filters):
+    workspace, _, git, scope = setup(tmp_path)
+    relative = '资料/采购 要求.txt'
+    encoding = 'utf-16-le' if use_git_filters else 'utf-8'
+    content = '采购三十天\r\n第二行\r\n'.encode(encoding)
+    (git.root / relative).write_bytes(content)
+    if use_git_filters:
+        (git.root / '.gitattributes').write_text(
+            '*.txt text working-tree-encoding=UTF-16LE\n', encoding='utf-8',
+        )
+    config = ('-c', 'core.autocrlf=false')
+
+    # Git 2.54.0 (Apple Git-157): both forms matched the staged blob. The
+    # encoding attribute produced a UTF-8 LF blob that differed from the raw input.
+    path_oid = git._git(*config, 'hash-object', '--', relative).stdout.strip()
+    command = ['git', '-C', str(git.root), *config, 'hash-object', '--stdin']
+    stdin_oid = subprocess.run(
+        [*command, '--path=' + relative], input=content, capture_output=True, check=True,
+    ).stdout.strip()
+    raw_oid = subprocess.run(
+        command, input=content, capture_output=True, check=True,
+    ).stdout.strip()
+    assert path_oid == stdin_oid
+    assert (path_oid != raw_oid) is use_git_filters
+
+    retrieval = Retrieval(workspace)
+    hit, = retrieval.search('三十天', scope)['matches']
+    assert hit['sha256'] == 'git:' + path_oid.decode()
+
+    observed = []
+    original_observe = GitStore.observe
+
+    def record_observe(self, *args, **kwargs):
+        observed.append(self.root)
+        return original_observe(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitStore, 'observe', record_observe)
+    normal = retrieval.read(hit['source_id'], scope)
+    assert observed == ([git.root] if use_git_filters else [])
+    observed.clear()
+    monkeypatch.setattr(GitStore, 'blob_oid', lambda self, path, data: None)
+    fallback = retrieval.read(hit['source_id'], scope)
+
+    assert observed == [git.root]
+    assert normal == fallback == hit
+    assert normal['snippet'] == '采购三十天'
+
+
+def test_git_indexed_read_preserves_text_auto_historical_crlf(tmp_path):
+    workspace, _, git, scope = setup(tmp_path)
+    relative = '资料/采购.txt'
+    content = '采购三十天\r\n'.encode()
+    (git.root / relative).write_bytes(content)
+    attributes = git.root / '.gitattributes'
+    attributes.write_text('*.txt text=auto\n', encoding='utf-8')
+    retrieval = Retrieval(workspace)
+    normalized, = retrieval.search('采购', scope)['matches']
+
+    # A newly checked-out HEAD can contain a blob staged before text=auto.
+    attributes.unlink()
+    git._git('-c', 'core.autocrlf=false', 'add', '--', relative)
+    git._git('-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+             'commit', '--quiet', '-m', 'Store raw CRLF')
+    attributes.write_text('*.txt text=auto\n', encoding='utf-8')
+    head_oid = git._git('rev-parse', 'HEAD:' + relative).stdout.decode().strip()
+    assert normalized['sha256'] != 'git:' + head_oid
+
+    with pytest.raises(Error, match='^Original changed; search again$') as error:
+        retrieval.read(normalized['source_id'], scope)
+    assert error.value.code == 'STALE_INDEX'
+
+    preserved, = retrieval.search('采购', scope)['matches']
+    assert preserved['sha256'] == 'git:' + head_oid
+    assert retrieval.read(preserved['source_id'], scope) == preserved
+
+
+def test_git_indexed_read_preserves_safecrlf_error(tmp_path):
+    workspace, _, git, scope = setup(tmp_path)
+    source = git.root / '资料/采购.txt'
+    source.write_bytes('采购三十天\n'.encode())
+    retrieval = Retrieval(workspace)
+    hit, = retrieval.search('采购', scope)['matches']
+
+    (git.root / '.gitattributes').write_text('*.txt text eol=crlf\n', encoding='utf-8')
+    git._git('config', 'core.safecrlf', 'true')
+    with pytest.raises(Error) as error:
+        retrieval.read(hit['source_id'], scope)
+    assert error.value.code == 'GIT_ERROR'
 
 
 def test_git_index_untracked_changed_removed_and_scope(tmp_path,monkeypatch):
