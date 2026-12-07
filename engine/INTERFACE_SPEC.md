@@ -49,7 +49,7 @@
 
 操作参数：
 - create_job: title(str), goal(str), scope(object), acceptance(list[str],可选), agent(str,可选)
-- resume_job: jid(str)
+- resume_job: jid(str), detail('brief' | 'full', 默认 brief), section(str, 可选), cursor(str, 可选), project_id(str, 可选)
 - checkpoint_job: jid(str), revision(int), patch(object), reopen(bool,默认false)
 - search_sources: query(str), scope(object) 或 project_id(str), limit(int,默认20), offset(int,默认0), strict(bool,默认false)。MCP 的 scope 沿用原对象（project_ids、include_company、include_professional，topic_ids 可省略并按 [] 适配）；已由 open_work 选定单项目时可改传 project_id。两种形式必须二选一，缺失则返回可操作的 INVALID_ARGUMENT。CLI 与核心仍使用完整四字段 scope。查询去除首尾空白后匹配。limit 须为 1 到 100 的整数，offset 须为非负整数，违规返回 INVALID_ARGUMENT。常规搜索枚举当前范围，未变化的本地文件用设备、文件标识、大小与修改/状态时间复用已有索引。strict=true 或显式 index update 重新校验文件内容。read_source 引用前始终回读原件并核对指纹。旧索引在首次访问时自动补齐派生缓存。
 - read_source: source_id(str), scope(object) 或 project_id(str), expected_hash(str,可选)。MCP 的 scope/project_id 选择与 search_sources 相同；复核已保存的引用时传入当时的 sha256，原件换版后返回 STALE_INDEX。
@@ -75,10 +75,21 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 ## 任务、时间线和飞书适配接口
 
 - list_jobs: project_id/query/status 可选，limit 默认20最大100，offset默认0。返回 items/has_more/next_offset；不返回附件和历史。旧完整列表显式 call list_jobs_full。
-- resume_job: detail默认brief；完整材料与hash校验需detail=full。brief明确返回omitted、expand、integrity，不能把未校验解释为校验通过。常规 brief 保持原形；仅超过 16KiB MCP 预算时确定性压缩长文本和列表，保留主稿、未完/阻塞计数、待审出版身份及 `brief_budget.expand`。被省略的约束执行前须展开。
+- resume_job 默认返回 brief，包括字符串形态的 `omitted` 值、`expand` 和未校验的 `integrity`。`detail='full'` 读取完整记录并校验产物 hash，聚合回包仍受预算约束。超过 16 KiB 的 brief 会先压缩，保留 `omitted`、主要工作位置、待审出版标识和 `brief_budget.expand`。
 - append_timeline: project_id/event_id/event_date/record_date/kind/summary/status/impact/owner/next_action/sources/expected_hash。项目内原子追加；旧hash冲突拒绝；相同事件重试去重；不确认建议为事实。
 - feishu_query: entity=projects或jobs，key/value精确过滤，limit默认20最大100，offset分页。
 - `.workspace/feishu.json` 保存资源坐标，不存凭据。CLI用户凭据由lark-cli维护。单协调工作空间锁不提供多主机并发保障。
+
+## 回包预算与分页
+
+- Service 的读取操作共享 64 KiB 默认预算。`AIWS_RESULT_BUDGET` 接受整数字节数，限制在 8–256 KiB，无法解析的值使用默认值。体积按 `{"ok": true, "result": …}` 的 UTF-8 JSON 字节数计算。写入操作保持原有回包。
+- 聚合读取超过预算时，依次将列表正文裁到 800 字符、缩短列表前缀、略去可再取的次要段，再缩短长说明。原有简版字段与分页统计仍可用于判断哪些内容已展开。常规小回包沿用原有序列化形态。
+- `list_project_memory`、`search_sources`、`list_decisions`、`list_sent` 的正文预览最多 800 字符。缩短的条目带 `text_truncated: true`，可通过 `expand` 按事件 ID、源 ID、决定 ID 或发送记录 ID 回读。决定和发送记录的展开使用原列表工具的 `decision_id` 或 `sent_id`，传入 `project_id` 及可选 `jid`。超长的完整读取还可继续分段。
+- 顶层 `truncation` 以字段名或斜线分隔路径为键，值为 `{"shown": 5, "total": 40, "reason": "list truncated"}`。路径里的 `~0` 和 `~1` 分别代表 `~` 和 `/`。文本按字符计数，列表按条目计数，其他省略字段按字段计数。`reason` 取 `text truncated`、`list truncated`、`section omitted` 或 `section paginated`。
+- 有裁剪时，顶层 `expand` 是动作数组，例如 `[{"operation":"resume_job","jid":"JOB-0001","section":"memory"}]`。调用时用 `operation` 选择工具，其余属性作为入参。分页列表仍可用 `next_offset`，偏移按实际保留的条目数推进。偏移为空且仍需继续时，使用 `expand` 中的动作。
+- `resume_job(jid, section=..., cursor=..., project_id=...)` 支持 `work_context`、`memory`、`reading_queue`、`artifacts`、`integrity`。分别对应完整记录的 `work_context`、`work_context.memory`、`work_context.reading_queue`、`artifacts`、`artifact_integrity`。多项目任务读取项目记忆或阅读队列时，须传入范围内的 `project_id`。
+- 首次按段读取时省略 `cursor`。继续时原样传入 `next_cursor`，直到它为 `null`。游标绑定当前读取与数据版本，内容变更后从第一页重新取。每页 `items` 包含 `{"path":["items",0],"value":{…}}` 这样的原值。按 `path` 将值写回对象或数组即可重建，空路径代表根值。单个字符串超过一页时，条目使用 `{"path":[…],"offset":0,"text":"…"}`，按字符偏移原样拼接。分页的 `total` 和截断计数是这些可重建条目的数量。
+- 对其他聚合读取，可调用 `read_result_page(read_operation, arguments, cursor?)`。它重读原操作并使用同一分页格式返回原值，仅接受读取操作。超预算的编排图和已校验的发送版本字节使用该入口完整取回。
 
 ## 状态管理、成果发布与迁移
 

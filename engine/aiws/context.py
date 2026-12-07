@@ -34,15 +34,13 @@ class Context:
 
     def memories(self, project_id, **filters):
         from .timeline import Timeline
-        items, events = [], []
-        page=Timeline(self.w).list_memory(project_id,limit=100,**filters)
-        while True:
+        timeline = Timeline(self.w)
+        first = page = timeline.list_memory(project_id, limit=100, **filters)
+        items = list(first['items'])
+        while page['has_more']:
+            page = timeline.list_memory(project_id, limit=100, offset=page['next_offset'], **filters)
             items.extend(page['items'])
-            events.extend(page.get('events',[]))
-            if not page['has_more']:break
-            page=Timeline(self.w).list_memory(project_id,limit=100,offset=page['next_offset'],**filters)
-        return {**page,'items':items,'events':events,'events_total':len(events),
-                'has_more':False,'next_offset':None}
+        return {**first, 'items': items, 'has_more': False, 'next_offset': None}
 
     @staticmethod
     def memory_view(data, detail):
@@ -58,22 +56,25 @@ class Context:
         return result
 
     @classmethod
-    def resume_memory_view(cls, data):
+    def resume_memory_view(cls, data, *, project_id=None):
         """Bound the default resume response and make every omission visible."""
-        if not (data.get('total') or data.get('pending_review') or data.get('events_total') or data.get('legacy')):
+        if not any(data.get(key) for key in ('total', 'tentative', 'pending_review', 'events_total', 'legacy')):
             return {'items':[], 'resume_budget':{'totals':{},'omitted':{},
                     'expand':{'operation':'prepare_work_context','detail':'full'}}}
         result=cls.memory_view(data, 'brief')
         totals={'items':data.get('total', len(result.get('items', []))),
+                'tentative':len(result.get('tentative', [])),
                 'pending_review':len(result.get('pending_review', [])),
                 'events':data.get('events_total', len(result.get('events', [])))}
-        limits={'items':cls.RESUME_MEMORY_ITEMS,'pending_review':cls.RESUME_PENDING_REVIEW,
+        limits={'items':cls.RESUME_MEMORY_ITEMS, 'tentative':cls.RESUME_MEMORY_ITEMS,
+                'pending_review':cls.RESUME_PENDING_REVIEW,
                 'events':cls.RESUME_EVENTS}
         for key,limit in limits.items():
             result[key]=result.get(key, [])[:limit]
         result['resume_budget']={'limits':limits,'totals':totals,
             'omitted':{key:max(0, totals[key]-limit) for key,limit in limits.items()},
-            'expand':{'operation':'prepare_work_context','detail':'full'}}
+            'expand':{'operation':'prepare_work_context','detail':'full',
+                      **({'project_id': project_id} if project_id else {})}}
         return result
 
     def overview(self, project_id, detail='brief'):
@@ -149,6 +150,8 @@ class Context:
                                 local_decisions=j['decisions'], artifacts=j['artifacts'])
             if detail=='brief':
                 omitted={}
+                if len(j['completed']) > 3:
+                    omitted['completed'] = len(j['completed']) - 3
                 for key in ('next_steps','open_issues','local_decisions','artifacts'):
                     values=task_context[key]
                     if len(values)>8:omitted[key]=len(values)-8
@@ -292,7 +295,7 @@ class Context:
                     index=index_report,
                     **lanes,
                     git_changes=changes,
-                    memory=(self.resume_memory_view(memory) if targeted and detail=='brief'
+                    memory=(self.resume_memory_view(memory, project_id=project_id) if targeted and detail=='brief'
                             else self.memory_view(memory,detail)), memory_references=references,
                     memory_notes=Memories(self.w).overview(project_id, 'full' if detail=='full' else 'index'),
                     related_memory=self.memory_view(related,detail) if related else None,

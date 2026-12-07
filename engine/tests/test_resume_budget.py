@@ -61,8 +61,21 @@ def test_default_resume_serializes_under_mcp_budget_and_full_expands(tmp_path):
     brief=service.call('resume_job',{'jid':j['job_id']})
     assert len(json.dumps({'ok':True,'result':brief},ensure_ascii=False).encode()) <= 16*1024
     full=service.call('resume_job',{'jid':j['job_id'],'detail':'full'})
-    assert len(full['work_context']['memory']['items'])==100
+    assert full['truncation']['work_context/memory/items']['total']==100
     assert len(full['work_context']['task_context']['next_steps'])==40
+    read = dict(jid=j['job_id'], section='memory')
+    rows = []
+    while True:
+        page = service.call('resume_job', read)
+        for item in page['items']:
+            if item['path'] == ['items', len(rows)]:
+                rows.append(item['value'])
+        if page['next_cursor'] is None:
+            break
+        read['cursor'] = page['next_cursor']
+    expected = Context(w).memories(p['project_id'])['items']
+    assert len(rows)==100
+    assert rows==expected
 
 
 def test_extreme_brief_keeps_blockers_draft_and_publication_identity(tmp_path):

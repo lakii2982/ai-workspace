@@ -417,17 +417,19 @@ class Jobs:
     def resume_record(self,j,detail="brief"):
         if detail not in ("brief","full"):raise Error("INVALID_ARGUMENT","detail must be brief or full")
         if detail=="brief":return self.brief_record(j)
-        verified=[]
+        result = dict(j, artifact_integrity=list(self.artifact_integrity(j)))
+        result.pop('orchestration_receipt', None)
+        return result
+
+    def artifact_integrity(self, j):
+        """Verify artifact rows for the integrity section and full resume."""
         for a in j['artifacts']:
             p=self.w.path(a['path'])
             try:
                 matches=p.is_file() and digest(p)==a['hash']
             except FileNotFoundError:
                 matches=False
-            verified.append({**a,'integrity':'ok' if matches else 'changed_or_missing'})
-        result = dict(j, artifact_integrity=verified)
-        result.pop('orchestration_receipt', None)
-        return result
+            yield {**a,'integrity':'ok' if matches else 'changed_or_missing'}
 
     def brief(self,jid):
         return self.brief_record(self.get(jid))
