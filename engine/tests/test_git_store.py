@@ -22,7 +22,8 @@ def project_git_store(tmp_path):
     store.initialize()
     git(store.root, 'config', '--local', 'user.name', 'Test')
     git(store.root, 'config', '--local', 'user.email', 'test@example.com')
-    (store.root / '.gitignore').write_text('*.tmp\n', encoding='utf-8')
+    git(store.root, 'config', '--local', 'core.autocrlf', 'false')
+    (store.root / '.gitignore').write_bytes(b'*.tmp\n')
     (store.root / 'report.md').write_bytes(b'before\n')
     git(store.root, 'add', '.')
     git(store.root, 'commit', '-m', 'baseline')
@@ -155,6 +156,40 @@ def test_observe_without_status_rechecks_git_index_and_attributes(project_git_st
     unstaged = store.observe(include_status=False)
     assert 'private.tmp' not in unstaged['files']
     assert unstaged['files'] == store.observe()['files']
+
+
+def test_observe_modes_match_with_autocrlf_checkout(project_git_store):
+    store = project_git_store
+    root = store.root
+    base = git(root, 'rev-parse', 'HEAD').decode().strip()
+    git(root, 'config', '--local', 'core.autocrlf', 'true')
+
+    # Force Git to write both files with checkout line endings.
+    (root / '.gitignore').unlink()
+    (root / 'report.md').unlink()
+    git(root, 'checkout', '--', '.gitignore', 'report.md')
+    (root / 'draft.md').write_bytes(b'untracked\r\n')
+    (root / 'private.tmp').write_bytes(b'ignored\r\n')
+
+    light = store.observe(base, include_status=False)
+    full = store.observe(base, include_status=True)
+    status = full.pop('git_status')
+    assert status['status'] == [{'path': 'draft.md', 'index': '?', 'worktree': '?'}]
+    assert status['ignored'] == full['ignored'] == ['private.tmp']
+    assert light == {**full, 'ignored': []}
+    assert store.observe(base, include_status=False) == light
+    assert light['changes'] == [
+        {'path': '.gitignore', 'old_path': None, 'type': 'M'},
+        {'path': 'draft.md', 'old_path': None, 'type': 'A'},
+        {'path': 'report.md', 'old_path': None, 'type': 'M'},
+    ]
+    for path, content in {
+        '.gitignore': b'*.tmp\r\n', 'report.md': b'before\r\n', 'draft.md': b'untracked\r\n',
+    }.items():
+        assert (root / path).read_bytes() == content
+        assert store.read_version(light['commit'], path) == content
+    assert git(root, 'show', 'HEAD:.gitignore') == b'*.tmp\n'
+    assert git(root, 'show', 'HEAD:report.md') == b'before\n'
 
 
 def test_observe_default_preserves_ignored_and_optional_git_status(project_git_store):
