@@ -32,13 +32,19 @@ _PROJECT_OPERATIONS = {'get_project', 'update_project', 'append_timeline', 'init
 
 READ_OPERATIONS = frozenset({
     'list_projects', 'get_project', 'get_project_overview', 'get_orchestration',
-    'list_jobs', 'list_jobs_full', 'resolve_job', 'resume_job', 'resume_session',
+    'list_jobs', 'resolve_job', 'resume_job', 'resume_session',
     'prepare_work_context', 'list_project_memory', 'read_project_memory',
     'list_memory_notes', 'read_memory_note', 'list_sent', 'read_sent_version',
     'list_decisions', 'search_sources', 'read_source', 'read_project_file',
-    'compare_project_file', 'read_memory_version', 'read_handoff', 'read_scenario',
-    'list_scenarios', 'doctor', 'job_directories', 'list_host_bindings', 'feishu_query',
+    'compare_project_file', 'read_handoff', 'read_scenario', 'list_scenarios',
+    'read_result_page',
 })
+# Keep result budgets and continuations for CLI-only reads. read_result_page
+# already applies its own budget and can only page an original operation.
+_PAGEABLE_READ_OPERATIONS = (READ_OPERATIONS - {'read_result_page'}) | {
+    'doctor', 'feishu_query', 'job_directories', 'list_host_bindings',
+    'list_jobs_full', 'read_memory_version',
+}
 BRIEF_BYTES = 16 * 1024
 DEFAULT_RESULT_BYTES = 64 * 1024
 TEXT_LIMIT = 800
@@ -403,7 +409,7 @@ def _fit_result(operation, result, args, limit):
 
 
 def bound_result(operation, result, *, args=None):
-    if operation not in READ_OPERATIONS or operation == 'resume_job' and (args or {}).get('section'):
+    if operation not in _PAGEABLE_READ_OPERATIONS or operation == 'resume_job' and (args or {}).get('section'):
         return result
     return _fit_result(operation, result, args or {}, _result_budget())
 
@@ -534,7 +540,7 @@ class Service:
         return bound_result(operation, result, args=args)
 
     def _read_result_page(self, workspace, read_operation, arguments, cursor=None):
-        if not isinstance(read_operation, str) or read_operation not in READ_OPERATIONS:
+        if not isinstance(read_operation, str) or read_operation not in _PAGEABLE_READ_OPERATIONS:
             raise Error('INVALID_ARGUMENT', 'read_operation must be a supported read operation')
         if not isinstance(arguments, dict) or 'cursor' in arguments:
             raise Error('INVALID_ARGUMENT', 'Supply the original read arguments without a cursor')

@@ -192,9 +192,6 @@ class GitStore:
     def file_oids(self, commit):
         return self._files(self._resolve(commit))
 
-    def file_oid(self, commit, path):
-        return self.file_oids(commit).get(path)
-
     def read_version(self, commit, path):
         commit = self._resolve(commit)
         if path not in self._files(commit):

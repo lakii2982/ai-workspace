@@ -178,13 +178,21 @@ class Workspace:
         return {**created,'git':{'enabled':False,'hint':'Call initialize_project_git to enable change tracking for this project'}}
 
     def scope(self, scope):
-        required = {'include_company','include_professional','project_ids','topic_ids'}
-        if not isinstance(scope,dict) or set(scope)!=required:
-            raise Error('INVALID_SCOPE','Explicit complete scope required')
-        if any(type(scope[k]) is not bool for k in ['include_company','include_professional']) or any(not isinstance(scope[k],list) or any(not isinstance(x,str) for x in scope[k]) for k in ['project_ids','topic_ids']):
-            raise Error('INVALID_SCOPE','Incorrect scope field types')
-        for pid in scope['project_ids']:self.project_for(pid)
-        if scope['topic_ids']: raise Error('INVALID_SCOPE','V1 topic registration not enabled; use explicit project scopes')
+        required = {'include_company', 'include_professional', 'project_ids'}
+        supported = required | {'topic_ids'}
+        if not isinstance(scope, dict) or not required <= scope.keys() <= supported:
+            raise Error('INVALID_SCOPE', 'Explicit complete scope required')
+        topic_ids = scope.get('topic_ids', [])
+        if (any(type(scope[key]) is not bool for key in ('include_company', 'include_professional'))
+                or any(not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)
+                       for ids in (scope['project_ids'], topic_ids))):
+            raise Error('INVALID_SCOPE', 'Incorrect scope field types')
+        for project_id in scope['project_ids']:
+            self.project_for(project_id)
+        if topic_ids:
+            raise Error('INVALID_SCOPE', 'V1 topic registration not enabled; use explicit project scopes')
+        # Job records and creation requests persist this same scope object.
+        scope.setdefault('topic_ids', topic_ids)
         return scope
 
     def classify(self, relative):

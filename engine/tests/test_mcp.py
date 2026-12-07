@@ -2,9 +2,89 @@ import json
 import asyncio
 import os
 import sys
+from types import SimpleNamespace
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from aiws import mcp_server
 from aiws.core import Workspace
+from aiws.platform_runtime import file_lock, workspace_release_key
+from aiws.service import READ_OPERATIONS
+
+
+def test_read_operations_match_registered_tools():
+    tools = {tool.name: tool for tool in asyncio.run(mcp_server.server.list_tools())}
+    readonly_hints = {name for name, tool in tools.items()
+                      if tool.annotations and tool.annotations.readOnlyHint}
+    assert readonly_hints <= READ_OPERATIONS <= tools.keys()
+    assert READ_OPERATIONS.isdisjoint({
+        'verify_desktop_binding', 'record_host_binding', 'open_work', 'report_issue',
+        'apply_scenario', 'bind_session', 'checkout_draft', 'commit_draft',
+        'initialize_project_git', 'mark_context_read', 'publish_file',
+        'receive_source', 'recover_artifacts', 'release_job', 'renew_claim',
+        'request_publication', 'resolve_publication', 'upgrade_core',
+    })
+    write_prefixes = ('accept_', 'acknowledge_', 'append_', 'checkpoint_', 'claim_',
+                      'create_', 'delete_', 'move_', 'prepare_handoff', 'record_',
+                      'save_', 'update_', 'write_')
+    assert not {name for name in READ_OPERATIONS if name.startswith(write_prefixes)}
+
+
+def test_warm_worker_reuses_process_for_local_reads_and_writes(tmp_path, monkeypatch):
+    workspace = Workspace(tmp_path)
+    workspace.init()
+    project_id = workspace.project_create('常驻进程项目')['project_id']
+    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
+    monkeypatch.delenv('AIWS_LAUNCHER', raising=False)
+    worker = mcp_server.WarmWorker()
+    monkeypatch.setattr(mcp_server, 'warm_worker', worker)
+
+    assert mcp_server.WARM_OPERATIONS.isdisjoint({
+        'init', 'create_project', 'backup', 'restore', 'doctor', 'upgrade_core', 'migrate_feishu',
+        'rollback_feishu', 'reconcile_remote', 'update_index',
+    })
+    try:
+        note = mcp_server.save_memory_note(project_id, 'report-style', '按要点汇报',
+                                           'user', '先给结论。')
+        assert note['ok']
+        process = worker.process
+        assert process is not None
+        listed = mcp_server.list_memory_notes(project_id)
+        assert listed['ok'] and listed['result']['items'][0]['name'] == 'report-style'
+        binding = mcp_server.invoke('record_host_binding', {'client': '测试客户端', 'version': '1.0'})
+        assert binding['ok'] and binding['result']['workspace'] == str(workspace.root)
+        assert worker.process is process
+    finally:
+        worker.close()
+
+
+def test_warm_worker_respects_launcher_upgrade_lock(tmp_path, monkeypatch):
+    workspace = Workspace(tmp_path / 'workspace')
+    workspace.init()
+    root = tmp_path / 'launcher'
+    state = root / '.aiws-releases' / 'workspaces' / workspace_release_key(workspace.root)
+    state.mkdir(parents=True)
+    session_lock = state / 'session.lock'
+    session_lock.touch()
+    launcher = root / 'engine' / 'upgrade.py' if os.name == 'nt' else root / 'aiws'
+    monkeypatch.setattr(mcp_server, '__file__', str(root / 'engine' / 'aiws' / 'mcp_server.py'))
+    monkeypatch.setenv('AIWS_LAUNCHER', str(launcher))
+    monkeypatch.setenv('AIWS_WORKSPACE', str(workspace.root))
+    monkeypatch.setattr(mcp_server.warm_worker, 'call', lambda *args: {'route': 'warm'})
+
+    def launch(*args, **kwargs):
+        assert kwargs['timeout'] == mcp_server.WRITE_TIMEOUT
+        return SimpleNamespace(stdout='{"route": "launcher"}')
+
+    monkeypatch.setattr(mcp_server.subprocess, 'run', launch)
+    operation = 'record_host_binding'
+    arguments = {'client': '测试客户端', 'version': '1.0'}
+    assert mcp_server.invoke(operation, arguments) == {'route': 'warm'}
+    with file_lock(session_lock):
+        assert mcp_server.invoke(operation, arguments) == {'route': 'launcher'}
+
+    (state / 'upgrade.json').write_text('{"phase": "activating"}', encoding='utf-8')
+    assert mcp_server.invoke(operation, arguments) == {'route': 'launcher'}
+
 
 def payload(result):
     assert not result.isError, result
@@ -44,6 +124,13 @@ def test_real_stdio(tmp_path):
                 assert schema_enums(resume_tool.inputSchema['properties']['detail'])=={'brief','full'}
                 result=await session.call_tool('list_projects',{})
                 assert not result.isError and 'PRJ-0001' in str(result)
+                binding=payload(await session.call_tool('verify_desktop_binding',{}))
+                assert binding['ok'] and binding['result']['workspace']==str(w.root)
+                for operation in ('record_host_binding', 'write_work_file', 'read_result_page'):
+                    invalid_page=payload(await session.call_tool('read_result_page',{
+                        'read_operation':operation,'arguments':{}}))
+                    assert invalid_page['error']=={
+                        'code':'INVALID_ARGUMENT','message':'read_operation must be a supported read operation'}
                 noted=await session.call_tool('save_memory_note',{'project_id':'PRJ-0001','name':'report-style','description':'用户偏好要点式汇报','type':'user','content':'# 汇报偏好\n\n先给结论。'})
                 assert payload(noted)['ok']
                 notes=payload(await session.call_tool('list_memory_notes',{'project_id':'PRJ-0001'}))
@@ -55,8 +142,7 @@ def test_real_stdio(tmp_path):
                 assert not result.isError and 'Verify' in str(result)
                 before_graph=payload(await session.call_tool('get_orchestration',{'jid':'JOB-0001'}))
                 assert before_graph['result']==dict(job_id='JOB-0001',revision=1,orchestration=None)
-                # Real host failure: nested scope omitted only topic_ids. The
-                # MCP adapter restores it without altering the other bounds.
+                # A client can omit topic_ids from the structured MCP scope.
                 searched=await session.call_tool('search_sources',{'query':'采购周期',
                     'scope':{'project_ids':['PRJ-0001'],'include_company':False,
                              'include_professional':False}})

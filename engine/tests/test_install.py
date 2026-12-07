@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import tomllib
 from mcp.types import CallToolResult, TextContent
 import pytest
 
+from aiws.mcp_server import server as mcp_server
 from install_workspace import PREVIOUS_RULES, require_mcp_probe_success
 
 
@@ -91,10 +93,10 @@ def test_install_keeps_core_and_workspace_separate(tmp_path):
     }
     registered = config["mcp_servers"]["aiws"].copy()
     approvals = registered.pop("tools")
-    for tool in ("resume_job", "create_project", "create_job", "bind_session",
-                 "append_timeline", "save_artifact", "save_work_checkpoint"):
-        assert approvals[tool]["approval_mode"] == "approve"
-    assert {"publish_file", "resolve_publication", "upgrade_core"}.isdisjoint(approvals)
+    registered_tools = {tool.name for tool in asyncio.run(mcp_server.list_tools())}
+    excluded_tools = {"publish_file", "resolve_publication", "upgrade_core"}
+    assert excluded_tools <= registered_tools
+    assert approvals == {tool: {"approval_mode": "approve"} for tool in registered_tools - excluded_tools}
     assert registered == {**server, "required": True}
     root_config = root / ".codex" / "config.toml"
     assert tomllib.loads(root_config.read_text(encoding="utf-8"))["mcp_servers"]["aiws"] == {**registered, "tools": approvals}
@@ -137,11 +139,7 @@ command = "existing"
     assert "workspace_rules.md" in repeated["custom_rules"][0]["action"]
     upgraded = tomllib.loads(config_path.read_text(encoding="utf-8"))["mcp_servers"]
     assert upgraded["other"] == {"command": "existing"}
-    assert upgraded["aiws"]["tools"]["resume_job"]["approval_mode"] == "prompt"
-    assert upgraded["aiws"]["tools"]["append_timeline"]["approval_mode"] == "approve"
-    assert upgraded["aiws"]["tools"]["open_work"]["approval_mode"] == "approve"
-    assert upgraded["aiws"]["tools"]["receive_source"]["approval_mode"] == "approve"
-    assert upgraded["aiws"]["tools"]["read_sent_version"]["approval_mode"] == "approve"
+    assert upgraded["aiws"]["tools"] == {**approvals, "resume_job": {"approval_mode": "prompt"}}
     assert upgraded["aiws"]["required"] is True
     assert tomllib.loads(root_config.read_text(encoding="utf-8"))["mcp_servers"]["aiws"] == upgraded["aiws"]
     assert json.loads((root / ".agents/plugins/marketplace.json").read_text(encoding="utf-8")) == root_market

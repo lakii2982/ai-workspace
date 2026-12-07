@@ -22,15 +22,19 @@ CLIENTS = ('codex', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
 BUNDLES = {'com.openai.codex': 'codex', 'com.anthropic.claudefordesktop': 'claude-desktop',
            'com.tencent.workbuddy.mac': 'workbuddy', 'com.deepseek.dsh': 'dsh'}
 ROUTINE = (
-    'list_projects', 'get_project', 'create_project', 'update_project',
+    'list_projects', 'get_project', 'create_project', 'update_project', 'initialize_project_git',
     'get_project_overview', 'list_jobs', 'resolve_job', 'create_job', 'resume_job',
     'claim_job', 'renew_claim', 'release_job', 'bind_session', 'resume_session',
-    'prepare_work_context', 'open_work', 'search_sources', 'read_source', 'read_project_file',
+    'prepare_work_context', 'open_work', 'search_sources', 'read_source', 'read_result_page', 'read_project_file',
     'compare_project_file', 'list_project_memory', 'read_project_memory',
-    'mark_context_read', 'append_timeline', 'checkpoint_job', 'save_work_checkpoint',
-    'write_work_file', 'save_artifact', 'receive_source', 'checkout_draft', 'commit_draft',
-    'request_publication', 'list_decisions', 'record_sent', 'list_sent', 'read_sent_version', 'list_scenarios', 'read_scenario',
-    'apply_scenario',
+    'list_memory_notes', 'read_memory_note', 'save_memory_note', 'delete_memory_note',
+    'mark_context_read', 'append_timeline', 'checkpoint_job', 'save_work_checkpoint', 'record_task_feedback',
+    'get_orchestration', 'save_orchestration', 'prepare_handoff', 'read_handoff', 'accept_handoff', 'acknowledge_handoff',
+    'write_work_file', 'move_work_file', 'delete_work_file', 'save_artifact', 'recover_artifacts',
+    'receive_source', 'checkout_draft', 'commit_draft',
+    'request_publication', 'list_decisions', 'record_sent', 'list_sent', 'read_sent_version',
+    'list_scenarios', 'read_scenario', 'save_scenario', 'apply_scenario',
+    'verify_desktop_binding', 'report_issue',
 )
 
 
