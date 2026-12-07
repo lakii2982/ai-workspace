@@ -13,6 +13,7 @@ from mcp.server.fastmcp import FastMCP, Context
 from mcp.types import ToolAnnotations
 
 from .platform_runtime import workspace_release_key
+from .service import READ_OPERATIONS
 
 server=FastMCP('AI WorkSpace', instructions=(
     'On the first project request, call open_work before reading or writing business files. Pass the project name or job when the user states it; ask for the project once when unresolved. Continue the original request in this chat. Edit Office files with checkout_draft and '
@@ -50,15 +51,14 @@ class ContextPatch(TypedDict, total=False):
     base_commit: str | None
     checkpoint_commit: str
     checkpoint_ref: str
-READ_OPERATIONS = {
-    'list_projects', 'get_project', 'get_project_overview', 'get_orchestration', 'list_jobs', 'list_jobs_full',
-    'resolve_job', 'list_project_memory', 'read_project_memory', 'read_scenario',
-    'list_scenarios', 'list_decisions', 'read_project_file', 'compare_project_file',
-    'search_sources', 'read_source', 'doctor', 'verify_desktop_binding',
-}
-OPERATION_TIMEOUTS = {'backup': 600, 'restore': 600, 'upgrade_core': 900}
 READ_TIMEOUT = 60
 WRITE_TIMEOUT = 180
+OPERATION_TIMEOUTS = {
+    'backup': 600, 'restore': 600, 'upgrade_core': 900,
+    'verify_desktop_binding': READ_TIMEOUT,
+    'resume_job': WRITE_TIMEOUT, 'resume_session': WRITE_TIMEOUT,
+    'prepare_work_context': WRITE_TIMEOUT, 'read_result_page': WRITE_TIMEOUT,
+}
 WARM_OPERATIONS = frozenset({
     'list_projects', 'resolve_job', 'get_orchestration', 'save_orchestration',
 })
@@ -270,9 +270,29 @@ def create_job(title:str,goal:str,scope:dict,acceptance:list[str]|None=None,agen
     """Create persistent work, with explicit authorized scope."""
     return invoke('create_job',dict(title=title,goal=goal,scope=scope,acceptance=acceptance,agent=agent,request_id=request_id))
 @server.tool()
-def resume_job(jid:str,detail:str='brief')->dict:
-    """Read authoritative checkpoint and verify saved artifacts."""
-    return invoke('resume_job',dict(jid=jid,detail=detail))
+def resume_job(jid:str,detail:Literal['brief','full']='brief',section:str|None=None,cursor:str|None=None,
+               project_id:str|None=None)->dict:
+    """Read the authoritative checkpoint. Use detail=full for a complete resume, or select
+    work_context, memory, reading_queue, artifacts, or integrity and follow its next cursor.
+    For tasks spanning multiple projects, use the selected project_id for project context.
+    """
+    args=dict(jid=jid,detail=detail)
+    args.update({key:value for key,value in dict(section=section,cursor=cursor,project_id=project_id).items()
+                 if value is not None})
+    return invoke('resume_job',args)
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+def read_result_page(read_operation:str,arguments:dict,cursor:str|None=None)->dict:
+    """Follow a read_result_page action to retrieve an exact result in path and value items.
+    Use the returned continuation action to get the next page.
+    """
+    args=dict(read_operation=read_operation,arguments=arguments)
+    if cursor is not None:
+        args['cursor']=cursor
+    return invoke('read_result_page',args)
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
 def get_orchestration(jid:str)->dict:
     """Read the task revision and NEXT WorkGraph. Older tasks return orchestration=null."""
@@ -320,8 +340,13 @@ def receive_source(jid:str,project_id:str,name:str,content:str|None=None,content
 def main():server.run(transport='stdio')
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-def list_jobs(project_id:str|None=None,query:str='',status:str|None='active',limit:int=20,offset:int=0)->dict:
-    """Find tasks using bounded summaries. Multiple matches require disambiguation."""
+def list_jobs(project_id:str|None=None,query:str='',
+              status:Literal['new','in_progress','review','blocked','completed','cancelled','active','all']|None='active',
+              limit:int=20,offset:int=0)->dict:
+    """Find tasks using bounded summaries. status selects one workflow state;
+    'active' (default) means not completed/cancelled, while 'all' or null applies
+    no status filter. Unknown values return INVALID_ARGUMENT. Multiple matches
+    require disambiguation."""
     return invoke('list_jobs',dict(project_id=project_id,query=query,status=status,limit=limit,offset=offset))
 
 @server.tool()
@@ -488,9 +513,13 @@ def resolve_publication(jid:str,project_id:str,decision_id:str,approve:bool,sour
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-def list_decisions(project_id:str,jid:str|None=None,state:str|None=None,limit:int=20,offset:int=0)->dict:
-    """Find pending or resolved publication decisions."""
-    return invoke("list_decisions", locals())
+def list_decisions(project_id:str,jid:str|None=None,state:str|None=None,limit:int=20,offset:int=0,
+                   decision_id:str|None=None)->dict:
+    """Find publication decisions or read the complete record for a decision_id."""
+    args=dict(project_id=project_id,jid=jid,state=state,limit=limit,offset=offset)
+    if decision_id is not None:
+        args['decision_id']=decision_id
+    return invoke('list_decisions',args)
 
 
 @server.tool()
@@ -500,9 +529,13 @@ def record_sent(jid:str,project_id:str,name:str,source_hash:str,channel:str='',e
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-def list_sent(project_id:str,jid:str|None=None,name:str|None=None,source_hash:str|None=None,limit:int=20,offset:int=0)->dict:
-    """Find records of versions the user reported as sent, filtered by exact file version when needed."""
-    return invoke("list_sent", locals())
+def list_sent(project_id:str,jid:str|None=None,name:str|None=None,source_hash:str|None=None,
+              limit:int=20,offset:int=0,sent_id:str|None=None)->dict:
+    """Find records of versions the user reported as sent, or read one by sent_id."""
+    args=dict(project_id=project_id,jid=jid,name=name,source_hash=source_hash,limit=limit,offset=offset)
+    if sent_id is not None:
+        args['sent_id']=sent_id
+    return invoke('list_sent',args)
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))

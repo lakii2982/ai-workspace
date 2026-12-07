@@ -6,7 +6,7 @@ from aiws.core import Error, digest
 from aiws.service import Service
 
 
-def test_office_handoff_publication_and_scenario(tmp_path):
+def test_office_handoff_publication_and_scenario(tmp_path, monkeypatch):
     service = Service(tmp_path)
     call = service.call
     call('init', {})
@@ -86,7 +86,10 @@ def test_office_handoff_publication_and_scenario(tmp_path):
     assert call('resolve_publication',approve)['version']['path']==versions[1]['version']['path']
     retrospective=call('record_sent',dict(**args,name=request['target_name'],source_hash=saved['hash'],channel='当时的邮件'))
     assert retrospective['source_hash']==saved['hash']
-    assert call('read_sent_version', dict(project_id=pid, sent_id=sent['sent_id']))['content_hex']
+    with monkeypatch.context() as budget:
+        budget.setenv('AIWS_RESULT_BUDGET', str(256 * 1024))
+        archived = call('read_sent_version', dict(project_id=pid, sent_id=sent['sent_id']))
+    assert bytes.fromhex(archived['content_hex']) == (tmp_path / versions[1]['version']['path']).read_bytes()
 
     scenario_args = dict(jid=jid, title='按客户询价', instructions='从当前任务取得客户名与产品清单。', reason='保存本次做法')
     scenario = call('save_scenario', scenario_args)

@@ -52,7 +52,7 @@ def test_invalid_work_checkpoint_can_retry_same_revision_after_file_edit(checkpo
     draft.write_bytes(b'first attempt')
 
     with pytest.raises(Error, match='Invalid transition') as error:
-        service.call('save_work_checkpoint', dict(jid=jid, revision=revision, patch={'status': 'review'}))
+        service.call('save_work_checkpoint', dict(jid=jid, revision=revision, patch={'status': 'completed'}))
 
     assert error.value.code == 'INVALID_STATE'
     failed_ref = subprocess.run(['git', '-C', str(store.root), 'rev-parse', '--verify', ref],
@@ -81,7 +81,7 @@ def test_work_checkpoint_preserves_preexisting_and_committed_refs(checkpoint_pro
     draft.write_bytes(b'second version')
     existing = store.snapshot(checkpoint_id=f'{jid}-{revision + 2}')
     with pytest.raises(Error, match='Invalid transition') as error:
-        service.call('save_work_checkpoint', dict(jid=jid, revision=first['revision'], patch={'status': 'completed'}))
+        service.call('save_work_checkpoint', dict(jid=jid, revision=first['revision'], patch={'status': 'new'}))
 
     assert error.value.code == 'INVALID_STATE'
     assert checkpoint_refs(store)[existing['ref']] == existing['commit']

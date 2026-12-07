@@ -14,6 +14,19 @@ from .feishu import Feishu
 
 PROJECT_STATUS={'new':'待启动','active':'进行中','paused':'暂停','completed':'已完成','archived':'已归档'}
 JOB_STATUS={'new':'待处理','in_progress':'进行中','blocked':'等待','review':'待验收','completed':'已完成','cancelled':'已取消'}
+# The single list_jobs status contract, shared by local and remote reads.
+QUERY_STATUSES=('new','in_progress','review','blocked','completed','cancelled','active','all')
+
+def normalize_query_status(status):
+    """Normalize a list_jobs status before either storage backend sees it.
+
+    None and 'all' mean no status condition; 'active' keeps open work only.
+    Unknown values fail identically in local and remote mode.
+    """
+    if status is None or status=='all':return None
+    if status not in QUERY_STATUSES:
+        raise Error('INVALID_ARGUMENT','Unknown status; use one of: '+', '.join(QUERY_STATUSES))
+    return status
 READ_RETRY_DELAYS=(.3,.7,1.5)
 WRITE_VISIBILITY_DELAYS=(0,.5,1,2,4)
 
@@ -141,6 +154,7 @@ class RemoteStore:
         raise Error('REMOTE_UNCERTAIN','Write acknowledged but not yet visible; reconcile before continuing')
 
     def query(self,project_id=None,query='',status='active',limit=20,offset=0):
+        status=normalize_query_status(status)
         conditions=[]
         if project_id:
             p=self.read_row('projects',project_id,retries=3)
@@ -148,9 +162,7 @@ class RemoteStore:
             conditions.append(['所属项目ID','intersects',[{'id':p['record_id']}]])
         if query:conditions.append(['任务ID','==',query] if query.startswith('JOB-') else ['标题','intersects',query])
         if status=='active':conditions.append(['状态','disjoint',['已完成','已取消']])
-        elif status:
-            if status not in JOB_STATUS:raise Error('INVALID_ARGUMENT','Unknown status')
-            conditions.append(['状态','intersects',[JOB_STATUS[status]]])
+        elif status:conditions.append(['状态','intersects',[JOB_STATUS[status]]])
         page=self.transport.rows('jobs',conditions=conditions,limit=limit,offset=offset,projection=['任务ID','标题','状态','版本号','更新时间'])
         reverse={v:k for k,v in JOB_STATUS.items()}
         return {'items':[dict(job_id=r['任务ID'],title=(r.get('标题') or '')[:160],status=reverse.get((r.get('状态') or [''])[0],'unknown'),revision=r.get('版本号'),updated_at=r.get('更新时间')) for r in page['items']], 'has_more':page['has_more'],'next_offset':offset+limit if page['has_more'] else None}

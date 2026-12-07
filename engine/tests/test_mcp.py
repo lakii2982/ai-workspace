@@ -10,6 +10,20 @@ def payload(result):
     assert not result.isError, result
     return result.structuredContent or json.loads(result.content[0].text)
 
+
+def schema_enums(node):
+    """Collect every enum literal from a JSON Schema fragment."""
+    found = set()
+    if isinstance(node, dict):
+        if isinstance(node.get('enum'), list):
+            found.update(node['enum'])
+        for value in node.values():
+            found |= schema_enums(value)
+    elif isinstance(node, list):
+        for value in node:
+            found |= schema_enums(value)
+    return found
+
 def test_real_stdio(tmp_path):
     w=Workspace(tmp_path);w.init();p=w.project_create('MCP')
     w.path(p['path']+'/资料/source.txt').write_text('MCP采购周期30天')
@@ -22,6 +36,12 @@ def test_real_stdio(tmp_path):
                 search_tool=next(tool for tool in tools.tools if tool.name=='search_sources')
                 assert {'scope','project_id'} <= set(search_tool.inputSchema['properties'])
                 assert 'project_ids' not in search_tool.inputSchema['properties']
+                # Status is an enum in the advertised schema, not a bare string.
+                list_tool=next(tool for tool in tools.tools if tool.name=='list_jobs')
+                assert schema_enums(list_tool.inputSchema['properties']['status'])=={
+                    'new','in_progress','review','blocked','completed','cancelled','active','all'}
+                resume_tool=next(tool for tool in tools.tools if tool.name=='resume_job')
+                assert schema_enums(resume_tool.inputSchema['properties']['detail'])=={'brief','full'}
                 result=await session.call_tool('list_projects',{})
                 assert not result.isError and 'PRJ-0001' in str(result)
                 noted=await session.call_tool('save_memory_note',{'project_id':'PRJ-0001','name':'report-style','description':'用户偏好要点式汇报','type':'user','content':'# 汇报偏好\n\n先给结论。'})
