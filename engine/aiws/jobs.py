@@ -515,7 +515,8 @@ class Jobs:
         return result
 
     def query(self,project_id=None,query='',status='active',limit=20,offset=0):
-        from .remote_store import enabled, RemoteStore
+        from .remote_store import enabled, RemoteStore, normalize_query_status
+        status=normalize_query_status(status)
         if enabled(self.w):return RemoteStore(self.w).query(project_id,query,status,limit,offset)
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise Error('INVALID_ARGUMENT','Invalid pagination')
         if project_id is not None and project_id not in {p['project_id'] for p in self.w.projects()}:raise Error('INVALID_SCOPE','Unknown project')

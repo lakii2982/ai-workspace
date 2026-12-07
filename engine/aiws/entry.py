@@ -73,10 +73,40 @@ class Entry:
         # 3) A previously bound task proceeds as prior work.
         if bound_jid is not None:
             return self._open_jid(intent, bound_jid, session_id=session_id, bound_jid=bound_jid)
-        # 4) Unknown and unbound: readable candidates only, nothing is chosen or created.
+        # 4) Unknown and unbound: readable candidates only, nothing is chosen or
+        # created. A pure query may name one active task, but the entry still
+        # reports it as a suggestion with an explicit next action; it never
+        # binds the session or writes a checkpoint on the caller's behalf.
         page = self.w.project_query(limit=CANDIDATE_LIMIT)
+        found = (self.jobs.query(query=query, status='active', limit=CANDIDATE_LIMIT)
+                 if query else None)
+        tasks = self._task_rows(found['items']) if found else None
+        if tasks is not None and len(tasks) == 1 and not found['has_more']:
+            task = tasks[0]
+            pid = task['project_ids'][0] if task['project_ids'] else None
+            action = dict(operation='open_work', intent=intent, jid=task['job_id'])
+            if pid is not None:
+                action['project'] = pid
+            return self._choices(
+                intent, 'no_project', projects=page['items'],
+                has_more_projects=page['has_more'], tasks=tasks, has_more_tasks=False,
+                match='task',
+                suggested_task=dict(jid=task['job_id'], project_id=pid,
+                                    title=task['title'], status=task['status']),
+                open_action=action,
+                expand=dict(operation='list_jobs', query=query),
+                session_id=session_id, bound_jid=bound_jid)
+        if tasks:
+            return self._choices(
+                intent, 'no_project', projects=page['items'],
+                has_more_projects=page['has_more'], tasks=tasks,
+                has_more_tasks=found['has_more'] or len(tasks) > 1,
+                match='ambiguous',
+                expand=dict(operation='list_jobs', query=query),
+                session_id=session_id, bound_jid=bound_jid)
         return self._choices(intent, 'no_project', projects=page['items'],
-                             has_more_projects=page['has_more'], tasks=self._task_scan(query),
+                             has_more_projects=page['has_more'], tasks=tasks,
+                             has_more_tasks=False if tasks is not None else None,
                              expand=dict(operation='list_projects', query='', limit=100),
                              session_id=session_id, bound_jid=bound_jid)
 
@@ -192,10 +222,11 @@ class Entry:
         return result
 
     def _choices(self, intent, reason, *, projects=None, tasks=None, closed_tasks=None,
-                 has_more_projects=False, create=None, expand=None, session_id=None,
-                 bound_jid=None, created=None):
+                 has_more_projects=False, has_more_tasks=None, create=None, expand=None,
+                 session_id=None, bound_jid=None, created=None, match=None,
+                 suggested_task=None, open_action=None):
         result = {'status': 'candidates',
-                  'match': 'ambiguous' if reason.startswith('ambiguous') else 'none',
+                  'match': match or ('ambiguous' if reason.startswith('ambiguous') else 'none'),
                   'reason': reason, 'intent': intent,
                   'created': created or {'project': False, 'task': False}}
         if projects is not None:
@@ -203,6 +234,12 @@ class Entry:
             result['has_more_projects'] = has_more_projects
         if tasks:
             result['tasks'] = tasks
+        if has_more_tasks is not None:
+            result['has_more_tasks'] = has_more_tasks
+        if suggested_task is not None:
+            result['suggested_task'] = suggested_task
+        if open_action is not None:
+            result['open'] = open_action
         if closed_tasks:
             result['closed_tasks'] = closed_tasks
         if create:
@@ -221,11 +258,6 @@ class Entry:
         matches = [p for p in self.w.projects()
                    if key in p['name'].casefold() or any(key in x.casefold() for x in p.get('aliases', []))]
         return self._project_rows(sorted(matches, key=lambda p: p['project_id']))
-
-    def _task_scan(self, query):
-        if not query:
-            return None
-        return self._task_rows(self.jobs.query(query=query, limit=CANDIDATE_LIMIT)['items'])
 
     def _closed_tasks(self, pid, query):
         found = self.jobs.query(project_id=pid, query=query, status=None, limit=100)

@@ -38,6 +38,10 @@ def list_files(w, relative):
     return sorted(x.name for x in folder.glob('*')) if folder.is_dir() else []
 
 
+def file_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
 def aliases(service, project, alias):
     current = service.call('get_project', dict(project_id=project['project_id']))
     service.call('update_project', dict(project_id=project['project_id'],
@@ -504,3 +508,53 @@ def test_corrupt_scenario_files_never_break_open_work(tmp_path):
                                       new_task=True, request_id='req-robust'))
     assert opened['status'] == 'opened'
     assert 'scenario_candidates' not in opened
+
+
+def test_pure_query_suggests_unique_active_task_without_writing(tmp_path):
+    w, (p,) = workspace(tmp_path, ['定位项目'])
+    target = Jobs(w).create('采购周报定稿', '汇总', scope(p['project_id']))
+    Jobs(w).create('无关台账', '别的', scope(p['project_id']))
+    job_path = Jobs(w).file(target['job_id'])
+    timeline = w.path(p['path'] + '/记忆/TIMELINE.md')
+    before = (file_digest(job_path), file_digest(timeline))
+    state = snapshot(w)
+    result = Service(tmp_path).call('open_work', dict(intent='继续采购周报', query='周报定稿'))
+    assert result['status'] == 'candidates' and result['reason'] == 'no_project'
+    assert result['match'] == 'task'
+    assert result['suggested_task'] == dict(jid=target['job_id'], project_id=p['project_id'],
+                                            title='采购周报定稿', status='new')
+    # The next action is executable without re-deriving the task or project.
+    assert result['open'] == dict(operation='open_work', intent='继续采购周报',
+                                  jid=target['job_id'], project=p['project_id'])
+    assert [x['job_id'] for x in result['tasks']] == [target['job_id']]
+    assert result['has_more_tasks'] is False
+    assert 'session_binding' not in result  # no session was supplied, none is invented
+    # Zero writes: the job record and the project timeline are byte-identical.
+    assert (file_digest(job_path), file_digest(timeline)) == before
+    assert snapshot(w) == state
+
+
+def test_pure_query_multiple_tasks_reports_has_more_tasks(tmp_path):
+    w, (p,) = workspace(tmp_path, ['多任务项目'])
+    first = Jobs(w).create('周报 A', '目标A', scope(p['project_id']))
+    second = Jobs(w).create('周报 B', '目标B', scope(p['project_id']))
+    state = snapshot(w)
+    result = Service(tmp_path).call('open_work', dict(intent='写周报', query='周报'))
+    assert result['status'] == 'candidates' and result['reason'] == 'no_project'
+    assert result['match'] == 'ambiguous'
+    assert {x['job_id'] for x in result['tasks']} == {first['job_id'], second['job_id']}
+    assert result['has_more_tasks'] is True
+    assert result['expand'] == dict(operation='list_jobs', query='周报')
+    assert 'suggested_task' not in result and 'open' not in result
+    assert snapshot(w) == state
+
+
+def test_pure_query_zero_hits_keeps_project_candidates(tmp_path):
+    w, (p,) = workspace(tmp_path, ['周报项目'])
+    Jobs(w).create('无关台账', '别的', scope(p['project_id']))
+    result = Service(tmp_path).call('open_work', dict(intent='写周报', query='不存在的任务'))
+    assert result['status'] == 'candidates' and result['reason'] == 'no_project'
+    assert result['match'] == 'none'
+    assert [x['project_id'] for x in result['projects']] == [p['project_id']]
+    assert result['has_more_tasks'] is False
+    assert 'suggested_task' not in result and 'open' not in result
