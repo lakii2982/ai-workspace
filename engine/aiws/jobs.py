@@ -247,30 +247,86 @@ class Jobs:
         view['recover']='aiws job resume --params '+json.dumps({'jid':j['job_id']})
         text='# Task handoff\n\nDerived; use resume for current authority.\n\n'+json.dumps(view,ensure_ascii=False,indent=2)+'\n'
         atomic(self.file(j['job_id']).parent/'HANDOFF.md',text.encode())
+    def _job_for_create_request(self, jid, remote):
+        from .remote_store import RemoteStore
+
+        try:
+            return self.get(jid)
+        except Error as exc:
+            if exc.code == 'NOT_FOUND':
+                return None
+            # The remote store also uses this error for a row without canonical data.
+            if remote and exc.code == 'REMOTE_NOT_READY' and RemoteStore(self.w).read_row('jobs', jid) is None:
+                return None
+            raise
+
+    def _matches_create_payload(self, job, jid, request_key, payload):
+        if job['job_id'] != jid or job['scope'] != payload['scope']:
+            return False
+        # Older jobs lack an owner key and can only be identified by payload.
+        if job.get('create_request_key', request_key) != request_key:
+            return False
+        original = job
+        if job['revision'] > 1:
+            # Checkpoint edits can change the creation fields. Use revision 1
+            # only after confirming that a committed job still owns this ID.
+            initial = self.file(jid).parent / 'checkpoints' / '00000001.json'
+            if initial.is_file():
+                original = load(initial)
+        return (original.get('job_id') == jid
+                and original.get('directory_name') == job.get('directory_name')
+                and all(original.get(key) == payload[key] for key in ('title', 'goal', 'scope', 'acceptance'))
+                and original.get('last_agent') == payload['agent'])
+
     def create(self,title,goal,scope,acceptance=None,agent='codex',request_id=None):
         self.w.scope(scope)
         from .remote_store import enabled
-        if enabled(self.w) and (not scope['project_ids'] or not request_id):raise Error('INVALID_ARGUMENT','Project scope and stable request_id required')
+        remote = enabled(self.w)
+        if remote and (not scope['project_ids'] or not request_id):raise Error('INVALID_ARGUMENT','Project scope and stable request_id required')
         with self.w.lock('jobs-create'):
             request_file=None
+            request_key = None
+            missing_jid = None
+            occupied_jid = None
             if request_id is not None:
                 if not isinstance(request_id,str) or not request_id:raise Error('INVALID_ARGUMENT','Invalid request ID')
                 payload=dict(title=title,goal=goal,scope=scope,acceptance=acceptance or [],agent=agent)
-                request_file=self.w.path('.workspace/create-requests/'+hashlib.sha256(request_id.encode()).hexdigest()+'.json')
+                request_key = hashlib.sha256(request_id.encode()).hexdigest()
+                request_file = self.w.path(f'.workspace/create-requests/{request_key}.json')
                 if request_file.exists():
                     prior=load(request_file)
                     if prior['payload']!=payload:raise Error('CONFLICT','Request ID reused')
-                    return self.get(prior['jid'])
-            ids=[int(p.name[4:]) for p in self.w.path('.workspace/jobs').glob('JOB-*') if p.is_dir() and p.name[4:].isdigit()]
-            jid='JOB-'+str(max(ids+[0])+1).zfill(4)
-            if request_file:put_json(request_file,dict(schema_version=1,payload=payload,jid=jid))
+                    previous_jid = prior['jid']
+                    job = self._job_for_create_request(previous_jid, remote)
+                    if job is None:
+                        missing_jid = previous_jid
+                    elif self._matches_create_payload(job, previous_jid, request_key, payload):
+                        return {**job, 'replayed': True}
+                    else:
+                        occupied_jid = previous_jid
+            ids = {p.name: int(p.name[4:]) for p in self.w.path('.workspace/jobs').glob('JOB-*')
+                   if p.is_dir() and p.name[4:].isdigit()}
+            if occupied_jid is not None:
+                # The authoritative job can exist before its local mirror.
+                ids[occupied_jid] = int(occupied_jid[4:])
+            if missing_jid in ids and not self.file(missing_jid).exists():
+                # A snapshot without job.json has not claimed the next ID.
+                highest_other = max((number for name, number in ids.items() if name != missing_jid), default=0)
+                if missing_jid == f'JOB-{highest_other + 1:04d}':
+                    del ids[missing_jid]
+            jid = f'JOB-{max(ids.values(), default=0) + 1:04d}'
             j=dict(schema_version=1,job_id=jid,title=title,goal=goal,acceptance=acceptance or [],status='new',scope=scope,revision=1,last_agent=agent,completed=[],next_steps=[],open_issues=[],decisions=[],artifacts=[],sources=[],updated_at=now())
+            j['create_request_key'] = request_key
             label=''.join(c if c not in '/\\\n\r' else '_' for c in title)[:60]
             j['directory_name']=jid+'_'+directory_label(label)
             # A remote row can become visible before persist() finishes the
             # local mirror. Guard the allocation's new task through that point.
             with self.w.lock('service-job:'+jid):
-                return self.persist(j)
+                job = self.persist(j)
+                if request_file is not None:
+                    put_json(request_file, dict(schema_version=1, payload=payload, jid=jid))
+                    return {**job, 'replayed': False}
+            return job
     def unpromoted(self,j):
         """工作稿有文件但成果目录为空的分组；完成前必须移交成果或降级为过程材料。"""
         pending=[]
