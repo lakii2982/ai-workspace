@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -69,35 +70,73 @@ def launcher_entry(launcher, workspace):
     return {'command': command, 'args': [*args, '--mcp'], 'env': {'AIWS_WORKSPACE': str(workspace)}}
 
 
-def path_guard(path):
-    for parent in (path, *path.parents):
-        if parent != Path('/tmp') and is_path_alias(parent):
-            raise ValueError(f'Choose a regular configuration path: {path}')
+def _trusted_roots(workspace=None, trusted_roots=()):
+    """Locations that may receive AIWS configuration, after resolving aliases."""
+    roots = [Path.home(), Path(tempfile.gettempdir())]
+    if not WINDOWS:
+        roots.append(Path('/tmp'))
+    if workspace is not None:
+        roots.append(Path(workspace))
+    roots.extend(Path(root) for root in trusted_roots)
+    resolved = []
+    for root in roots:
+        try:
+            root = root.expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if root not in resolved:
+            resolved.append(root)
+    return tuple(resolved)
 
 
-def save(path, data):
-    path_guard(path)
+def _trusted_root(resolved, workspace=None, trusted_roots=()):
+    """True when a resolved path stays inside a trusted root."""
+    resolved = Path(resolved)
+    return any(resolved == root or root in resolved.parents
+               for root in _trusted_roots(workspace, trusted_roots))
+
+
+def path_guard(path, workspace=None, trusted_roots=()):
+    """Refuse paths that resolve outside user-owned or AIWS-owned roots.
+
+    Judgment follows symlinks first: macOS exposes /var, /etc and /tmp as
+    aliases into /private, and dotfiles managers alias ~/.codex elsewhere.
+    Only the resolved location is trusted, so an alias escaping to /etc, /usr
+    or another untrusted directory is rejected. The target file itself must
+    not be an alias, so a single file cannot be written through.
+    """
+    path = Path(path)
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        raise ValueError(f'Choose a regular configuration path: {path}') from None
+    if not _trusted_root(resolved, workspace, trusted_roots) or is_path_alias(path):
+        raise ValueError(f'Choose a regular configuration path: {path}')
+
+
+def save(path, data, workspace=None, trusted_roots=()):
+    path_guard(path, workspace, trusted_roots)
     if not path.exists() or path.read_bytes() != data:
         atomic(path, data)
 
 
-def config_json(path, entry):
-    path_guard(path)
+def config_json(path, entry, workspace=None, trusted_roots=()):
+    path_guard(path, workspace, trusted_roots)
     config = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     servers = config.setdefault('mcpServers', {})
     existing = servers.get('aiws', {})
     if any(k in existing and existing[k] != value for k, value in entry.items()):
         raise ValueError(f'AIWS already bound to another configuration: {path}')
     servers['aiws'] = {**existing, **entry}
-    save(path, encoded(config))
+    save(path, encoded(config), workspace, trusted_roots)
 
 
 def encoded(value):
     return (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode()
 
 
-def codex_config(path, entry, legacy=False, tool_defaults=None):
-    path_guard(path)
+def codex_config(path, entry, legacy=False, tool_defaults=None, workspace=None, trusted_roots=()):
+    path_guard(path, workspace, trusted_roots)
     original = path.read_text(encoding='utf-8') if path.exists() else ''
     config = tomllib.loads(original).get('mcp_servers', {})
     existing = config.get('aiws')
@@ -130,7 +169,7 @@ def codex_config(path, entry, legacy=False, tool_defaults=None):
     config = tomllib.loads(result)['mcp_servers']['aiws']
     if config.get('required') is not True:
         raise ValueError(f'Unable to set required = true in [mcp_servers.aiws]: {path}')
-    save(path, result.encode())
+    save(path, result.encode(), workspace, trusted_roots)
     return config
 
 
@@ -149,17 +188,17 @@ def office_skills(source):
             for name in ('docx', 'xlsx')}
 
 
-def archive(path, files):
+def archive(path, files, workspace=None):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as bundle:
         for name, content in files.items():
             item = zipfile.ZipInfo(name)
             item.external_attr = (0o100755 if name == 'server/launch' else 0o100644) << 16
             bundle.writestr(item, content)
-    save(path, buffer.getvalue())
+    save(path, buffer.getvalue(), workspace)
 
 
-def claude_bundle(path, entry):
+def claude_bundle(path, entry, workspace=None):
     manifest = dict(manifest_version='0.3', name='aiws', version='0.1.0', description='本地工作空间',
                     author={'name': 'AI WorkSpace'})
     if WINDOWS:
@@ -176,7 +215,7 @@ def claude_bundle(path, entry):
         script = ('#!/bin/sh\nexport AIWS_WORKSPACE=' + shlex.quote(entry['env']['AIWS_WORKSPACE'])
                   + '\nexec ' + shell_command([entry['command'], *entry['args']]) + '\n')
         files = {main: script}
-    archive(path, {'manifest.json': encoded(manifest), **files})
+    archive(path, {'manifest.json': encoded(manifest), **files}, workspace)
 
 
 def install_dsh(executable, directory):
@@ -205,11 +244,12 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         # The plugin supplies instructions; there is only one MCP registration.
         plugin = workspace / 'plugins' / 'aiws'
         save(plugin / '.codex-plugin/plugin.json', encoded(dict(name='aiws', version='0.1.3',
-             description='在本地工作空间接续任务、管理资料和成果', skills='./skills/')))
-        save(plugin / 'skills/aiws/SKILL.md', skill.encode())
+             description='在本地工作空间接续任务、管理资料和成果', skills='./skills/')), workspace)
+        save(plugin / 'skills/aiws/SKILL.md', skill.encode(), workspace)
         for name, text in office.items():
-            save(plugin / 'skills' / name / 'SKILL.md', text.encode())
+            save(plugin / 'skills' / name / 'SKILL.md', text.encode(), workspace)
         catalog = workspace / '.agents/plugins/marketplace.json'
+        path_guard(catalog, workspace)
         market = json.loads(catalog.read_text(encoding='utf-8')) if catalog.exists() else {'name': 'workspace', 'plugins': []}
         source = {'source': 'local', 'path': './plugins/aiws'}
         existing = next((p for p in market['plugins'] if p['name'] == 'aiws'), None)
@@ -218,10 +258,11 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         if not existing:
             market['plugins'].append({'name': 'aiws', 'source': source, 'category': 'Productivity',
                                       'policy': {'installation': 'AVAILABLE', 'authentication': 'ON_INSTALL'}})
-            save(catalog, encoded(market))
+            save(catalog, encoded(market), workspace)
         root = workspace.parent
         if workspace == launcher.parent.parent / 'Workspace':
             root_catalog = root / '.agents/plugins/marketplace.json'
+            path_guard(root_catalog, workspace, (root,))
             root_market = (json.loads(root_catalog.read_text(encoding='utf-8')) if root_catalog.exists()
                            else {'name': 'workspace-root', 'plugins': []})
             root_source = {'source': 'local', 'path': './Workspace/plugins/aiws'}
@@ -232,19 +273,19 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
                 root_market['plugins'].append({'name': 'aiws', 'source': root_source,
                                                 'category': 'Productivity',
                                                 'policy': {'installation': 'AVAILABLE', 'authentication': 'ON_INSTALL'}})
-                save(root_catalog, encoded(root_market))
+                save(root_catalog, encoded(root_market), workspace, (root,))
         result.update(marketplace=str(catalog),
                       action='信任实际打开的目录，新建 Codex 会话并运行 verify_desktop_binding 核对数据目录')
     elif client == 'workbuddy':
         path = Path.home() / '.workbuddy/mcp.json'
         package = directory / 'aiws-mcp.json'
-        save(package, encoded({'mcpServers': {'aiws': {'type': 'stdio', **entry}}}))
-        config_json(path, {'type': 'stdio', **entry})
+        save(package, encoded({'mcpServers': {'aiws': {'type': 'stdio', **entry}}}), workspace)
+        config_json(path, {'type': 'stdio', **entry}, workspace)
         result.update(config=str(path), package=str(package),
                       action='在 WorkBuddy 自定义连接器中确认 AIWS')
     elif client == 'claude-desktop':
         path = directory / 'AIWS.mcpb'
-        claude_bundle(path, entry)
+        claude_bundle(path, entry, workspace)
         result.update(package=str(path), action='在 Claude Desktop 打开扩展并确认安装')
         if activate and sys.platform == 'darwin':
             subprocess.run(['open', '-b', 'com.anthropic.claudefordesktop', str(path)], check=True)
@@ -260,7 +301,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         shell = 'PowerShell 执行前缀' if WINDOWS else '本机执行前缀'
         files = {'aiws/SKILL.md': skill + '\n' + shell + '：' + command + '\n使用 call 操作名 --params 参数。\n'}
         files.update({name + '/SKILL.md': text for name, text in office.items()})
-        archive(path, files)
+        archive(path, files, workspace)
         result.update(package=str(path), action='豆包工作 → 技能 → 上传技能，选择本 ZIP')
         if activate and sys.platform == 'darwin':
             subprocess.run(['open', '-R', str(path)], check=True)
@@ -269,12 +310,12 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         catalog = asyncio.run(server.list_tools())
         save(directory / 'package.json', encoded({'name': '@local/aiws-desktop', 'private': True,
              'version': '0.1.0', 'type': 'module', 'main': './index.mjs',
-             'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}))
-        save(directory / 'index.mjs', (Path(__file__).parent / 'adapters/dsh.mjs').read_bytes())
-        save(directory / 'cordis.patch.yml', b'- insert:\n    - id: aiws-desktop\n      name: "@local/aiws-desktop"\n')
+             'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}), workspace)
+        save(directory / 'index.mjs', (Path(__file__).parent / 'adapters/dsh.mjs').read_bytes(), workspace)
+        save(directory / 'cordis.patch.yml', b'- insert:\n    - id: aiws-desktop\n      name: "@local/aiws-desktop"\n', workspace)
         command, *args = launcher_command(launcher)
         save(directory / 'binding.json', encoded(dict(command=command, args=args, workspace=str(workspace),
-             tools=[t.model_dump(mode='json', include={'name','description','inputSchema'}) for t in catalog if t.name not in ('upgrade_core', 'verify_desktop_binding')])))
+             tools=[t.model_dump(mode='json', include={'name','description','inputSchema'}) for t in catalog if t.name not in ('upgrade_core', 'verify_desktop_binding')])), workspace)
         command = ['dsh', 'plugin', '--profile', 'desktop', 'add', 'link:' + str(directory)]
         result.update(package=str(directory), install_command=command)
         if activate:

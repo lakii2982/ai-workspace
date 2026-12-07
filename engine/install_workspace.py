@@ -13,6 +13,7 @@ import tomllib
 from desktop_install import (
     CLIENTS, codex_config, configure, config_json, detect, launcher_command, launcher_entry, office_skills, path_guard, save,
 )
+from aiws.platform_runtime import is_path_alias
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -39,12 +40,8 @@ PREVIOUS_RULES = {
 RULES_FINGERPRINT = "managed_rules_sha256"
 
 
-def is_link(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
-
-
 def check_file(path: Path, content: str) -> None:
-    if is_link(path) or (path.exists() and (
+    if is_path_alias(path) or (path.exists() and (
         not path.is_file() or path.read_text(encoding="utf-8") != content
     )):
         raise ValueError(f"Existing file differs: {path}. Choose a new workspace or resolve the conflict.")
@@ -83,7 +80,7 @@ def remember_rules_digest(state: Path, content: str) -> None:
     if record.get(RULES_FINGERPRINT) == digest:
         return
     record[RULES_FINGERPRINT] = digest
-    save(marker, (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    save(marker, (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), state.parent)
 
 
 def sync_rules(path: Path, content: str, state: Path) -> bool:
@@ -97,7 +94,7 @@ def sync_rules(path: Path, content: str, state: Path) -> bool:
         remember_rules_digest(state, content)
         return False
     if digest in PREVIOUS_RULES or digest == managed_rules_digest(state):
-        save(path, content.encode("utf-8"))
+        save(path, content.encode("utf-8"), state.parent)
         remember_rules_digest(state, content)
         return False
     # Customized rules are kept, but keeping them silently hides new
@@ -138,17 +135,18 @@ def client_config(workspace: Path, launcher: Path, agent: str):
     server = launcher_entry(launcher, workspace)
     if agent == "codex":
         path = workspace / ".codex" / "config.toml"
-        path_guard(path)
+        path_guard(path, workspace)
         old = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {}).get("aiws") if path.exists() else None
         legacy = {key: value for key, value in (old or {}).items()
                   if key not in {"tools", "required"}}
-        config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace))
+        config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace), workspace=workspace)
         directories = [workspace]
         if workspace == launcher.parent.parent / "Workspace":
             root = workspace.parent
             modes = {tool: options["approval_mode"] for tool, options in config.get("tools", {}).items()
                      if "approval_mode" in options}
-            codex_config(root / ".codex" / "config.toml", server, tool_defaults=modes)
+            codex_config(root / ".codex" / "config.toml", server, tool_defaults=modes,
+                         workspace=workspace, trusted_roots=(root,))
             root_rules = root / "AGENTS.md"
             if not root_rules.exists():
                 write_file(root_rules, ROOT_ENTRY_RULES)
@@ -156,10 +154,10 @@ def client_config(workspace: Path, launcher: Path, agent: str):
         return directories
     elif agent == "claude":
         path = workspace / ".mcp.json"
-        path_guard(path)
+        path_guard(path, workspace)
         existing = json.loads(path.read_text(encoding="utf-8-sig")).get("mcpServers", {}).get("aiws") if path.exists() else None
         if not uses_working_legacy_launcher(existing, workspace, type="stdio"):
-            config_json(path, {"type": "stdio", **server})
+            config_json(path, {"type": "stdio", **server}, workspace)
     return None
 
 
@@ -198,7 +196,7 @@ def install(workspace: Path, agent: str) -> None:
     launcher = source / ("aiws.cmd" if sys.platform == "win32" else "aiws")
     state = workspace / ".workspace"
     marker = state / "config.json"
-    initialized = not is_link(state) and not is_link(marker) and marker.is_file()
+    initialized = not is_path_alias(state) and not is_path_alias(marker) and marker.is_file()
     if workspace.exists() and (not workspace.is_dir() or (any(workspace.iterdir()) and not initialized)):
         raise ValueError("Choose a new or empty workspace directory.")
 
@@ -215,7 +213,7 @@ def install(workspace: Path, agent: str) -> None:
     if "claude" in agent.split(","):
         documents.append((workspace / "CLAUDE.md", "@AGENTS.md\n"))
     for path, _ in documents:
-        if is_link(path) or (path.exists() and not path.is_file()):
+        if is_path_alias(path) or (path.exists() and not path.is_file()):
             raise ValueError(f"Refusing to write workspace document: {path}")
 
     clients = agent.split(",")
@@ -234,7 +232,7 @@ def install(workspace: Path, agent: str) -> None:
             write_file(path, content)
     if "claude" in clients:
         for name, text in office_skills(source).items():
-            save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"))
+            save(workspace / ".claude" / "skills" / name / "SKILL.md", text.encode("utf-8"), workspace)
 
     response = subprocess.check_output([*command, "doctor"], encoding="utf-8", env=env)
     health = json.loads(response)

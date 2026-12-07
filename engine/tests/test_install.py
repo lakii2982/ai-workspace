@@ -6,13 +6,15 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 from mcp.types import CallToolResult, TextContent
 import pytest
 
 from aiws.mcp_server import server as mcp_server
-from install_workspace import PREVIOUS_RULES, require_mcp_probe_success
+from desktop_install import configure, path_guard
+from install_workspace import PREVIOUS_RULES, require_mcp_probe_success, save as save_config
 
 
 def make_posix_installation(checkout, core, env):
@@ -177,3 +179,116 @@ def test_mcp_probe_preserves_core_error_details():
     response = CallToolResult(content=[TextContent(type="text", text="Connection closed")], isError=True)
     with pytest.raises(ValueError, match="MCP list_projects failed: Connection closed"):
         require_mcp_probe_success(response)
+
+
+@pytest.fixture
+def guard_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
+def make_test_symlink(link, target, *, target_is_directory=False):
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:
+        # Windows can deny unprivileged symlinks or report an unsupported filesystem.
+        if os.name == "nt" and (
+            isinstance(exc, NotImplementedError) or getattr(exc, "winerror", None) in {1, 50, 1314}
+        ):
+            pytest.skip(f"Windows symlink creation unavailable: {exc}")
+        raise
+
+
+def test_path_guard_allows_symlinked_alias_under_workspace(tmp_path, guard_home):
+    workspace = tmp_path / "workspace"
+    real = workspace / "dotfiles" / "codex"
+    real.mkdir(parents=True)
+    alias = workspace / ".codex"
+    make_test_symlink(alias, real, target_is_directory=True)
+
+    path_guard(alias / "config.toml", workspace=workspace)
+
+
+def test_path_guard_rejects_symlink_escaping_trusted_roots(tmp_path, guard_home):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # A sibling of the workspace may still be trusted via the system temp root.
+    outside = Path(tmp_path.anchor)
+    escape = workspace / "outside-alias"
+    make_test_symlink(escape, outside, target_is_directory=True)
+    assert escape.resolve(strict=True) == outside.resolve(strict=True)
+
+    with pytest.raises(ValueError, match="regular configuration path"):
+        path_guard(escape / "aiws-path-guard.toml", workspace=workspace)
+
+
+def test_path_guard_rejects_symlinked_target_file(guard_home):
+    real = guard_home / "real.toml"
+    real.write_text("existing\n", encoding="utf-8")
+    link = guard_home / ".codex-config.toml"
+    make_test_symlink(link, real)
+
+    with pytest.raises(ValueError, match="regular configuration path"):
+        path_guard(link)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+def test_path_guard_rejects_terminal_junction(guard_home):
+    from _winapi import CreateJunction
+
+    real = guard_home / "dotfiles"
+    real.mkdir()
+    junction = guard_home / ".codex"
+    CreateJunction(str(real), str(junction))
+    assert junction.resolve(strict=True) == real.resolve(strict=True)
+    path_guard(junction / "config.toml")
+
+    with pytest.raises(ValueError, match="regular configuration path"):
+        path_guard(junction)
+
+
+def test_install_workspace_save_writes_through_dotfiles_symlink(tmp_path, guard_home, monkeypatch):
+    system_temp = tmp_path / "system-temp"
+    dotfiles = system_temp / "dotfiles" / "codex"
+    dotfiles.mkdir(parents=True)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(system_temp))
+    make_test_symlink(guard_home / ".codex", dotfiles, target_is_directory=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    save_config(guard_home / ".codex" / "config.toml", b'[mcp_servers.aiws]\n', workspace=workspace)
+
+    assert (dotfiles / "config.toml").read_bytes() == b'[mcp_servers.aiws]\n'
+
+
+@pytest.mark.parametrize("under_workspace", [True, False], ids=["workspace", "install-root"])
+def test_codex_rejects_symlinked_marketplace_before_reading(tmp_path, under_workspace):
+    workspace = tmp_path / "Workspace"
+    launcher = tmp_path / "aiws_core" / ("aiws.cmd" if os.name == "nt" else "aiws")
+    source = Path(__file__).resolve().parents[2]
+    root = workspace if under_workspace else tmp_path
+    catalog = root / ".agents" / "plugins" / "marketplace.json"
+    catalog.parent.mkdir(parents=True)
+    real = root / "catalog.json"
+    real.write_text("invalid JSON\n", encoding="utf-8")
+    make_test_symlink(catalog, real)
+
+    with pytest.raises(ValueError, match="regular configuration path"):
+        configure("codex", workspace, launcher, source=source)
+
+
+def test_path_guard_accepts_plain_and_system_temp_paths(tmp_path):
+    plain = tmp_path / "plain" / "config.toml"
+    plain.parent.mkdir()
+    path_guard(plain)
+    save_config(plain, b"ok\n")
+    assert plain.read_bytes() == b"ok\n"
+
+    # The system temp path passes the /var symlink on macOS, and /tmp is an
+    # alias for /private/tmp; neither prefix is itself a reason to reject.
+    path_guard(Path(tempfile.gettempdir()) / "aiws-path-guard.toml")
+    if os.name != "nt":
+        path_guard(Path("/tmp") / "aiws-path-guard.toml")
