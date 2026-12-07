@@ -42,14 +42,41 @@ def test_move_draft_to_process_clears_deliverable_requirement(tmp_path):
     assert done['status'] == 'completed'
 
 
-def test_move_rejects_when_checkout_is_open(tmp_path):
+@pytest.mark.parametrize('operation', ['move', 'delete'])
+def test_move_or_delete_rejects_when_checkout_is_open(tmp_path, operation):
     w, p, j, s = _job(tmp_path)
     draft = _write(s, j, p)
-    s.call('checkout_draft', dict(jid=j['job_id'], project_id=p['project_id'], name='方案.md'))
+    scope = dict(jid=j['job_id'], project_id=p['project_id'])
+    s.call('checkout_draft', dict(**scope, name='方案.md'))
+    args = (dict(source=draft['path'], target_kind='process') if operation == 'move'
+            else dict(relative=draft['path']))
     with pytest.raises(Error) as error:
-        s.call('move_work_file', dict(jid=j['job_id'], project_id=p['project_id'],
-                                      source=draft['path'], target_kind='process',
-                                      expected_hash=draft['hash']))
+        s.call(f'{operation}_work_file', dict(**scope, **args, expected_hash=draft['hash']))
+    assert error.value.code == 'INVALID_STATE'
+
+
+def test_move_and_delete_allow_draft_after_checkout_is_received(tmp_path):
+    w, p, j, s = _job(tmp_path)
+    scope = dict(jid=j['job_id'], project_id=p['project_id'])
+    checkout = s.call('checkout_draft', dict(**scope, name='方案.md', create=True))
+    w.path(checkout['path']).write_bytes(b'employee attachment')
+    received = s.call('receive_source', dict(**scope, name='方案.md', copy_id=checkout['copy_id']))
+    assert not w.path(checkout['source']).exists()
+
+    draft = _write(s, j, p)
+    moved = s.call('move_work_file', dict(**scope, source=draft['path'], target_kind='process',
+                                         expected_hash=draft['hash']))
+    assert not w.path(draft['path']).exists()
+    assert w.path(moved['to']).read_bytes() == '# 定稿'.encode()
+
+    draft = _write(s, j, p)
+    deleted = s.call('delete_work_file', dict(**scope, relative=draft['path'], expected_hash=draft['hash']))
+    assert deleted['deleted_hash'] == draft['hash']
+    assert not w.path(draft['path']).exists()
+    assert w.path(received['path']).read_bytes() == b'employee attachment'
+
+    with pytest.raises(Error) as error:
+        s.call('commit_draft', dict(jid=j['job_id'], copy_id=checkout['copy_id']))
     assert error.value.code == 'INVALID_STATE'
 
 
