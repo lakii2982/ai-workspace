@@ -1,7 +1,11 @@
+from pathlib import PureWindowsPath
 import subprocess
 import sys
 import pytest
+from aiws import core, retrieval
 from aiws.core import Workspace, Error, load
+from aiws.git_store import GitStore
+from aiws.platform_runtime import resolve_path
 from aiws.service import Service
 
 def test_init_identity_and_external_cli(tmp_path):
@@ -20,6 +24,97 @@ def test_paths(tmp_path):
         with pytest.raises(Error) as error:
             w.path(p)
         assert error.value.code == 'OUT_OF_ROOT'
+
+
+@pytest.fixture
+def windows_paths(monkeypatch):
+    resolved_paths = {}
+
+    class SimulatedWindowsPath(PureWindowsPath):
+        def expanduser(self):
+            return self
+
+        def resolve(self):
+            return resolved_paths.get(self, self)
+
+    monkeypatch.setattr(core, 'Path', SimulatedWindowsPath)
+    monkeypatch.setattr(core, 'is_path_alias', lambda path: False)
+    return SimulatedWindowsPath, resolved_paths
+
+
+@pytest.mark.parametrize('root, extended_root', [
+    (r'C:\workspace', r'\\?\C:\workspace'),
+    (r'\\server\share\workspace', r'\\?\UNC\server\share\workspace'),
+])
+def test_windows_resolve_normalizes_workspace_paths(windows_paths, root, extended_root):
+    path, resolved_paths = windows_paths
+    relative = '项目/PRJ-0001_并发/工作/JOB-0001/a0.txt'
+    workspace = Workspace(root)
+    lock_key = workspace.path_lock_key(relative)
+
+    resolved_paths[path(root)] = path(extended_root)
+    resolved_paths[path(root) / relative] = path(extended_root) / relative
+    assert workspace.path(relative) == path(root) / relative
+    assert workspace.path_lock_key(relative) == lock_key
+    assert Workspace(root).root == path(root)
+
+
+@pytest.mark.parametrize('outside', [r'\\?\D:\outside\a0.txt', r'\\?\C:\workspace-other\a0.txt'])
+def test_windows_resolve_rejects_paths_outside_workspace(windows_paths, outside):
+    path, resolved_paths = windows_paths
+    workspace = Workspace(r'C:\workspace')
+    resolved_paths[workspace.root / 'a0.txt'] = path(outside)
+
+    with pytest.raises(Error, match='Path escapes workspace') as error:
+        workspace.path('a0.txt')
+    assert error.value.code == 'OUT_OF_ROOT'
+
+
+@pytest.mark.parametrize('resolved', [
+    '\\\\?\\C:\\' + 'a' * 240 + '\\' + 'b' * 8,
+    r'\\?\C:\workspace\literal.',
+    r'\\?\C:\workspace\NUL.txt',
+    r'\\?\C:\workspace\..\outside',
+    r'\\?\UNC\.\share\file.txt',
+    r'\\?\Volume{abc}\workspace\file.txt',
+], ids=['long-directory', 'trailing-dot', 'reserved-name', 'parent', 'device-like-unc', 'volume'])
+def test_windows_resolve_preserves_paths_that_need_extended_spelling(windows_paths, resolved):
+    path, resolved_paths = windows_paths
+    ordinary = path(r'C:\workspace\file.txt')
+    resolved_paths[ordinary] = path(resolved)
+
+    assert resolve_path(ordinary) == path(resolved)
+
+
+def test_windows_resolve_preserves_explicit_extended_workspace(windows_paths):
+    path, _ = windows_paths
+    workspace = Workspace(r'\\?\C:\workspace')
+    relative = 'a' * 240 + '/' + 'b' * 20
+
+    assert workspace.root == path(r'\\?\C:\workspace')
+    assert workspace.path(relative) == workspace.root / relative
+    assert workspace.path(relative).relative_to(workspace.root) == path(relative)
+
+
+def test_windows_resolve_normalizes_absolute_project_file(windows_paths, monkeypatch):
+    path, resolved_paths = windows_paths
+    monkeypatch.setattr(retrieval, 'Path', path)
+    workspace = Workspace(r'C:\workspace')
+    project = {'project_id': 'PRJ-0001', 'path': '项目/PRJ-0001_并发'}
+    workspace._project_lookup[project['project_id']] = project
+    source = workspace.root / project['path'] / '资料/a0.txt'
+    resolved_paths[source] = path(r'\\?\C:\workspace') / project['path'] / '资料/a0.txt'
+    reader = retrieval.Retrieval(workspace)
+
+    def read_version(store, version, relative):
+        assert version == 'version'
+        assert relative == '资料/a0.txt'
+        return b'project file'
+
+    monkeypatch.setattr(GitStore, 'read_version', read_version)
+    monkeypatch.setattr(reader, '_extract_bytes', lambda content, suffix: [('source', content.decode())])
+    result = reader.read_project_file(project['project_id'], str(source), commit='version')
+    assert result['text'] == 'project file'
 
 
 def test_create_job_defaults_topic_ids(tmp_path):

@@ -72,6 +72,8 @@ DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有�
 
 跨进程并发保护在 Windows 使用 LockFileEx，在 macOS/Linux 使用 flock。锁随进程退出释放。历史记录 prepared/committed；发现prepared事件应核对当前hash，不能自动认定已提交。Agent用其他文件工具直接修改业务文件不在入口保护范围。
 
+Windows 并发创建目录时，路径解析可能为普通盘符或 UNC 路径附加扩展前缀。入口统一可安全转换的路径拼写，同一文件使用同一个锁键。
+
 ## 任务、时间线和飞书适配接口
 
 - list_jobs: project_id/query/status 可选，limit 默认20最大100，offset默认0。`status` 只接受 `new`、`in_progress`、`review`、`blocked`、`completed`、`cancelled`、`active`、`all`：`active` 表示未 completed/cancelled（默认），`all` 与省略/null 等价表示不加状态条件；其他值（含空串）在本地与远端模式一律返回 `INVALID_ARGUMENT` 并列出合法值。返回 items/has_more/next_offset；不返回附件和历史。旧完整列表显式 call list_jobs_full。

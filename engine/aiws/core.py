@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_shared_bytes, read_utf8, replace_file
+from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_shared_bytes, read_utf8, replace_file, resolve_path
 
 class Error(Exception):
     def __init__(self, code, message):
@@ -62,7 +62,7 @@ def load(path):
 
 class Workspace:
     def __init__(self, root):
-        self.root = Path(root).expanduser().resolve()
+        self.root = resolve_path(Path(root).expanduser())
         self.state = self.root / '.workspace'
         self._projects_cache = None
         self._project_lookup = {}
@@ -78,7 +78,7 @@ class Workspace:
             cursor = cursor / part
             if is_path_alias(cursor):
                 raise Error('OUT_OF_ROOT', 'Links are not allowed in managed paths')
-        resolved = (self.root / p).resolve()
+        resolved = resolve_path(self.root / p)
         if not resolved.is_relative_to(self.root):
             raise Error('OUT_OF_ROOT', 'Path escapes workspace')
         return resolved
