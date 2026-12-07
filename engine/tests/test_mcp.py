@@ -42,6 +42,13 @@ def test_real_stdio(tmp_path):
                              'include_professional':False}})
                 assert payload(searched)['ok']
                 sid=payload(searched)['result']['matches'][0]['source_id']
+                next_page=payload(await session.call_tool('search_sources',{
+                    'query':'采购周期','project_id':'PRJ-0001','limit':1,'offset':1}))
+                assert next_page['result']['matches']==[]
+                for pagination in ({'limit':0},{'limit':'x'},{'limit':'1'},{'offset':True}):
+                    invalid=payload(await session.call_tool('search_sources',{
+                        'query':'采购周期','project_id':'PRJ-0001',**pagination}))
+                    assert not invalid['ok'] and invalid['error']['code']=='INVALID_ARGUMENT'
                 scoped_read=await session.call_tool('read_source',{'source_id':sid,
                     'scope':{'project_ids':['PRJ-0001'],'include_company':False,
                              'include_professional':False}})

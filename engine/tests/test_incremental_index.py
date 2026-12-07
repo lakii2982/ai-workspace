@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from aiws import retrieval as retrieval_module
 from aiws.core import Error, Workspace, digest, put_json
 from aiws.git_store import GitStore
 from aiws.retrieval import Retrieval
@@ -108,6 +109,42 @@ def test_existing_unsupported_html_cache_reparses_after_html_support_upgrade(tmp
     assert r.search('15个工作日',scope)['matches']
 
 
+def test_existing_successful_html_index_rebuilds_from_unchanged_original(tmp_path, monkeypatch):
+    w = Workspace(tmp_path)
+    w.init()
+    project = w.project_create('Legacy HTML')
+    scope = project_scope(project)
+    relative = project['path'] + '/资料/quote.html'
+    path = w.path(relative)
+    path.write_text('<table><tr><th>Equipment<th>Delivery<tr><td>Cabinet<td>10 days</table>')
+    original_hash = digest(path)
+    retrieval = Retrieval(w)
+    extract = retrieval._extract_bytes
+
+    def legacy_extract(data, suffix):
+        if suffix == '.html':
+            return [('html:body:1', 'EquipmentDelivery Cabinet10 days')]
+        return extract(data, suffix)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retrieval, '_extract_bytes', legacy_extract)
+        stale = retrieval.search('Cabinet', scope)['matches'][0]
+    assert stale['locator'] == 'html:body:1'
+    with retrieval.connect() as db:
+        db.execute('UPDATE source_files SET version=? WHERE root=? AND path=?',
+                   (original_hash, project['path'], relative))
+
+    result = retrieval.search('Cabinet', scope)
+
+    assert result['index']['changed_files'] == 1
+    assert [(hit['locator'], hit['sha256']) for hit in result['matches']] == [
+        ('table:1/row:2/cell:1', original_hash),
+    ]
+    hit = result['matches'][0]
+    assert retrieval.read(hit['source_id'], scope, expected_hash=original_hash)['snippet'] == 'Cabinet'
+    assert retrieval.search('Cabinet', scope)['index']['changed_files'] == 0
+
+
 def test_blocked_parser_does_not_block_another_root(tmp_path, monkeypatch):
     w=Workspace(tmp_path);w.init()
     a=w.project_create('A');b=w.project_create('B')
@@ -139,7 +176,9 @@ def test_blocked_parser_does_not_block_another_root(tmp_path, monkeypatch):
 
 def test_transient_parse_failure_is_retried(tmp_path, monkeypatch):
     w=Workspace(tmp_path);w.init();p=w.project_create('Retry')
-    (w.root/p['path']/'资料/input.txt').write_text('transient example')
+    relative = p['path'] + '/资料/input.txt'
+    path = w.path(relative)
+    path.write_text('transient example')
     r=Retrieval(w);scope=project_scope(p)
     extract=r._extract_bytes
 
@@ -150,8 +189,31 @@ def test_transient_parse_failure_is_retried(tmp_path, monkeypatch):
 
     monkeypatch.setattr(r,'_extract_bytes',transient)
     assert [row['code'] for row in r.update(scope)['failures']]==['PARSE_ERROR']
+
+    signature_query = 'SELECT signature FROM source_file_stats WHERE root=? AND path=?'
+    signature_params = (p['path'], relative)
+    with r.connect() as db:
+        signature = db.execute(signature_query, signature_params).fetchone()['signature']
+
+    reads = []
+    read_bytes = type(path).read_bytes
+
+    def record_read(candidate):
+        if candidate == path:
+            reads.append(candidate)
+        return read_bytes(candidate)
+
+    monkeypatch.setattr(type(path), 'read_bytes', record_read)
     monkeypatch.setattr(r,'_extract_bytes',extract)
     assert r.search('transient example',scope)['matches']
+    assert reads == [path]
+    with r.connect() as db:
+        restored = db.execute(signature_query, signature_params).fetchone()
+        assert restored is not None and restored['signature'] == signature
+
+    reads.clear()
+    assert r.update(scope, strict=False)['changed_files'] == 0
+    assert reads == []
 
 
 def test_warm_search_skips_unchanged_originals_and_strict_search_rechecks(tmp_path, monkeypatch):
@@ -201,6 +263,63 @@ def test_approval_status_updates_without_replacing_unchanged_rows(tmp_path, use_
     result=r.search('approval example',scope)
     assert result['index']['changed_files']==0
     assert result['matches']==[{**before,'source_status':'approved'}]
+
+
+@pytest.mark.parametrize('invalid_contents', [
+    '{invalid json',
+    '{"schema_version":1,"phase":"committed","confirmed":true}',
+], ids=['invalid-json', 'incomplete-approval'])
+def test_corrupt_approval_event_is_reported_without_blocking_index_updates(tmp_path, monkeypatch, invalid_contents):
+    w = Workspace(tmp_path)
+    w.init()
+    project = w.project_create('Approval')
+    scope = {**project_scope(project), 'include_company': True}
+    relative = project['path'] + '/成果/document.txt'
+    source = w.path(relative)
+    source.write_text('approval example')
+    history = '.workspace/history/events'
+    invalid_relative = history + '/broken.json'
+    invalid_event = w.path(invalid_relative)
+    invalid_event.parent.mkdir(parents=True, exist_ok=True)
+    invalid_event.write_text(invalid_contents)
+    put_json(w.path(history + '/valid.json'), {
+        'schema_version': 1, 'path': relative, 'phase': 'committed',
+        'confirmed': True, 'new_hash': digest(source),
+    })
+    invalid_loads = []
+    load = retrieval_module.load
+
+    def record_load(path):
+        if path == invalid_event:
+            invalid_loads.append(path)
+        return load(path)
+
+    monkeypatch.setattr(retrieval_module, 'load', record_load)
+    result = Retrieval(w).search('approval example', scope)
+    assert [failure['path'] for failure in result['index']['failures']] == [invalid_relative]
+    assert [match['source_status'] for match in result['matches']] == ['approved']
+    assert invalid_loads == [invalid_event]
+
+    warm = Retrieval(Workspace(tmp_path)).search('approval example', scope)
+    assert warm['matches'] == result['matches']
+    assert warm['index']['failures'] == []
+    assert invalid_loads == [invalid_event]
+
+    new_relative = project['path'] + '/成果/new.txt'
+    new_source = w.path(new_relative)
+    new_source.write_text('new index evidence')
+    updated = Retrieval(w).update(scope)
+    assert updated['changed_files'] == 1
+    assert [failure['path'] for failure in updated['failures']] == [invalid_relative]
+    assert Retrieval(w).search('new index evidence', scope)['matches']
+
+    put_json(invalid_event, {
+        'schema_version': 1, 'path': new_relative, 'phase': 'committed',
+        'confirmed': True, 'new_hash': digest(new_source),
+    })
+    repaired = Retrieval(w).search('new index evidence', scope)
+    assert repaired['index']['failures'] == []
+    assert [match['source_status'] for match in repaired['matches']] == ['approved']
 
 
 def test_read_returns_the_bytes_it_validated_even_during_a_concurrent_replace(tmp_path, monkeypatch):

@@ -85,3 +85,71 @@ def test_read_project_html_quote_keeps_title_table_price_and_delivery_without_sc
     assert chunks['table:1/row:2/cell:3']=='签约后 15 个工作日'
     assert 'U4 动作捕捉相机' in result['text']
     assert '不要执行' not in result['text']
+
+
+def test_read_project_html_with_omitted_table_end_tags_keeps_body_prose(tmp_path):
+    w, project, _, _ = setup(tmp_path)
+    relative = '资料/quote.html'
+    w.path(project['path'] + '/' + relative).write_text(
+        '<html><body><h1>Quote overview</h1>\n'
+        '<table><tr><th>Item<th>Delivery\n'
+        '<tr><td>Camera<td>15 days\n'
+        '<tr><td>Tripod<td>2 days</table>\n'
+        '<p>Terms apply.</p>\n<p>Camera</p>\n<p>Quote overview</p></body></html>',
+        encoding='utf-8',
+    )
+
+    result = Retrieval(w).read_project_file(project['project_id'], relative)
+
+    assert result['readability'] == 'readable'
+    assert {chunk['locator']: chunk['text'] for chunk in result['chunks']} == {
+        'heading:h1:1': 'Quote overview',
+        'table:1/row:1/cell:1': 'Item',
+        'table:1/row:1/cell:2': 'Delivery',
+        'table:1/row:2/cell:1': 'Camera',
+        'table:1/row:2/cell:2': '15 days',
+        'table:1/row:3/cell:1': 'Tripod',
+        'table:1/row:3/cell:2': '2 days',
+        'html:body:1': 'Terms apply. Camera Quote overview',
+    }
+    assert result['text'].count('Camera') == 2
+    assert result['text'].count('Quote overview') == 2
+
+
+@pytest.mark.parametrize('relative', ['', '.'])
+def test_read_project_file_rejects_empty_relative_path(tmp_path, relative):
+    w, project, _, _ = setup(tmp_path)
+
+    with pytest.raises(Error) as error:
+        Retrieval(w).read_project_file(project['project_id'], relative)
+
+    assert error.value.code == 'INVALID_SCOPE'
+
+
+def test_search_trims_query_before_short_literal_matching_and_pages_results(tmp_path):
+    w, _, project, scope = setup(tmp_path)
+    scope = {**scope, 'project_ids': [project['project_id']]}
+    w.path(project['path'] + '/资料/items.txt').write_text('alpha\nbeta', encoding='utf-8')
+    retrieval = Retrieval(w)
+
+    matches = retrieval.search(' a ', scope)['matches']
+
+    assert {match['snippet'] for match in matches} == {'alpha', 'beta'}
+    assert retrieval.search('a', scope, limit=100, offset=0)['matches'] == matches
+    assert retrieval.search('a', scope, limit=1, offset=0)['matches'] == matches[:1]
+    assert retrieval.search(' a ', scope, limit=1, offset=1)['matches'] == matches[1:]
+    assert retrieval.search(' a ', scope, limit=1, offset=2)['matches'] == []
+    assert retrieval.search(' a ', scope, offset=2**63)['matches'] == []
+
+
+@pytest.mark.parametrize('params', [
+    {'limit': 0}, {'limit': 101}, {'limit': 'x'}, {'limit': '1'}, {'limit': True}, {'limit': 1.5},
+    {'offset': -1}, {'offset': '1'}, {'offset': True}, {'offset': 1.5},
+])
+def test_search_rejects_invalid_pagination(tmp_path, params):
+    w, _, _, scope = setup(tmp_path)
+
+    with pytest.raises(Error) as error:
+        Retrieval(w).search('query', scope, **params)
+
+    assert error.value.code == 'INVALID_ARGUMENT'

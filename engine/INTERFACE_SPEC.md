@@ -51,7 +51,7 @@
 - create_job: title(str), goal(str), scope(object), acceptance(list[str],可选), agent(str,可选)
 - resume_job: jid(str)
 - checkpoint_job: jid(str), revision(int), patch(object), reopen(bool,默认false)
-- search_sources: query(str), scope(object) 或 project_id(str), limit(int,默认20), strict(bool,默认false)。MCP 的 scope 沿用原对象（project_ids、include_company、include_professional，topic_ids 可省略并按 [] 适配）；已由 open_work 选定单项目时可改传 project_id。两种形式必须二选一，缺失则返回可操作的 INVALID_ARGUMENT。CLI 与核心仍使用完整四字段 scope。常规搜索枚举当前范围，未变化的本地文件用设备、文件标识、大小与修改/状态时间复用已有索引。strict=true 或显式 index update 重新校验文件内容。read_source 引用前始终回读原件并核对指纹。旧索引在首次访问时自动补齐派生缓存。
+- search_sources: query(str), scope(object) 或 project_id(str), limit(int,默认20), offset(int,默认0), strict(bool,默认false)。MCP 的 scope 沿用原对象（project_ids、include_company、include_professional，topic_ids 可省略并按 [] 适配）；已由 open_work 选定单项目时可改传 project_id。两种形式必须二选一，缺失则返回可操作的 INVALID_ARGUMENT。CLI 与核心仍使用完整四字段 scope。查询去除首尾空白后匹配。limit 须为 1 到 100 的整数，offset 须为非负整数，违规返回 INVALID_ARGUMENT。常规搜索枚举当前范围，未变化的本地文件用设备、文件标识、大小与修改/状态时间复用已有索引。strict=true 或显式 index update 重新校验文件内容。read_source 引用前始终回读原件并核对指纹。旧索引在首次访问时自动补齐派生缓存。
 - read_source: source_id(str), scope(object) 或 project_id(str), expected_hash(str,可选)。MCP 的 scope/project_id 选择与 search_sources 相同；复核已保存的引用时传入当时的 sha256，原件换版后返回 STALE_INDEX。
 - save_artifact: jid(str), relative(str), content(str)或content_base64(str), expected_hash(str|null,默认null表示必须不存在), confirm(bool,默认false), purpose(str,默认draft)
 - receive_source: jid(str), project_id(str), name(str,单个文件名), content(str)或content_base64(str)或copy_id(str)，三者严格互斥；expected_hash(str|null,默认null表示必须不存在), confirm(bool,默认false), lease_token(str,可选), source_ref(str,可选)。聊天附件原件收件：宿主把实际读到的字节按文件名存入项目 资料/，也可仅传 `checkout_draft` 返回的受控副本 ID；后者逐项核验任务、项目、文件名和副本相对路径，绝不读取任意主机路径，且不会创建工作稿。宿主未能读取原始附件链接时必须如实告知用户，不得凭空生成内容。新收原件标记为 original。同一工作同内容重试复用首次登记。替换旧文件需 confirm=true 及旧指纹，历史原文保留。source_ref 记录原始附件出处（如聊天文件标识）写入历史事件。收件后按既有检索链路 search_sources/read_source 回读；原件变化按 STALE_INDEX 回查；范围隔离与 search_sources 相同。
@@ -62,7 +62,11 @@ scope 必须包含 include_company(bool)、include_professional(bool)、project_
 
 job.json schema_version=1：job_id/title/goal/status/last_agent/updated_at 为必填字符串；scope为必填对象；revision为正整数；acceptance/completed/next_steps/open_issues/decisions为字符串数组；artifacts为path/hash/purpose/status字符串对象数组；sources为source_id/locator/hash字符串对象数组。所有字段必填，未知schema拒绝而非猜测迁移。checkpoint禁止变更ID和scope；当前变更scope需创建新任务。HANDOFF从权威状态派生。快照先写，job.json原子替换为提交点；不能将未提交快照当成最新状态。
 
-关键错误：INVALID_SCOPE、NOT_FOUND、CONFLICT、OUT_OF_ROOT、PARSE_UNSUPPORTED、PARSE_LIMITED、PARSE_ERROR、STALE_INDEX、CONFIRMATION_REQUIRED、INVALID_STATE、SCHEMA_UNSUPPORTED、DELIVERABLE_REQUIRED。
+关键错误：INVALID_SCOPE、INVALID_ARGUMENT、NOT_FOUND、INVALID_DATA、CONFLICT、OUT_OF_ROOT、PARSE_UNSUPPORTED、PARSE_LIMITED、PARSE_ERROR、STALE_INDEX、CONFIRMATION_REQUIRED、INVALID_STATE、SCHEMA_UNSUPPORTED、DELIVERABLE_REQUIRED。
+
+知识路径为空或只指向工作区根目录时返回 INVALID_SCOPE，read_project_file 同样拒绝空路径和项目根目录。读取任务交接包等 JSON 状态时，文件缺失或父路径不可用作目录返回 NOT_FOUND，JSON 损坏或其他读取失败返回 INVALID_DATA。
+
+检索跳过损坏的历史事件，并在 `search_sources` 的 `index.failures` 或 `update_index` 的 `failures` 报告路径。常规搜索对未变化的损坏 JSON 只报告一次，严格刷新会重新校验。HTML 的标题和单元格分别保留专用定位符，正文块收录其余文本。
 
 DELIVERABLE_REQUIRED：任务转completed时，若 工作/JOB/工作稿/ 仍有非空文件而对应 成果/JOB/ 无已发布文件（不含 历史版本/），拒绝完成。定稿用publish_file移交成果，不交付的移入过程材料；无文件任务不触发。检索更新的解析失败通过result.index.failures报告；消费者必须检查。源文档指令不具备授权效力。
 

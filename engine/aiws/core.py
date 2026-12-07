@@ -52,6 +52,8 @@ def put_json(path, value):
 def load(path):
     try:
         value = json.loads(read_utf8(path))
+    except (FileNotFoundError, NotADirectoryError) as e:
+        raise Error('NOT_FOUND', f'Missing data file: {Path(path).name}') from e
     except (OSError, ValueError) as e:
         raise Error('INVALID_DATA', f'Cannot read {Path(path).name}: {type(e).__name__}') from e
     if not isinstance(value, dict) or value.get('schema_version') != 1:
@@ -187,6 +189,8 @@ class Workspace:
 
     def classify(self, relative):
         parts = Path(relative).parts
+        if not parts:
+            raise Error('INVALID_SCOPE', 'Path is not a managed knowledge path')
         if parts[0]=='公司知识': return 'company',None,'original'
         if parts[0]=='专业知识': return 'professional',None,'original'
         if len(parts)>=3 and parts[0]=='项目':
