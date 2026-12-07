@@ -1,7 +1,9 @@
 """Project-local context assembled from authoritative jobs, memory and Git."""
 from collections import Counter
+from contextlib import suppress
+import json
 import re
-from .core import Error, now
+from .core import Error, load, now
 from .jobs import Jobs
 from .memories import Memories
 
@@ -343,22 +345,58 @@ class Context:
         ctx['reviewed_files']=list(reviewed.values())
         return jobs.checkpoint(jid,j['revision'],dict(context=ctx),lease_token=lease_token)
 
+    def _checkpoint_referenced(self, jobs, project_id, jid, ref, *, remote):
+        if remote:
+            # A pending remote write may have committed before becoming visible.
+            pending = self.w.path(f'.workspace/remote-pending/jobs-{jid}.json')
+            if pending.exists():
+                data = json.loads(load(pending)['fields']['执行数据'])
+                if data.get('context', {}).get('checkpoint_ref') == ref:
+                    return True
+        job = jobs.get(jid)
+        if job.get('context', {}).get('checkpoint_ref') == ref:
+            return True
+        records = [job] + [record for record in self.tasks(project_id) if record['job_id'] != job['job_id']]
+        for record in records:
+            if record.get('context', {}).get('checkpoint_ref') == ref:
+                return True
+            # Persist writes the revision file before committing the job record.
+            # Only earlier revisions are committed history.
+            history = jobs.file(record['job_id']).parent / 'checkpoints'
+            for path in history.glob('*.json'):
+                if path.stem.isascii() and path.stem.isdecimal() and int(path.stem) < record['revision']:
+                    if load(path).get('context', {}).get('checkpoint_ref') == ref:
+                        return True
+        return False
+
     def save(self, jid, revision, context_patch=None, patch=None, lease_token=None):
         from .git_store import GitStore
         from .workflow import check_lease
         from .remote_store import enabled
         jobs=Jobs(self.w)
         j=jobs.get(jid)
-        check_lease(j,lease_token,require=enabled(self.w))
+        remote = enabled(self.w)
+        check_lease(j,lease_token,require=remote)
         if revision != j['revision']:
             raise Error('CONFLICT', 'Task revision changed')
         if len(j['scope']['project_ids'])!=1:
             raise Error('INVALID_SCOPE','Checkpoint requires a single-project task')
         ctx={**j.get('context',{}),**(context_patch or {})}
         Jobs.validate_context(ctx)
-        git=GitStore(self.w,j['scope']['project_ids'][0])
-        if git.enabled or ctx.get('checkpoint_commit'):
-            snap = git.snapshot(checkpoint_id=jid+'-'+str(revision+1))
-            ctx.update(checkpoint_commit=snap['commit'], checkpoint_ref=snap['ref'],
-                       base_commit=git.inspect().get('head'))
-        return jobs.checkpoint(jid,revision,{**(patch or {}),'context':ctx},lease_token=lease_token)
+        project_id = j['scope']['project_ids'][0]
+        git = GitStore(self.w, project_id)
+        job_patch = {**(patch or {}), 'context': ctx}
+        if not git.enabled and not ctx.get('checkpoint_commit'):
+            return jobs.checkpoint(jid, revision, job_patch, lease_token=lease_token)
+
+        with git.checkpoint_snapshot(jid + '-' + str(revision + 1)) as (snap, created):
+            ctx.update(checkpoint_commit=snap['commit'], checkpoint_ref=snap['ref'], base_commit=snap['head'])
+            try:
+                return jobs.checkpoint(jid, revision, job_patch, lease_token=lease_token)
+            except Exception:
+                if created:
+                    # Preserve the original error if rollback or the authority read fails.
+                    with suppress(Exception), self.w.lock('job:' + jid):
+                        if not self._checkpoint_referenced(jobs, project_id, jid, snap['ref'], remote=remote):
+                            git.drop_checkpoint(snap['ref'], snap['commit'])
+                raise

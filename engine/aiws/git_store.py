@@ -1,4 +1,5 @@
 """Project-local Git versions without changing the user's index or branch."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -92,84 +93,101 @@ class GitStore:
 
     def observe(self, base=None, *, include_status=False):
         with self.w.lock('git:' + self.project['project_id']):
-            if not self.enabled:
-                raise Error('GIT_NOT_INITIALIZED', 'Initialize the project Git repository first')
-            if base:
-                base = self._resolve(base)
-            info = self.inspect()
-            nested = self._nested_repositories()
-            with tempfile.TemporaryDirectory(dir=self.root / '.git', prefix='aiws-index-') as folder:
-                env = {'GIT_INDEX_FILE': str(Path(folder) / 'index')}
-                # Preserve worktree line endings in observations. Leave explicit
-                # attributes and the user's own staging configuration in force.
-                add = ('-c', 'core.autocrlf=false', 'add')
-                if info['head']:
-                    self._git('read-tree', info['head'], env=env)
-                else:
-                    self._git('read-tree', '--empty', env=env)
-                # An ignored parent already removes its nested repository;
-                # explicitly mentioning it as a pathspec makes git add fail.
-                excludes = [':(literal,exclude)' + path for path in nested
-                            if self._git('check-ignore', '--quiet', '--', path, check=False).returncode != 0]
-                self._git(*add, '-A', '--', '.', *excludes, env=env)
-                indexed = [os.fsdecode(p) for p in self._git('ls-files', '-z', env=env).stdout.split(b'\0') if p]
-                excluded = [p for p in indexed if any(p == n or p.startswith(n + '/') for n in nested)]
-                for start in range(0, len(excluded), 256):
-                    self._git('update-index', '--force-remove', '--', *excluded[start:start+256], env=env)
-                # An ignored file can already be staged (including on an unborn
-                # branch). Preserve tracking while snapshotting its disk content.
-                tracked = [os.fsdecode(p) for p in self._git('ls-files', '-z').stdout.split(b'\0') if p]
-                tracked = [path for path in tracked if (self.root / path).is_file()
-                           and not any(path == n or path.startswith(n + '/') for n in nested)]
-                for start in range(0, len(tracked), 256):
-                    self._git(*add, '-f', '--', *tracked[start:start+256], env=env)
-                tree = self._git('write-tree', env=env).stdout.decode().strip()
-            old = self._git('rev-parse', '--verify', 'refs/aiws/observations/latest', check=False)
-            previous = old.stdout.decode().strip() if old.returncode == 0 else None
-            old_tree = self._git('rev-parse', previous + '^{tree}').stdout.decode().strip() if previous else None
-            if tree == old_tree:
-                commit = previous
+            return self._observe_locked(base, include_status=include_status)
+
+    def _observe_locked(self, base=None, *, include_status=False):
+        if not self.enabled:
+            raise Error('GIT_NOT_INITIALIZED', 'Initialize the project Git repository first')
+        if base:
+            base = self._resolve(base)
+        info = self.inspect()
+        nested = self._nested_repositories()
+        with tempfile.TemporaryDirectory(dir=self.root / '.git', prefix='aiws-index-') as folder:
+            env = {'GIT_INDEX_FILE': str(Path(folder) / 'index')}
+            # Preserve worktree line endings in observations. Leave explicit
+            # attributes and the user's own staging configuration in force.
+            add = ('-c', 'core.autocrlf=false', 'add')
+            if info['head']:
+                self._git('read-tree', info['head'], env=env)
             else:
-                author = {'GIT_AUTHOR_NAME': 'AIWS Snapshot', 'GIT_AUTHOR_EMAIL': 'snapshot@aiws.local',
-                          'GIT_COMMITTER_NAME': 'AIWS Snapshot', 'GIT_COMMITTER_EMAIL': 'snapshot@aiws.local'}
-                parent = previous or info['head']
-                args = ['commit-tree', tree] + (['-p', parent] if parent else []) + ['-m', 'AIWS project state snapshot']
-                commit = self._git(*args, env=author).stdout.decode().strip()
-                # Keep every returned observation available for reading confirmations.
-                self._git('update-ref', 'refs/aiws/observations/' + commit, commit)
-                self._git('update-ref', 'refs/aiws/observations/latest', commit)
-            files = self._files(commit)
-            changes = []
-            if base:
-                tokens = self._git('diff', '--name-status', '-z', '-M', base, commit).stdout.split(b'\0')
-                i = 0
-                while i < len(tokens) and tokens[i]:
-                    code = tokens[i].decode(); i += 1
-                    old_path = None
-                    path = os.fsdecode(tokens[i]); i += 1
-                    if code.startswith(('R', 'C')):
-                        old_path = path; path = os.fsdecode(tokens[i]); i += 1
-                    changes.append(dict(path=path, old_path=old_path, type=code[0]))
-            else:
-                changes = [dict(path=p, old_path=None, type='A') for p in files]
-            result = dict(commit=commit, ref='refs/aiws/observations/' + commit,
-                          files=files, changes=changes, ignored=info['ignored'], head=info['head'],
-                          unsupported_repositories=nested)
-            if include_status:
-                result['git_status'] = info
-            return result
+                self._git('read-tree', '--empty', env=env)
+            # An ignored parent already removes its nested repository;
+            # explicitly mentioning it as a pathspec makes git add fail.
+            excludes = [':(literal,exclude)' + path for path in nested
+                        if self._git('check-ignore', '--quiet', '--', path, check=False).returncode != 0]
+            self._git(*add, '-A', '--', '.', *excludes, env=env)
+            indexed = [os.fsdecode(p) for p in self._git('ls-files', '-z', env=env).stdout.split(b'\0') if p]
+            excluded = [p for p in indexed if any(p == n or p.startswith(n + '/') for n in nested)]
+            for start in range(0, len(excluded), 256):
+                self._git('update-index', '--force-remove', '--', *excluded[start:start+256], env=env)
+            # An ignored file can already be staged (including on an unborn
+            # branch). Preserve tracking while snapshotting its disk content.
+            tracked = [os.fsdecode(p) for p in self._git('ls-files', '-z').stdout.split(b'\0') if p]
+            tracked = [path for path in tracked if (self.root / path).is_file()
+                       and not any(path == n or path.startswith(n + '/') for n in nested)]
+            for start in range(0, len(tracked), 256):
+                self._git(*add, '-f', '--', *tracked[start:start+256], env=env)
+            tree = self._git('write-tree', env=env).stdout.decode().strip()
+        old = self._git('rev-parse', '--verify', 'refs/aiws/observations/latest', check=False)
+        previous = old.stdout.decode().strip() if old.returncode == 0 else None
+        old_tree = self._git('rev-parse', previous + '^{tree}').stdout.decode().strip() if previous else None
+        if tree == old_tree:
+            commit = previous
+        else:
+            author = {'GIT_AUTHOR_NAME': 'AIWS Snapshot', 'GIT_AUTHOR_EMAIL': 'snapshot@aiws.local',
+                      'GIT_COMMITTER_NAME': 'AIWS Snapshot', 'GIT_COMMITTER_EMAIL': 'snapshot@aiws.local'}
+            parent = previous or info['head']
+            args = ['commit-tree', tree] + (['-p', parent] if parent else []) + ['-m', 'AIWS project state snapshot']
+            commit = self._git(*args, env=author).stdout.decode().strip()
+            # Keep every returned observation available for reading confirmations.
+            self._git('update-ref', 'refs/aiws/observations/' + commit, commit)
+            self._git('update-ref', 'refs/aiws/observations/latest', commit)
+        files = self._files(commit)
+        changes = []
+        if base:
+            tokens = self._git('diff', '--name-status', '-z', '-M', base, commit).stdout.split(b'\0')
+            i = 0
+            while i < len(tokens) and tokens[i]:
+                code = tokens[i].decode(); i += 1
+                old_path = None
+                path = os.fsdecode(tokens[i]); i += 1
+                if code.startswith(('R', 'C')):
+                    old_path = path; path = os.fsdecode(tokens[i]); i += 1
+                changes.append(dict(path=path, old_path=old_path, type=code[0]))
+        else:
+            changes = [dict(path=p, old_path=None, type='A') for p in files]
+        result = dict(commit=commit, ref='refs/aiws/observations/' + commit,
+                      files=files, changes=changes, ignored=info['ignored'], head=info['head'],
+                      unsupported_repositories=nested)
+        if include_status:
+            result['git_status'] = info
+        return result
 
     def snapshot(self, checkpoint_id=None):
-        result = self.observe()
-        name = checkpoint_id or uuid.uuid4().hex
-        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
-            raise Error('INVALID_ARGUMENT', 'Invalid checkpoint identity')
-        ref = 'refs/aiws/checkpoints/' + name
-        prior = self._git('rev-parse', '--verify', ref, check=False)
-        if prior.returncode == 0 and prior.stdout.decode().strip() != result['commit']:
-            raise Error('CONFLICT', 'Checkpoint identity already refers to another version')
-        self._git('update-ref', ref, result['commit'])
-        return {**result, 'ref': ref}
+        with self.checkpoint_snapshot(checkpoint_id) as (result, _):
+            return result
+
+    @contextmanager
+    def checkpoint_snapshot(self, checkpoint_id=None):
+        """Yield the snapshot and whether this call created its ref, under the Git lock."""
+        with self.w.lock('git:' + self.project['project_id']):
+            result = self._observe_locked()
+            name = checkpoint_id or uuid.uuid4().hex
+            if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+                raise Error('INVALID_ARGUMENT', 'Invalid checkpoint identity')
+            ref = 'refs/aiws/checkpoints/' + name
+            commit = result['commit']
+            prior = self._git('rev-parse', '--verify', ref, check=False)
+            created = prior.returncode != 0
+            if created:
+                self._git('update-ref', '--no-deref', ref, commit, '0' * len(commit))
+            elif prior.stdout.decode().strip() != commit:
+                raise Error('CONFLICT', 'Checkpoint identity already refers to another version')
+            yield {**result, 'ref': ref}, created
+
+    def drop_checkpoint(self, ref, commit):
+        """Delete the checkpoint ref only if it still points to this commit."""
+        self._git('update-ref', '--no-deref', '-d', ref, commit, check=False)
 
     def file_oids(self, commit):
         return self._files(self._resolve(commit))
