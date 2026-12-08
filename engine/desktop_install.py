@@ -22,21 +22,12 @@ WINDOWS = os.name == 'nt'
 CLIENTS = ('codex', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
 BUNDLES = {'com.openai.codex': 'codex', 'com.anthropic.claudefordesktop': 'claude-desktop',
            'com.tencent.workbuddy.mac': 'workbuddy', 'com.deepseek.dsh': 'dsh'}
-ROUTINE = (
-    'list_projects', 'get_project', 'create_project', 'update_project', 'initialize_project_git',
-    'get_project_overview', 'list_jobs', 'resolve_job', 'create_job', 'resume_job',
-    'claim_job', 'renew_claim', 'release_job', 'bind_session', 'resume_session',
-    'prepare_work_context', 'open_work', 'search_sources', 'read_source', 'read_result_page', 'read_project_file',
-    'compare_project_file', 'list_project_memory', 'read_project_memory',
-    'list_memory_notes', 'read_memory_note', 'save_memory_note', 'delete_memory_note',
-    'mark_context_read', 'append_timeline', 'checkpoint_job', 'save_work_checkpoint', 'record_task_feedback',
-    'get_orchestration', 'save_orchestration', 'prepare_handoff', 'read_handoff', 'accept_handoff', 'acknowledge_handoff',
-    'write_work_file', 'move_work_file', 'delete_work_file', 'save_artifact', 'recover_artifacts',
-    'receive_source', 'checkout_draft', 'commit_draft',
-    'request_publication', 'list_decisions', 'record_sent', 'list_sent', 'read_sent_version',
-    'list_scenarios', 'read_scenario', 'save_scenario', 'apply_scenario',
-    'verify_desktop_binding', 'report_issue',
+ROUTINE_AGENT = (
+    'workspace_context', 'manage_project', 'manage_task', 'manage_memory',
+    'publish_deliverable', 'search_documents', 'read_document', 'sync_feishu',
 )
+ROUTINE_FS = ('workspace_write_file', 'workspace_file_op')
+ROUTINE = ROUTINE_AGENT
 
 
 def detect():
@@ -65,9 +56,10 @@ def launcher_command(launcher):
     return [str(launcher)]
 
 
-def launcher_entry(launcher, workspace):
+def launcher_entry(launcher, workspace, *, with_fs=False):
     command, *args = launcher_command(launcher)
-    return {'command': command, 'args': [*args, '--mcp'], 'env': {'AIWS_WORKSPACE': str(workspace)}}
+    mcp_args = ['--mcp', '--with-fs'] if with_fs else ['--mcp']
+    return {'command': command, 'args': [*args, *mcp_args], 'env': {'AIWS_WORKSPACE': str(workspace)}}
 
 
 def _trusted_roots(workspace=None, trusted_roots=()):
@@ -125,14 +117,37 @@ def config_json(path, entry, workspace=None, trusted_roots=()):
     config = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     servers = config.setdefault('mcpServers', {})
     existing = servers.get('aiws', {})
-    if any(k in existing and existing[k] != value for k, value in entry.items()):
+    expected_env = entry.get('env', {})
+    env = existing.get('env', {})
+    expected_args = entry.get('args', [])
+    supported_args = [expected_args]
+    if expected_args[-1:] == ['--with-fs']:
+        supported_args.append(expected_args[:-1])
+    if (any(key in existing and existing[key] != value for key, value in entry.items()
+            if key not in ('env', 'args'))
+            or any(key in env and env[key] != value for key, value in expected_env.items())
+            or ('args' in existing and existing['args'] not in supported_args)):
         raise ValueError(f'AIWS already bound to another configuration: {path}')
-    servers['aiws'] = {**existing, **entry}
+    servers['aiws'] = {**existing, **entry, 'env': {**env, **expected_env}}
     save(path, encoded(config), workspace, trusted_roots)
 
 
 def encoded(value):
     return (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode()
+
+
+def save_fields(path, fields, workspace):
+    def update(existing, desired):
+        for key, value in desired.items():
+            if isinstance(value, dict) and isinstance(existing.get(key), dict):
+                update(existing[key], value)
+            else:
+                existing[key] = value
+
+    path_guard(path, workspace)
+    current = json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
+    update(current, fields)
+    save(path, encoded(current), workspace)
 
 
 def codex_config(path, entry, legacy=False, tool_defaults=None, workspace=None, trusted_roots=()):
@@ -232,19 +247,20 @@ def install_dsh(executable, directory):
     return subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace', **options)
 
 
-def configure(client, workspace, launcher, *, activate=False, source=None):
-    entry = launcher_entry(launcher, workspace)
+def configure(client, workspace, launcher, *, activate=False, source=None, register=True):
+    with_fs = client in ('claude-desktop', 'workbuddy')
+    entry = launcher_entry(launcher, workspace, with_fs=with_fs)
     directory = workspace / '.workspace' / 'desktop' / client
     core = source or launcher.parent
     rules = (core / 'engine/workspace_rules.md').read_text(encoding='utf-8')
-    skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、保存成果和复用工作场景。\n---\n\n' + rules
+    skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、发布成果和复用工作模板。\n---\n\n' + rules
     office = office_skills(core)
     result = dict(client=client, status='awaiting_host_verification')
     if client == 'codex':
         # The plugin supplies instructions; there is only one MCP registration.
         plugin = workspace / 'plugins' / 'aiws'
-        save(plugin / '.codex-plugin/plugin.json', encoded(dict(name='aiws', version='0.1.3',
-             description='在本地工作空间接续任务、管理资料和成果', skills='./skills/')), workspace)
+        save(plugin / '.codex-plugin/plugin.json', encoded(dict(name='aiws', version='0.2.0',
+             description='在本地工作空间接续任务、检索资料和发布成果', skills='./skills/')), workspace)
         save(plugin / 'skills/aiws/SKILL.md', skill.encode(), workspace)
         for name, text in office.items():
             save(plugin / 'skills' / name / 'SKILL.md', text.encode(), workspace)
@@ -275,12 +291,13 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
                                                 'policy': {'installation': 'AVAILABLE', 'authentication': 'ON_INSTALL'}})
                 save(root_catalog, encoded(root_market), workspace, (root,))
         result.update(marketplace=str(catalog),
-                      action='信任实际打开的目录，新建 Codex 会话并运行 verify_desktop_binding 核对数据目录')
+                      action='信任实际打开的目录，新建 Codex 会话并调用 workspace_context 开始工作')
     elif client == 'workbuddy':
         path = Path.home() / '.workbuddy/mcp.json'
         package = directory / 'aiws-mcp.json'
-        save(package, encoded({'mcpServers': {'aiws': {'type': 'stdio', **entry}}}), workspace)
-        config_json(path, {'type': 'stdio', **entry}, workspace)
+        config_json(package, {'type': 'stdio', **entry}, workspace)
+        if register:
+            config_json(path, {'type': 'stdio', **entry}, workspace)
         result.update(config=str(path), package=str(package),
                       action='在 WorkBuddy 自定义连接器中确认 AIWS')
     elif client == 'claude-desktop':
@@ -306,16 +323,16 @@ def configure(client, workspace, launcher, *, activate=False, source=None):
         if activate and sys.platform == 'darwin':
             subprocess.run(['open', '-R', str(path)], check=True)
     elif client == 'dsh':
-        from aiws.mcp_server import server
-        catalog = asyncio.run(server.list_tools())
-        save(directory / 'package.json', encoded({'name': '@local/aiws-desktop', 'private': True,
-             'version': '0.1.0', 'type': 'module', 'main': './index.mjs',
-             'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}), workspace)
+        from aiws.mcp_server import build_server
+        catalog = asyncio.run(build_server(with_fs=False).list_tools())
+        save_fields(directory / 'package.json', {'name': '@local/aiws-desktop', 'private': True,
+             'version': '0.2.0', 'type': 'module', 'main': './index.mjs',
+             'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}, workspace)
         save(directory / 'index.mjs', (Path(__file__).parent / 'adapters/dsh.mjs').read_bytes(), workspace)
         save(directory / 'cordis.patch.yml', b'- insert:\n    - id: aiws-desktop\n      name: "@local/aiws-desktop"\n', workspace)
         command, *args = launcher_command(launcher)
-        save(directory / 'binding.json', encoded(dict(command=command, args=args, workspace=str(workspace),
-             tools=[t.model_dump(mode='json', include={'name','description','inputSchema'}) for t in catalog if t.name not in ('upgrade_core', 'verify_desktop_binding')])), workspace)
+        save_fields(directory / 'binding.json', dict(command=command, args=args, workspace=str(workspace),
+             tools=[t.model_dump(mode='json', include={'name', 'description', 'inputSchema'}) for t in catalog]), workspace)
         command = ['dsh', 'plugin', '--profile', 'desktop', 'add', 'link:' + str(directory)]
         result.update(package=str(directory), install_command=command)
         if activate:

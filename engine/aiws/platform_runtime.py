@@ -96,6 +96,28 @@ def replace_file(source, target):
         time.sleep(0.01)
 
 
+def move_file_no_replace(source, target):
+    """Move one file without replacing an existing destination.
+
+    Win32 provides an atomic no-replace rename. The portable fallback uses a
+    hard link followed by unlink; callers can recognize an interrupted fallback
+    because source and target then refer to the same inode.
+    """
+    if os.name == 'nt':
+        if not move_file(os.fspath(source), os.fspath(target), MOVEFILE_WRITE_THROUGH):
+            error = ctypes.get_last_error()
+            if error in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+                raise FileExistsError(error)
+            raise ctypes.WinError(error)
+        return
+    os.link(source, target, follow_symlinks=False)
+    try:
+        Path(source).unlink()
+    except BaseException:
+        Path(target).unlink(missing_ok=True)
+        raise
+
+
 def _read_file_bytes(path):
     """Platform read seam: tests patch this to simulate a concurrent replace.
 

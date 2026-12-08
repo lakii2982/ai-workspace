@@ -1,393 +1,352 @@
-"""Claude-style project memory: one durable fact per file, plus a readable index.
+"""Human-editable Markdown memories and templates for AIWS v2.
 
-Layout inside a project:
-
-    记忆/MEMORY.md      index: `- [Title](条目/name.md) — description`
-    记忆/条目/<name>.md one memory with frontmatter (name/description/metadata.type)
-    记忆/TIMELINE.md    append-only task events (owned by timeline.py)
-
-Files are authoritative. MEMORY.md is derived and rewritten on every change, so
-manual edits to the index cannot silently change what agents recall.
+Memories are plain Markdown files. Project memories live in
+``<project>/记忆/<name>.md``; workspace-level notes and templates live in
+``模板/<name>.md``. An optional ``---`` frontmatter block carries ``kind``,
+``summary``, ``updated`` and ``source``. The parser is deliberately tolerant:
+a note edited by hand (no frontmatter, free Markdown, stray lines) is always
+readable and never rejected.
 """
 from __future__ import annotations
 
-import hashlib
+import datetime as dt
 import re
-from .core import Error, atomic, now
-from .platform_runtime import read_shared_bytes, read_utf8
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-TYPES = ('user', 'feedback', 'project', 'reference')
-TYPE_NOTES = {
-    'user': '用户是谁：角色、专业、长期偏好',
-    'feedback': '用户对工作方式的指导：纠正与已确认的做法',
-    'project': '进行中的工作、目标或约束，不能从资料或 Git 推导',
-    'reference': '外部资源指针：URL、看板、工单',
-}
-REQUIRED_SECTIONS = {'feedback': ('**Why:**', '**How to apply:**'),
-                     'project': ('**Why:**', '**How to apply:**')}
-NAME = re.compile('[a-z0-9\\u4e00-\\u9fff]+(?:-[a-z0-9\\u4e00-\\u9fff]+)*\\Z')
-LINK = re.compile(r'\[\[([^\[\]\n]{1,64})\]\]')
-INDEX_LINE = re.compile(r'^- \[([^\]]*)\]\(条目/([^)]+)\.md\) — (.*)$')
-MAX_NAME = 64
-MAX_DESCRIPTION = 200
-MAX_BODY = 20000
-MAX_SOURCE = 500
-MEMORY_PATH = '记忆/MEMORY.md'
-ENTRIES_PATH = '记忆/条目'
+from .core import Error, atomic, now, sha256_bytes
+from .platform_runtime import invalid_windows_component, is_path_alias, read_shared_bytes
+
+if TYPE_CHECKING:
+    from .core import Workspace
+
+KINDS = ('fact', 'decision', 'preference', 'template')
+SCOPES = ('project', 'workspace')
+MEMORY_DIR = '记忆'
+TEMPLATE_DIR = '模板'
+# v1 leftovers that live next to memories but are not memory notes.
+RESERVED_FILES = frozenset({'timeline-archive.md', 'memory.md'})
+SLUG_RE = re.compile(r'[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,63}')
+SUMMARY_MAX = 160
+_FM_LINE = re.compile(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$')
+_CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
 
 
-def backfill(w):
-    """Create the entry-memory layout for projects that predate it.
-
-    New projects get 记忆/条目/ and MEMORY.md at creation; projects created by
-    older cores have neither, so recall finds nothing and the feature stays
-    invisible after an upgrade. Additive and idempotent: existing files are
-    never rewritten, an index is only generated when it is missing.
-    """
-    memories, created = Memories(w), []
-    for project in w.projects():
-        entries = w.path(project['path'] + '/' + ENTRIES_PATH)
-        index = w.path(project['path'] + '/' + MEMORY_PATH)
-        if entries.is_dir() and index.exists():
-            continue
-        with w.lock('memory:' + project['project_id']):
-            entries.mkdir(parents=True, exist_ok=True)
-            if not index.exists():
-                _, _, _, notes, _, _, _ = memories._scan(project['project_id'])
-                atomic(index, Memories.index_text(project, notes).encode('utf-8'))
-            created.append(project['project_id'])
-    return created
-
-
-def _valid_name(name):
-    return (isinstance(name, str) and 1 <= len(name) <= MAX_NAME
-            and bool(NAME.fullmatch(name)))
-
-
-def _single_line(value, field, limit):
-    if not isinstance(value, str) or not value.strip():
-        raise Error('INVALID_ARGUMENT', f'{field} must be non-empty text')
-    value = value.strip()
-    if '\n' in value or '\r' in value:
-        raise Error('INVALID_ARGUMENT', f'{field} must be one line')
-    if len(value) > limit:
-        raise Error('INVALID_ARGUMENT', f'{field} exceeds {limit} characters')
+def _check_int(value, field: str, low: int, high: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low or (high is not None and value > high):
+        bound = f'{low}..{high}' if high is not None else f'>= {low}'
+        raise Error('INVALID_ARGUMENT', f'{field} must be an integer {bound}')
     return value
 
 
-def _pair(line):
-    key, sep, value = line.partition(':')
-    if not sep or not key.strip():
-        raise Error('INVALID_DATA', 'Frontmatter lines must be key: value')
-    return key.strip(), value.strip()
+def _collapse(text: str) -> str:
+    return re.sub(r'\s+', ' ', text).strip()
 
 
-def parse_memory(raw, name):
-    """Parse one memory file. Raises Error for anything an agent must review."""
-    text = raw.replace('\r\n', '\n').replace('\r', '\n')
+def _infer_summary(body: str) -> str:
+    """First non-empty heading/line of the body, without leading '#' marks."""
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or set(stripped) <= {'-', '*', '_', '='}:
+            continue
+        stripped = re.sub(r'^#+\s*', '', stripped).strip()
+        if stripped:
+            return _collapse(stripped)[:SUMMARY_MAX]
+    return ''
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1]
+    return value
+
+
+def parse_note(text: str) -> tuple[dict, str]:
+    """Split ``text`` into (metadata, body). Never raises.
+
+    Frontmatter is honoured only when the first non-empty line is ``---`` and a
+    closing ``---`` exists. Anything else is treated as plain Markdown body.
+    """
+    text = text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
     lines = text.split('\n')
-    if not lines or lines[0].strip() != '---':
-        raise Error('INVALID_DATA', 'Missing frontmatter block')
-    try:
-        end = lines.index('---', 1)
-    except ValueError:
-        raise Error('INVALID_DATA', 'Unterminated frontmatter block') from None
-    fields, section = {}, None
-    for line in lines[1:end]:
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        if line.startswith((' ', '\t')):
-            if section is None:
-                raise Error('INVALID_DATA', 'Indented value without a parent key')
-            key, value = _pair(line.strip())
-            fields[section].setdefault(key, value)
-            continue
-        key, value = _pair(line)
-        if value:
-            section, fields[key] = None, value
-        else:
-            section, fields[key] = key, {}
-    stored = fields.get('name')
-    if stored != name:
-        raise Error('INVALID_DATA', f'name must match the filename: {name}')
-    description = fields.get('description')
-    if not isinstance(description, str) or not description.strip():
-        raise Error('INVALID_DATA', 'description is required')
-    if len(description) > MAX_DESCRIPTION:
-        raise Error('INVALID_DATA', f'description exceeds {MAX_DESCRIPTION} characters')
-    metadata = fields.get('metadata')
-    if not isinstance(metadata, dict) or metadata.get('type') not in TYPES:
-        raise Error('INVALID_DATA', 'metadata.type must be one of ' + ', '.join(TYPES))
-    for key in ('created', 'updated', 'source'):
-        if key in metadata and not isinstance(metadata[key], str):
-            raise Error('INVALID_DATA', f'metadata.{key} must be text')
-    body = '\n'.join(lines[end + 1:]).strip('\n')
-    if not body.strip():
-        raise Error('INVALID_DATA', 'Memory body is empty')
-    heading = next((m.group(1).strip() for line in body.splitlines()
-                    if (m := re.fullmatch(r'#\s+(.+)', line.strip()))), None)
-    return dict(name=name, title=heading or name, description=description,
-                type=metadata['type'], created=metadata.get('created', ''),
-                updated=metadata.get('updated', ''), source=metadata.get('source', ''),
-                content=body, links=list(dict.fromkeys(LINK.findall(body))))
-
-
-def render(name, description, kind, content, created, updated, source=''):
-    lines = ['---', f'name: {name}', f'description: {description}', 'metadata:',
-             f'  type: {kind}', f'  created: {created}', f'  updated: {updated}']
-    if source:
-        lines.append(f'  source: {source}')
-    lines += ['---', '', content.strip('\n'), '']
-    return '\n'.join(lines)
-
-
-def _index_title(title):
-    return title.replace('[', '（').replace(']', '）')
+    meta: dict = {}
+    body = text
+    first = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if first is not None and lines[first].strip() == '---':
+        end = next((i for i in range(first + 1, len(lines)) if lines[i].strip() == '---'), None)
+        if end is not None:
+            for line in lines[first + 1:end]:
+                match = _FM_LINE.match(line.strip())
+                if match:
+                    meta[match.group(1).lower()] = _unquote(match.group(2))
+            body = '\n'.join(lines[end + 1:])
+    return meta, body.strip('\n')
 
 
 class Memories:
-    def __init__(self, w):
+    """Memory notes (facts, decisions, preferences) and reusable templates."""
+
+    KINDS = KINDS
+
+    def __init__(self, w: Workspace):
         self.w = w
 
-    # -- locations -------------------------------------------------------
-    def _paths(self, project_id):
-        project = self.w.project_for(project_id)
-        return project, project['path'] + '/' + MEMORY_PATH, project['path'] + '/' + ENTRIES_PATH
+    # ------------------------------------------------------------------ paths
+    def _validate_name(self, name) -> str:
+        if not isinstance(name, str) or not SLUG_RE.fullmatch(name):
+            raise Error(
+                'INVALID_ARGUMENT',
+                'Memory name must be 1-64 chars of a-z, 0-9, Chinese, "_" or "-" and start with a letter, digit or Chinese',
+            )
+        return name
 
-    def _scan(self, project_id):
-        """Read every memory file, isolating unreadable ones instead of failing recall."""
-        project, index_rel, entries_rel = self._paths(project_id)
-        folder = self.w.path(entries_rel)
-        index_path = self.w.path(index_rel)
-        entries, warnings = [], []
-        if folder.is_dir():
-            for path in sorted(folder.glob('*.md')):
-                relative = entries_rel + '/' + path.name
-                if path.is_symlink() or not path.is_file():
-                    warnings.append(dict(path=relative, state='needs_review', reason='Not a regular file'))
-                    continue
-                raw = read_shared_bytes(path)
-                try:
-                    item = parse_memory(raw.decode('utf-8'), path.name[:-3])
-                except UnicodeDecodeError:
-                    warnings.append(dict(path=relative, state='needs_review', reason='Not UTF-8'))
-                    continue
-                except Error as error:
-                    warnings.append(dict(path=relative, state='needs_review', reason=error.message))
-                    continue
-                entries.append({**item, 'path': relative,
-                                'hash': hashlib.sha256(raw).hexdigest()})
-        index_text = None
-        previous = []
-        if index_path.exists():
-            index_text = read_utf8(index_path)
-            previous = [m.group(2) for m in map(INDEX_LINE.match, index_text.splitlines()) if m]
-        known = {entry['name'] for entry in entries}
-        order = [name for name in previous if name in known]
-        order += sorted(known - set(order))
-        by_name = {entry['name']: entry for entry in entries}
-        ordered = [by_name[name] for name in order]
-        indexed = set(previous)
-        drift = dict(in_sync=index_path.exists(),
-                     missing=[name for name in previous if name not in known],
-                     untracked=[name for name in sorted(known) if name not in indexed])
-        drift['in_sync'] = (index_path.exists() and not drift['missing']
-                            and not drift['untracked']
-                            and index_text == self.index_text(project, ordered))
-        return project, index_rel, entries_rel, ordered, warnings, index_text, drift
+    def _validate_scope(self, scope) -> str:
+        if scope not in SCOPES:
+            raise Error('INVALID_ARGUMENT', f'scope must be one of {", ".join(SCOPES)}')
+        return scope
 
-    @staticmethod
-    def index_text(project, entries):
-        name = project.get('name') or project['project_id']
-        lines = [f'# {name} 项目记忆', '',
-                 '每条记忆一个文件，位于 `记忆/条目/`；本索引由核心根据文件生成。', '']
-        for entry in entries:
-            lines.append(f'- [{_index_title(entry["title"])}](条目/{entry["name"]}.md) — {entry["description"]}')
-        return '\n'.join(lines).rstrip('\n') + '\n'
+    def _validate_kind(self, kind) -> str:
+        if kind not in KINDS:
+            raise Error('INVALID_ARGUMENT', f'kind must be one of {", ".join(KINDS)}')
+        return kind
 
-    def _write_index(self, project_id, project, entries):
-        relative = self._paths(project_id)[1]
-        text = self.index_text(project, entries)
-        target = self.w.path(relative)
-        atomic(target, text.encode('utf-8'))
-        return text, hashlib.sha256(text.encode('utf-8')).hexdigest()
+    def _project_path(self, project_id) -> str:
+        if not isinstance(project_id, str) or not project_id:
+            raise Error('INVALID_ARGUMENT', 'project_id must be a non-empty string')
+        with self.w.db().connect() as conn:
+            row = conn.execute('SELECT path FROM projects WHERE project_id = ?', (project_id,)).fetchone()
+        if row is None:
+            raise Error('NOT_FOUND', 'Unknown project')
+        return row['path']
+
+    def _folder(self, project_id, scope, kind=None) -> str:
+        """Workspace-relative POSIX folder that holds notes for this scope."""
+        self._validate_scope(scope)
+        if scope == 'workspace' or (project_id is None and kind == 'template'):
+            return TEMPLATE_DIR
+        if project_id is None:
+            raise Error('INVALID_ARGUMENT', 'project_id is required for scope=project')
+        return f'{Path(self._project_path(project_id)).as_posix()}/{MEMORY_DIR}'
+
+    def _rel(self, folder: str, name: str) -> str:
+        return f'{folder}/{name}.md'
+
+    def _guard_path(self, relative: str) -> Path:
+        rel = Path(relative)
+        if rel.anchor or '..' in rel.parts:
+            raise Error('OUT_OF_ROOT', 'Use a relative path without parent traversal')
+        ancestor = self.w.root
+        for part in rel.parts:
+            if invalid_windows_component(part):
+                raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
+            ancestor /= part
+            if is_path_alias(ancestor):
+                raise Error('OUT_OF_ROOT', 'Memory paths cannot contain symbolic links or junctions')
+        path = self.w.path(rel)
+        if path != ancestor:
+            raise Error('OUT_OF_ROOT', 'Memory path resolves outside its assigned location')
+        return path
 
     @staticmethod
-    def _view(entry, detail):
-        view = {key: entry[key] for key in
-                ('name', 'title', 'description', 'type', 'created', 'updated',
-                 'source', 'path', 'hash', 'links')}
-        if detail == 'full':
-            view['content'] = entry['content']
-        return view
+    def _is_note_file(path: Path) -> bool:
+        name = path.name
+        if name.startswith('.') or name.startswith('~$') or not name.lower().endswith('.md'):
+            return False
+        return name.lower() not in RESERVED_FILES
 
-    @staticmethod
-    def _terms(query):
+    # ---------------------------------------------------------------- parsing
+    def _load(self, path: Path, rel: str) -> dict:
+        """Read one note tolerantly. Raises OSError only if the file is unreadable."""
+        raw = read_shared_bytes(path)
+        try:
+            text = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            text = raw.decode('utf-8', errors='replace')
+        meta, body = parse_note(text)
+        kind = meta.get('kind', '').strip().lower()
+        if kind not in KINDS:
+            kind = 'fact'
+        summary = _collapse(meta.get('summary', ''))[:SUMMARY_MAX] or _infer_summary(body)
+        updated = meta.get('updated', '').strip()
+        if not updated:
+            try:
+                updated = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat()
+            except OSError:
+                updated = ''
+        return {
+            'name': path.stem,
+            'kind': kind,
+            'summary': summary,
+            'updated': updated,
+            'source': _collapse(meta.get('source', '')),
+            'content': body,
+            'path': rel,
+            'abs_path': str(path),
+            'sha256': sha256_bytes(raw),
+        }
+
+    # ------------------------------------------------------------------- API
+    def list(
+        self,
+        project_id=None,
+        *,
+        scope='project',
+        kind=None,
+        query='',
+        limit=50,
+        offset=0,
+    ) -> dict:
+        self._validate_scope(scope)
+        if kind is not None:
+            self._validate_kind(kind)
+        _check_int(limit, 'limit', 1, 100)
+        _check_int(offset, 'offset', 0)
         if not isinstance(query, str):
-            raise Error('INVALID_ARGUMENT', 'query must be text')
-        if len(query) >= 2 and query[0] == query[-1] and query[0] in ('"', "'"):
-            return [query[1:-1].casefold()]
-        return query.casefold().split() or ['']
-
-    @staticmethod
-    def _matches(entry, terms):
-        text = ' '.join([entry['name'], entry['title'], entry['description'],
-                         entry['source'], entry['content']]).casefold()
-        return any(term in text for term in terms)
-
-    # -- operations ------------------------------------------------------
-    def list(self, project_id, query='', types=None, detail='index', limit=20, offset=0):
-        if detail not in ('index', 'full'):
-            raise Error('INVALID_ARGUMENT', 'detail must be index or full')
-        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
-            raise Error('INVALID_ARGUMENT', 'Invalid pagination')
-        if types is not None and (not isinstance(types, list) or not set(types) <= set(TYPES)):
-            raise Error('INVALID_ARGUMENT', 'types must be a subset of ' + ', '.join(TYPES))
-        terms = self._terms(query)
-        project, index_rel, _, entries, warnings, index_text, drift = self._scan(project_id)
-        rows = [entry for entry in entries
-                if (not types or entry['type'] in types) and self._matches(entry, terms)]
-        counts = {kind: sum(1 for entry in entries if entry['type'] == kind) for kind in TYPES}
-        known = {entry['name'] for entry in entries}
+            raise Error('INVALID_ARGUMENT', 'query must be a string')
+        folder = self._folder(project_id, scope, kind)
+        base = self._guard_path(folder)
+        needle = query.strip().casefold()
+        notes: list[dict] = []
+        if base.is_dir():
+            for path in sorted(base.iterdir(), key=lambda p: p.name):
+                if not self._is_note_file(path) or is_path_alias(path) or not path.is_file():
+                    continue
+                if not SLUG_RE.fullmatch(path.stem):
+                    # A hand-made file whose name cannot be addressed by slug.
+                    continue
+                try:
+                    note = self._load(path, self._rel(folder, path.stem))
+                except OSError:
+                    continue
+                if kind is not None and note['kind'] != kind:
+                    continue
+                if needle:
+                    hay = f"{note['name']}\n{note['summary']}\n{note['content']}".casefold()
+                    if needle not in hay:
+                        continue
+                notes.append(note)
+        notes.sort(key=lambda n: (n['updated'], n['name']), reverse=True)
+        total = len(notes)
+        window = notes[offset:offset + limit]
+        has_more = offset + len(window) < total
+        items = [
+            {key: note[key] for key in ('name', 'kind', 'summary', 'updated', 'source', 'path', 'abs_path')}
+            for note in window
+        ]
         return {
-            'project_id': project_id,
-            'index_path': index_rel,
-            'index_text': index_text if index_text is not None else self.index_text(project, entries),
-            'index_initialized': index_text is not None,
-            'index_drift': drift,
-            'items': [self._view(entry, detail) for entry in rows[offset:offset + limit]],
-            'total': len(rows), 'has_more': len(rows) > offset + limit,
-            'next_offset': offset + limit if len(rows) > offset + limit else None,
-            'counts': {kind: counts[kind] for kind in TYPES},
-            'warnings': warnings,
-            'broken_links': [dict(name=entry['name'], link=link)
-                             for entry in entries for link in entry['links'] if link not in known],
-            'types': {kind: TYPE_NOTES[kind] for kind in TYPES},
-            'expand': dict(operation='list_memory_notes', project_id=project_id, detail='full'),
+            'items': items,
+            'total': total,
+            'has_more': has_more,
+            'next_offset': offset + len(window) if has_more else None,
         }
 
-    def read(self, project_id, name):
-        if not _valid_name(name):
-            raise Error('INVALID_ARGUMENT', 'Invalid memory name')
-        _, index_rel, _, entries, warnings, _, _ = self._scan(project_id)
-        return self._read_result(project_id, name, index_rel, entries, warnings)
+    def list_index(self, project_id=None, *, scope='project', limit=50) -> list[dict]:
+        """Compact summaries for workspace_context."""
+        return self.list(project_id, scope=scope, limit=limit)['items']
 
-    def _read_result(self, project_id, name, index_rel, entries, warnings):
-        by_name = {entry['name']: entry for entry in entries}
-        if name not in by_name:
-            raise Error('NOT_FOUND', 'Memory not found; list_memory_notes shows the current index')
-        entry = by_name[name]
-        return {
-            **self._view(entry, 'full'),
-            'project_id': project_id,
-            'index_path': index_rel,
-            'links': [dict(name=link, exists=link in by_name,
-                           description=by_name[link]['description'] if link in by_name else None)
-                      for link in entry['links']],
-            'backlinks': [dict(name=other['name'], description=other['description'])
-                          for other in entries if name in other['links'] and other['name'] != name],
-            'warnings': warnings,
-        }
+    def read(self, name, *, project_id=None, scope='project') -> dict:
+        self._validate_name(name)
+        folder = self._folder(project_id, scope)
+        rel = self._rel(folder, name)
+        path = self._guard_path(rel)
+        if not path.is_file():
+            raise Error('NOT_FOUND', f'Memory not found: {name}')
+        try:
+            return self._load(path, rel)
+        except OSError as exc:
+            raise Error('NOT_FOUND', f'Memory not readable: {name}') from exc
 
-    def save(self, project_id, name, description, type, content,
-             source=None, expected_hash=None):
-        if not _valid_name(name):
-            raise Error('INVALID_ARGUMENT',
-                        'name must be a slug of lowercase letters, digits, hyphens or CJK (max 64)')
-        description = _single_line(description, 'description', MAX_DESCRIPTION)
-        kind = type
-        if not isinstance(kind, str) or kind not in TYPES:
-            raise Error('INVALID_ARGUMENT', 'type must be one of ' + ', '.join(TYPES))
+    def save(
+        self,
+        name,
+        content,
+        *,
+        kind='fact',
+        summary='',
+        source='',
+        project_id=None,
+        scope='project',
+    ) -> dict:
+        self._validate_name(name)
+        self._validate_kind(kind)
         if not isinstance(content, str) or not content.strip():
             raise Error('INVALID_ARGUMENT', 'content must be non-empty text')
-        content = content.replace('\r\n', '\n').replace('\r', '\n')
-        if len(content) > MAX_BODY:
-            raise Error('INVALID_ARGUMENT', f'content exceeds {MAX_BODY} characters')
-        if '\x00' in content:
-            raise Error('INVALID_ARGUMENT', 'content contains a null byte')
-        for marker in REQUIRED_SECTIONS.get(kind, ()):
-            if marker not in content:
-                raise Error('INVALID_ARGUMENT',
-                            f'{kind} memory must state {marker.strip("*")} in its content')
-        if source is not None:
-            source = _single_line(source, 'source', MAX_SOURCE)
-        if expected_hash is not None and not isinstance(expected_hash, str):
-            raise Error('INVALID_ARGUMENT', 'expected_hash must be text')
+        if not isinstance(summary, str) or not isinstance(source, str):
+            raise Error('INVALID_ARGUMENT', 'summary and source must be strings')
+        body = content.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+        final_summary = _collapse(summary)[:SUMMARY_MAX] or _infer_summary(body)
+        folder = self._folder(project_id, scope, kind)
+        rel = self._rel(folder, name)
+        header = [
+            '---',
+            f'kind: {kind}',
+            f'summary: {final_summary}',
+            f'updated: {now()}',
+        ]
+        if _collapse(source):
+            header.append(f'source: {_collapse(source)}')
+        header.append('---')
+        data = ('\n'.join(header) + '\n\n' + body + '\n').encode('utf-8')
+        with self.w.lock(f'memory:{rel}'):
+            path = self._guard_path(rel)
+            atomic(path, data)
+            return self._load(self._guard_path(rel), rel)
 
-        project, _, entries_rel = self._paths(project_id)
-        relative = entries_rel + '/' + name + '.md'
-        target = self.w.path(relative)
-        with self.w.lock('memory:' + project_id):
-            exists = target.is_file()
-            actual = hashlib.sha256(read_shared_bytes(target)).hexdigest() if exists else None
-            if expected_hash != actual:
-                raise Error('CONFLICT', 'Memory changed; read it again and retry with the current hash')
-            created = now()
-            previous = None
-            if exists:
-                try:
-                    previous = parse_memory(read_utf8(target), name)
-                except (Error, UnicodeDecodeError):
-                    previous = None
-                if previous:
-                    created = previous['created'] or created
-            updated = created if not previous else now()
-            replayed = (previous is not None and previous['description'] == description
-                        and previous['type'] == kind and previous['content'] == content.strip('\n')
-                        and previous['source'] == (source or ''))
-            if not replayed:
-                atomic(target, render(name, description, kind, content, created, updated,
-                                      source or '').encode('utf-8'))
-            # Replaying the same write still repairs a hand-edited index.
-            _, index_rel, _, entries, warnings, _, _ = self._scan(project_id)
-            _, index_hash = self._write_index(project_id, project, entries)
-            result = self._read_result(project_id, name, index_rel, entries, warnings)
-            return {**result, 'replayed': replayed, 'created_memory': not exists,
-                    'index_hash': index_hash}
+    def delete(self, name, *, project_id=None, scope='project') -> dict:
+        self._validate_name(name)
+        folder = self._folder(project_id, scope)
+        rel = self._rel(folder, name)
+        with self.w.lock(f'memory:{rel}'):
+            path = self._guard_path(rel)
+            if not path.is_file():
+                raise Error('NOT_FOUND', f'Memory not found: {name}')
+            path.unlink()
+        return {'deleted': True, 'name': name, 'path': rel}
 
-    def delete(self, project_id, name, expected_hash=None):
-        if not _valid_name(name):
-            raise Error('INVALID_ARGUMENT', 'Invalid memory name')
-        if expected_hash is not None and not isinstance(expected_hash, str):
-            raise Error('INVALID_ARGUMENT', 'expected_hash must be text')
-        project, _, entries_rel = self._paths(project_id)
-        relative = entries_rel + '/' + name + '.md'
-        target = self.w.path(relative)
-        with self.w.lock('memory:' + project_id):
-            if not target.is_file():
-                raise Error('NOT_FOUND', 'Memory not found; list_memory_notes shows the current index')
-            actual = hashlib.sha256(read_shared_bytes(target)).hexdigest()
-            if expected_hash != actual:
-                raise Error('CONFLICT', 'Memory changed; read it again and retry with the current hash')
-            _, _, _, entries, _, _, _ = self._scan(project_id)
-            backlinks = [entry['name'] for entry in entries
-                         if name in entry['links'] and entry['name'] != name]
-            target.unlink()
-            remaining = [entry for entry in entries if entry['name'] != name]
-            _, index_hash = self._write_index(project_id, project, remaining)
-        return {'project_id': project_id, 'name': name, 'path': relative,
-                'deleted_hash': actual, 'backlinks': backlinks, 'index_hash': index_hash}
-
-    def overview(self, project_id, detail='brief', limit=50):
-        """Compact index for prepare_work_context and get_project_overview.
-
-        Only what can be recalled is returned: an empty project costs a few bytes,
-        and warnings or index drift appear only when an agent must act on them.
-        """
-        _, index_rel, _, entries, warnings, index_text, drift = self._scan(project_id)
-        project = self.w.project_for(project_id)
-        items = [self._view(entry, detail) for entry in entries[:limit]]
-        result = {'index_path': index_rel, 'items': items, 'total': len(entries)}
-        if entries:
-            counts = {kind: sum(1 for entry in entries if entry['type'] == kind) for kind in TYPES}
-            result.update(
-                index_text=index_text if index_text is not None else self.index_text(project, entries),
-                counts=counts,
-                expand=dict(operation='list_memory_notes', project_id=project_id, detail='full'))
-            if len(entries) > limit:
-                result['omitted'] = len(entries) - limit
-        if warnings:
-            result['warnings'] = warnings
-        if drift['missing'] or drift['untracked'] or (index_text is not None and not drift['in_sync']):
-            result['index_drift'] = drift
-        return result
+    def match_templates(self, query='', limit=3) -> list[dict]:
+        """Lightweight template lookup used to suggest reusable templates."""
+        _check_int(limit, 'limit', 1, 100)
+        if not isinstance(query, str):
+            raise Error('INVALID_ARGUMENT', 'query must be a string')
+        base = self._guard_path(TEMPLATE_DIR)
+        if not base.is_dir():
+            return []
+        needle = query.strip().casefold()
+        words = [w for w in re.split(r'\s+', needle) if len(w) >= 2 and not _CJK_RUN.fullmatch(w)]
+        grams: set[str] = set()
+        for run in _CJK_RUN.findall(needle):
+            grams.update([run] if len(run) == 1 else (run[i:i + 2] for i in range(len(run) - 1)))
+        scored: list[tuple[float, str, dict]] = []
+        for path in sorted(base.iterdir(), key=lambda p: p.name):
+            if not self._is_note_file(path) or is_path_alias(path) or not path.is_file():
+                continue
+            try:
+                note = self._load(path, self._rel(TEMPLATE_DIR, path.stem))
+            except OSError:
+                continue
+            label = f"{note['name']}\n{note['summary']}".casefold()
+            body = note['content'].casefold()
+            score = 0.0
+            if needle:
+                if needle in label:
+                    score += 5
+                elif needle in body:
+                    score += 2
+                score += sum(1.0 for token in words if token in label)
+                score += sum(0.5 for token in words if token in body and token not in label)
+                score += sum(0.5 for gram in grams if gram in label)
+                score += sum(0.25 for gram in grams if gram in body and gram not in label)
+                if score <= 0:
+                    continue
+            scored.append((score, path.stem, note))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [
+            {
+                'name': note['name'],
+                'summary': note['summary'],
+                'path': note['path'],
+                'abs_path': note['abs_path'],
+            }
+            for _, _, note in scored[:limit]
+        ]

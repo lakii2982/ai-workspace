@@ -25,12 +25,12 @@ async def probe_registration(workspace, project_id):
     async with stdio_client(params) as (reader, writer):
         async with ClientSession(reader, writer) as session:
             await session.initialize()
-            for tool in ('verify_desktop_binding', 'list_projects'):
-                response = await session.call_tool(tool, {})
+            for tool, args in (('workspace_context', {}), ('manage_project', {'action': 'list'})):
+                response = await session.call_tool(tool, args)
                 assert not response.isError, response.content
                 value = response.structuredContent or json.loads(response.content[0].text)
                 assert value['ok'], value
-                if tool == 'verify_desktop_binding':
+                if tool == 'workspace_context':
                     assert workspace.samefile(value['result']['workspace']), value
                 else:
                     assert [item['project_id'] for item in value['result']['items']] == [project_id]

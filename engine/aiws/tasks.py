@@ -1,0 +1,279 @@
+"""Task checkpoints, session bindings and workspace context."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .core import Error, Workspace, now
+from .files import Files
+from .platform_runtime import directory_label, is_path_alias
+from .projects import Projects, page, require_text, validate_pagination
+
+VALID_STATUSES = ('new', 'in_progress', 'review', 'blocked', 'completed', 'cancelled')
+_CLOSED = ('completed', 'cancelled')
+
+
+def task_directory_name(task_id: str, title: str) -> str:
+    label = ''.join('_' if c in '/\\\n\r' else c for c in title.strip())[:60]
+    return f'{task_id}_{directory_label(label)}'
+
+
+def _title(value) -> str:
+    text = require_text(value, 'Title').strip()
+    if not text or '\x00' in text:
+        raise Error('INVALID_ARGUMENT', 'Title must be non-empty and contain no NUL characters')
+    return text
+
+
+def _validate_status(status) -> None:
+    if status not in VALID_STATUSES:
+        raise Error('INVALID_ARGUMENT', 'Invalid task status')
+
+
+def _strings(value, field: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
+        raise Error('INVALID_ARGUMENT', f'{field} must be a list of strings')
+    return value
+
+
+def _metadata(value) -> dict:
+    if not isinstance(value, dict):
+        raise Error('INVALID_ARGUMENT', 'Metadata must be an object')
+    return value
+
+
+def _json(value) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise Error('INVALID_ARGUMENT', 'Task data must be JSON serializable') from exc
+
+
+class Tasks:
+    VALID_STATUSES = VALID_STATUSES
+
+    def __init__(self, w: Workspace):
+        self.w = w
+
+    def create(self, project_id, title, goal='', status='in_progress', acceptance=None,
+               next_steps=None, metadata=None, agent='agent', session_id=None) -> dict:
+        title = _title(title)
+        _validate_status(status)
+        require_text(goal, 'Goal')
+        require_text(agent, 'Agent')
+        acceptance = _json([] if acceptance is None else _strings(acceptance, 'Acceptance'))
+        steps = _json([] if next_steps is None else _strings(next_steps, 'Next steps'))
+        metadata = _json({} if metadata is None else _metadata(metadata))
+        db = self.w.db()
+        files = Files(self.w)
+        created = []
+        with self.w.lock('workspace'):
+            project = Projects(self.w).get(project_id)
+            try:
+                with db.connect(write=True) as conn:
+                    tid = db.next_id(conn, 'JOB', 'next_task_num')
+                    dir_name = task_directory_name(tid, title)
+                    directories = files.task_directories(
+                        project, {'directory_name': dir_name},
+                    )
+                    for key in ('work_dir', 'deliverables_dir'):
+                        path = files._guard_path(Path(directories[key]))
+                        if path.exists() or is_path_alias(path):
+                            raise Error('CONFLICT', 'Task directory already exists')
+                        path.mkdir(parents=True)
+                        created.append(path)
+                    for key in ('drafts_dir', 'process_dir'):
+                        path = files._guard_path(Path(directories[key]))
+                        path.mkdir()
+                        created.append(path)
+                    stamp = now()
+                    conn.execute(
+                        'INSERT INTO tasks(task_id, project_id, title, goal, status, directory_name, '
+                        'acceptance_json, next_steps_json, metadata_json, last_agent, created_at, '
+                        'updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                        (tid, project_id, title, goal, status, dir_name, acceptance, steps,
+                         metadata, agent, stamp, stamp),
+                    )
+                    if session_id is not None:
+                        self._bind(conn, session_id, tid)
+                    task = self._get(conn, tid)
+                    files._checkpoint(conn, project, task)
+                    result = files.list_task_files(project, task)
+            except BaseException:
+                for folder in reversed(created):
+                    if folder.is_dir() and not any(folder.iterdir()):
+                        folder.rmdir()
+                raise
+        return {'task': task, 'project': project, 'directories': directories, 'files': result}
+
+    def _get(self, conn, task_id: str) -> dict:
+        row = conn.execute('SELECT * FROM tasks WHERE task_id = ?', (task_id,)).fetchone()
+        if row is None:
+            raise Error('NOT_FOUND', f'Unknown task: {task_id}')
+        return self.w.db().row_to_task(row)
+
+    def get(self, task_id: str, project_id: str | None = None) -> dict:
+        with self.w.db().connect() as conn:
+            task = self._get(conn, task_id)
+            if project_id is not None and task['project_id'] != project_id:
+                raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
+            return task
+
+    def list(self, project_id=None, query='', status='active', limit=20, offset=0) -> dict:
+        validate_pagination(limit, offset)
+        query = require_text(query, 'Query')
+        args = []
+        filters = []
+        if project_id is not None:
+            filters.append('project_id = ?')
+            args.append(project_id)
+        if status == 'active':
+            filters.append('status NOT IN (?, ?)')
+            args.extend(_CLOSED)
+        elif status not in ('all', None, ''):
+            _validate_status(status)
+            filters.append('status = ?')
+            args.append(status)
+        if query:
+            filters.append("instr(AIWS_CASEFOLD(task_id || ' ' || title || ' ' || goal), AIWS_CASEFOLD(?)) > 0")
+            args.append(query)
+        where = (' WHERE ' + ' AND '.join(filters)) if filters else ''
+        db = self.w.db()
+        with db.connect() as conn:
+            conn.execute('BEGIN')
+            total = conn.execute('SELECT COUNT(*) FROM tasks' + where, args).fetchone()[0]
+            rows = [] if offset >= total else conn.execute(
+                'SELECT * FROM tasks' + where + ' ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?',
+                (*args, limit, offset),
+            ).fetchall()
+            items = [db.row_to_task(row) for row in rows]
+        return page(items, limit, offset, total=total)
+
+    def update(self, task_id, *, project_id=None, title=None, goal=None, status=None, working_on=None,
+               resume_note=None, primary_draft=None, completed=None, append_completed=None,
+               next_steps=None, open_issues=None, decisions=None, acceptance=None,
+               metadata=None, agent=None, session_id=None) -> dict:
+        files = Files(self.w)
+        with self.w.lock('workspace'), self.w.db().connect(write=True) as conn:
+            task = self._get(conn, task_id)
+            if project_id is not None and task['project_id'] != project_id:
+                raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
+            project = Projects(self.w)._get(conn, task['project_id'])
+            values = {'updated_at': now()}
+            if title is not None:
+                values['title'] = _title(title)
+            if status is not None:
+                _validate_status(status)
+                values['status'] = status
+            texts = {'goal': goal, 'working_on': working_on, 'resume_note': resume_note,
+                     'primary_draft': primary_draft, 'last_agent': agent}
+            for field, value in texts.items():
+                if value is not None:
+                    values[field] = require_text(value, field)
+            lists = {'completed': completed, 'next_steps': next_steps, 'open_issues': open_issues,
+                     'decisions': decisions, 'acceptance': acceptance}
+            for field, value in lists.items():
+                if value is not None:
+                    values[field + '_json'] = _json(_strings(value, field))
+            if append_completed is not None:
+                done = task['completed'] if completed is None else completed
+                added = _strings(append_completed, 'append_completed')
+                values['completed_json'] = _json(list(dict.fromkeys([*done, *added])))
+            if metadata is not None:
+                values['metadata_json'] = _json({**task['metadata'], **_metadata(metadata)})
+            assignments = ', '.join(f'{field} = ?' for field in values)
+            conn.execute(f'UPDATE tasks SET {assignments} WHERE task_id = ?',
+                         (*values.values(), task_id))
+            if session_id is not None:
+                self._bind(conn, session_id, task_id)
+            task = self._get(conn, task_id)
+            files._checkpoint(conn, project, task)
+            return {'task': task, 'directories': files.task_directories(project, task),
+                    'files': files.list_task_files(project, task)}
+
+    def _bind(self, conn, session_id: str, task_id: str) -> None:
+        if not require_text(session_id, 'Session ID').strip():
+            raise Error('INVALID_ARGUMENT', 'Session ID must be non-empty')
+        conn.execute(
+            'INSERT INTO sessions(session_id, task_id, updated_at) VALUES (?, ?, ?) '
+            'ON CONFLICT(session_id) DO UPDATE SET task_id = excluded.task_id, '
+            'updated_at = excluded.updated_at', (session_id, task_id, now()),
+        )
+
+    def bind_session(self, session_id: str, task_id: str) -> None:
+        with self.w.lock('workspace'), self.w.db().connect(write=True) as conn:
+            self._get(conn, task_id)
+            self._bind(conn, session_id, task_id)
+
+    def session_task_id(self, session_id: str) -> str | None:
+        require_text(session_id, 'Session ID')
+        with self.w.db().connect() as conn:
+            row = conn.execute('SELECT task_id FROM sessions WHERE session_id = ?',
+                               (session_id,)).fetchone()
+        return row['task_id'] if row else None
+
+    def _memory(self, project_id: str, query: str) -> tuple:
+        try:
+            from .memories import Memories
+        except ImportError:
+            return [], []
+        memory = Memories(self.w)
+        return (memory.list_index(project_id=project_id, scope='project', limit=50),
+                memory.match_templates(query, limit=3))
+
+    def _opened(self, task: dict, project: dict, query: str, session_id: str | None) -> dict:
+        files = Files(self.w)
+        pid, tid = project['project_id'], task['task_id']
+        changed = files.diff_task_baseline(tid, pid)
+        directories = files.task_directories(project, task)
+        task_files = files.list_task_files(project, task)
+        pubs = files.list_publications(pid, task_id=tid, limit=10)['items']
+        memory, templates = self._memory(pid, query or task['title'])
+        if session_id is not None and self.session_task_id(session_id) != tid:
+            self.bind_session(session_id, tid)
+        return {'status': 'opened', 'workspace': str(self.w.root), 'project': project, 'task': task,
+                'changed_since_checkpoint': changed, 'directories': directories, 'files': task_files,
+                'publications': pubs, 'memory_index': memory, 'templates': templates}
+
+    def workspace_context(self, project=None, task_id=None, session_id=None, query='', limit=20) -> dict:
+        validate_pagination(limit)
+        query = require_text(query, 'Query').strip()
+        projects = Projects(self.w)
+        workspace = {'workspace': str(self.w.root)}
+        if task_id is not None:
+            task = self.get(task_id)
+            selected = projects.get(task['project_id'])
+            if project is not None and not any(match['project_id'] == task['project_id']
+                                               for match in projects.resolve(project)):
+                raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
+            return self._opened(task, selected, query, session_id)
+        if project is not None:
+            matches = projects.resolve(project)
+            if len(matches) > 1:
+                return {**workspace, 'status': 'candidates', 'reason': 'ambiguous_projects',
+                        'projects': matches}
+            if not matches:
+                return {**workspace, 'status': 'candidates', 'reason': 'unknown_project',
+                        'projects': projects.list(limit=limit)['items']}
+            selected = matches[0]
+            pid = selected['project_id']
+            bound = self.session_task_id(session_id) if session_id is not None else None
+            if bound is not None:
+                task = self.get(bound)
+                if task['project_id'] == pid:
+                    return self._opened(task, selected, query, session_id)
+            if query:
+                matching = self.list(project_id=pid, query=query, limit=2)
+                if matching['total'] == 1:
+                    return self._opened(matching['items'][0], selected, query, session_id)
+            memory, templates = self._memory(pid, query)
+            return {**workspace, 'status': 'project_overview', 'project': selected,
+                    'tasks': self.list(project_id=pid, limit=limit)['items'],
+                    'memory_index': memory, 'templates': templates,
+                    'publications': Files(self.w).list_publications(pid, limit=10)['items']}
+        if session_id is not None and (bound := self.session_task_id(session_id)) is not None:
+            task = self.get(bound)
+            return self._opened(task, projects.get(task['project_id']), query, session_id)
+        return {**workspace, 'status': 'candidates', 'reason': 'select_project_or_task',
+                'projects': projects.list(limit=limit)['items'],
+                'tasks': self.list(query=query, limit=limit)['items'] if query else []}
