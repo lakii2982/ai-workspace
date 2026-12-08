@@ -1,529 +1,986 @@
-import contextlib
-import hashlib
-import sqlite3
-from pathlib import Path
-import subprocess
-import tempfile
+"""Document extraction, CJK-aware full-text index and bounded document reads (AIWS v2).
+
+Everything is parsed from in-memory bytes (no temp files) under hard resource
+limits. The index lives in the single workspace SQLite database
+(``doc_files`` / ``doc_chunks`` / ``doc_fts``).
+"""
+from __future__ import annotations
+
 import difflib
+import io
+import os
 import re
+import stat
+import zipfile
 from html.parser import HTMLParser
-from .core import Error, now, load
-from .platform_runtime import read_shared_bytes, resolve_path
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING
+
+from .core import Error, now, sha256_bytes
+from .platform_runtime import is_path_alias, read_shared_bytes, resolve_path
+
+if TYPE_CHECKING:
+    from .core import Workspace
+
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_PDF_PAGES = 200
+MAX_PDF_OPERATIONS = 200_000
+MAX_DOCX_BLOCKS = 50_000
+MAX_DOCX_TEXT_PARTS = 250_000
+MAX_XLSX_CELLS = 50_000
+MAX_XLSX_XML_ELEMENTS = 500_000
+MAX_TEXT_CHARS = 2_000_000
+MAX_UNZIPPED_BYTES = 200 * 1024 * 1024  # zip-bomb guard for docx / xlsx
+CHUNK_STORE_CHARS = 4000
+MAX_WARNINGS = 50
+MAX_DIFF_LINES = 2000  # bounds the work done by SequenceMatcher
+MAX_DIFF_CHARS = 128_000  # per side, including any locator prefixes
+# Keep plain 1-based chunk numbers and encode partial positions as integers
+# for callers that pass the returned next_start through JSON, MCP, or CLI.
+_READ_CURSOR_STRIDE = 1 << 22  # larger than the maximum number of extracted chunks
+
+SUPPORTED_SUFFIXES = frozenset({'.md', '.txt', '.html', '.htm', '.docx', '.xlsx', '.pdf'})
+PRUNED_DIRS = frozenset({'记忆', '历史版本'})
+DRAFTS_DIR = '工作'
+PUBLIC_ROOTS = (
+    ('public:公共资料', '公共资料'),
+    ('public:公司知识', '公司知识'),
+    ('public:专业知识', '专业知识'),
+)
+
+_TOKEN_RE = re.compile(r'[A-Za-z0-9_]+|[\u4e00-\u9fff]+')
+_CJK_RE = re.compile(r'[\u4e00-\u9fff]+')
 
 
-_HTML_CACHE_SUFFIX = '/html-v2'
+def _int_arg(value, field: str, low: int, high: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low or (high is not None and value > high):
+        bound = f'{low}..{high}' if high is not None else f'>= {low}'
+        raise Error('INVALID_ARGUMENT', f'{field} must be an integer {bound}')
+    return value
 
 
-def _clean_html_text(parts):
+# --------------------------------------------------------------------- tokens
+def cjk_index_text(text: str) -> str:
+    """Tokenize for FTS5 ``unicode61`` so 1- and 2-char CJK queries match.
+
+    ASCII/alphanumeric runs are lowercased. Every CJK run is emitted as all of
+    its single characters plus all overlapping 2-char bigrams.
+    """
+    out: list[str] = []
+    for run in _TOKEN_RE.findall(text):
+        if _CJK_RE.fullmatch(run):
+            out.extend(run)
+            out.extend(run[i:i + 2] for i in range(len(run) - 1))
+        else:
+            out.append(run.lower())
+    return ' '.join(out)
+
+
+def _query_tokens(term: str) -> list[str]:
+    """FTS5 query tokens for one search term (a superset filter; verified later)."""
+    tokens: list[str] = []
+    for run in _TOKEN_RE.findall(term):
+        if _CJK_RE.fullmatch(run):
+            grams = [run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)]
+            tokens.extend(f'"{gram}"' for gram in grams)
+        else:
+            tokens.append(f'"{run.lower()}"*')
+    return tokens
+
+
+# ----------------------------------------------------------------------- html
+def _clean_html_text(parts) -> str:
     return re.sub(r'\s+', ' ', ''.join(parts)).strip()
 
 
 class _HTMLExtractor(HTMLParser):
-    """Extract visible HTML text only; this parser never loads or executes markup."""
+    """Visible HTML text only; scripts and styles are ignored, nothing is executed."""
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.out=[];self.ignored=0;self.in_head=0;self.in_title=0;self.title=[];self.headings=[]
-        self.body=[];self.tables=[];self.cells=[]
-        self.title_count=0;self.heading_counts={};self.table_count=0
+        self.out: list[tuple[str, str]] = []
+        self.ignored = 0
+        self.in_head = 0
+        self.in_title = 0
+        self.title: list[str] = []
+        self.headings: list[tuple[str, list[str]]] = []
+        self.body: list[str] = []
+        self.tables: list[dict] = []
+        self.cells: list[tuple[int, int, int, list[str]]] = []
+        self.title_count = 0
+        self.heading_counts: dict[str, int] = {}
+        self.table_count = 0
 
     def handle_starttag(self, tag, attrs):
-        tag=tag.lower()
-        if tag in ('script','style'):
-            self.ignored+=1;return
-        if self.ignored:return
-        if tag=='head':self.in_head+=1
-        elif tag=='title':self.in_title+=1;self.title=[]
-        elif tag in ('h1','h2','h3','h4','h5','h6'):
-            self.headings.append((tag,[]))
+        tag = tag.lower()
+        if tag in ('script', 'style'):
+            self.ignored += 1
+            return
+        if self.ignored:
+            return
+        if tag == 'head':
+            self.in_head += 1
+        elif tag == 'title':
+            self.in_title += 1
+            self.title = []
+        elif tag in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+            self.headings.append((tag, []))
             self.body.append('\n')
-        elif tag=='table':
-            self.table_count+=1;self.tables.append({'number':self.table_count,'row':0,'cell':0})
+        elif tag == 'table':
+            self.table_count += 1
+            self.tables.append({'number': self.table_count, 'row': 0, 'cell': 0})
             self.body.append('\n')
-        elif tag=='tr' and self.tables:
+        elif tag == 'tr' and self.tables:
             self._close_cell()
-            self.tables[-1]['row']+=1;self.tables[-1]['cell']=0
-        elif tag in ('td','th') and self.tables:
+            self.tables[-1]['row'] += 1
+            self.tables[-1]['cell'] = 0
+        elif tag in ('td', 'th') and self.tables:
             self._close_cell()
-            table=self.tables[-1];table['cell']+=1
-            self.cells.append((table['number'],table['row'],table['cell'],[]))
-        elif tag=='br':
+            table = self.tables[-1]
+            table['cell'] += 1
+            self.cells.append((table['number'], table['row'], table['cell'], []))
+        elif tag == 'br':
             self._append('\n')
 
     def handle_endtag(self, tag):
-        tag=tag.lower()
-        if tag in ('script','style'):
-            if self.ignored:self.ignored-=1
+        tag = tag.lower()
+        if tag in ('script', 'style'):
+            if self.ignored:
+                self.ignored -= 1
             return
-        if self.ignored:return
-        if tag=='head':self.in_head=max(0,self.in_head-1)
-        elif tag=='title':
-            text=_clean_html_text(self.title)
+        if self.ignored:
+            return
+        if tag == 'head':
+            self.in_head = max(0, self.in_head - 1)
+        elif tag == 'title':
+            text = _clean_html_text(self.title)
             if text:
-                self.title_count+=1;self.out.append((f'html:title:{self.title_count}',text))
-            self.title=[]
-            self.in_title=max(0,self.in_title-1)
-        elif tag in ('h1','h2','h3','h4','h5','h6') and self.headings:
-            level,parts=self.headings.pop();text=_clean_html_text(parts)
+                self.title_count += 1
+                self.out.append((f'html:title:{self.title_count}', text))
+            self.title = []
+            self.in_title = max(0, self.in_title - 1)
+        elif tag in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6') and self.headings:
+            level, parts = self.headings.pop()
+            text = _clean_html_text(parts)
             if text:
-                self.heading_counts[level]=self.heading_counts.get(level,0)+1
-                self.out.append((f'heading:{level}:{self.heading_counts[level]}',text))
-        elif tag in ('td','th','tr','table') and self.tables:
+                self.heading_counts[level] = self.heading_counts.get(level, 0) + 1
+                self.out.append((f'heading:{level}:{self.heading_counts[level]}', text))
+        elif tag in ('td', 'th', 'tr', 'table') and self.tables:
             self._close_cell()
-            if tag=='table':
+            if tag == 'table':
                 self.tables.pop()
                 self.body.append('\n')
 
     def _close_cell(self):
-        if self.cells and self.cells[-1][0] == self.tables[-1]['number']:
-            number,row,cell,parts=self.cells.pop()
-            text=_clean_html_text(parts)
+        if self.cells and self.tables and self.cells[-1][0] == self.tables[-1]['number']:
+            number, row, cell, parts = self.cells.pop()
+            text = _clean_html_text(parts)
             if text:
-                self.out.append((f'table:{number}/row:{row}/cell:{cell}',text))
+                self.out.append((f'table:{number}/row:{row}/cell:{cell}', text))
 
     def handle_data(self, data):
         if not self.ignored:
             self._append(data)
 
     def _append(self, data):
-        if self.in_title:self.title.append(data)
-        if self.headings:self.headings[-1][1].append(data)
-        if self.cells:self.cells[-1][3].append(data)
-        if not (self.in_head or self.in_title or self.headings or self.cells):self.body.append(data)
+        if self.in_title:
+            self.title.append(data)
+        if self.headings:
+            self.headings[-1][1].append(data)
+        if self.cells:
+            self.cells[-1][3].append(data)
+        if not (self.in_head or self.in_title or self.headings or self.cells):
+            self.body.append(data)
 
-    def chunks(self):
-        body=_clean_html_text(self.body)
-        return self.out + ([('html:body:1',body)] if body else [])
+    def chunks(self) -> list[tuple[str, str]]:
+        body = _clean_html_text(self.body)
+        return self.out + ([('html:body:1', body)] if body else [])
 
 
-def extract_html(path):
+# ----------------------------------------------------------------- extraction
+def _decode_text(data: bytes, warnings: list[str]) -> str:
     try:
-        text=read_shared_bytes(path).decode('utf-8-sig')
-    except UnicodeDecodeError as error:
-        raise Error('PARSE_LIMITED','HTML is not UTF-8 text') from error
-    parser=_HTMLExtractor()
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        warnings.append('File is not valid UTF-8; undecodable bytes were replaced')
+        return data.decode('utf-8', errors='replace')
+
+
+def _check_zip(data: bytes, suffix: str) -> None:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        total = sum(info.file_size for info in archive.infolist())
+    if total > MAX_UNZIPPED_BYTES:
+        raise Error('PARSE_LIMITED', f'{suffix} expands beyond {MAX_UNZIPPED_BYTES // (1024 * 1024)} MiB')
+
+
+class _TextBudget:
+    """Retain only the readable prefix and tell extractors when to stop."""
+
+    def __init__(self, warnings: list[str]):
+        self.chunks: list[tuple[str, str]] = []
+        self.remaining = MAX_TEXT_CHARS
+        self.warnings = warnings
+
+    def add(self, locator: str, text: str) -> bool:
+        if not text or (len(text) <= self.remaining and text.isspace()):
+            return True
+        prefix = text[:self.remaining]
+        if prefix:
+            self.chunks.append((locator, prefix))
+            self.remaining -= len(prefix)
+        if len(prefix) == len(text):
+            return True
+        self.warnings.append(f'Text truncated after {MAX_TEXT_CHARS} characters')
+        return False
+
+
+def _docx_paragraph_parts(paragraph):
+    from docx.oxml.ns import qn
+
+    run, hyperlink = qn('w:r'), qn('w:hyperlink')
+    visible = {qn(f'w:{tag}') for tag in ('br', 'cr', 'noBreakHyphen', 'ptab', 't', 'tab')}
+    for child in paragraph.iterchildren(run, hyperlink):
+        runs = (child,) if child.tag == run else child.iterchildren(run)
+        for element in runs:
+            for part in element.iterchildren(*visible):
+                yield str(part)
+
+
+def _docx_blocks(body):
+    from docx.oxml.ns import qn
+
+    p, tbl, tr, tc = (qn(f'w:{tag}') for tag in ('p', 'tbl', 'tr', 'tc'))
+    for i, paragraph in enumerate(body.iterchildren(p), 1):
+        yield f'paragraph:{i}', _docx_paragraph_parts(paragraph)
+    for t, table in enumerate(body.iterchildren(tbl), 1):
+        previous = {}
+        for r, row in enumerate(table.iterchildren(tr), 1):
+            # Keep the same grid positions for merged cells without expanding a whole row.
+            current = {}
+            grid_before = column = row.grid_before
+            for cell in row.iterchildren(tc):
+                content = previous.get(column, cell) if cell.vMerge == 'continue' else cell
+                for _ in range(cell.grid_span):
+                    current[column] = content
+                    column += 1
+                    yield f'table:{t}/row:{r}/cell:{column - grid_before}', _docx_cell_parts(content, p)
+            previous = current
+            if not current:
+                # Empty rows also consume scan work.
+                yield None, ()
+
+
+def _docx_cell_parts(cell, paragraph_tag):
+    for i, paragraph in enumerate(cell.iterchildren(paragraph_tag)):
+        if i:
+            yield '\n'
+        yield from _docx_paragraph_parts(paragraph)
+
+
+def _extract_docx(data: bytes, warnings: list[str]) -> list[tuple[str, str]]:
+    from docx import Document
+
+    _check_zip(data, '.docx')
+    doc = Document(io.BytesIO(data))
+    budget = _TextBudget(warnings)
+    text_parts = iter(range(MAX_DOCX_TEXT_PARTS))
+    for i, (locator, parts) in enumerate(_docx_blocks(doc._element.body)):
+        if i >= MAX_DOCX_BLOCKS:
+            warnings.append(f'DOCX truncated after {MAX_DOCX_BLOCKS} paragraph and cell positions')
+            break
+        remaining = budget.remaining + 1
+        pieces = []
+        for part in parts:
+            if next(text_parts, None) is None:
+                budget.add(locator, ''.join(pieces))
+                warnings.append(f'DOCX truncated after scanning {MAX_DOCX_TEXT_PARTS} text fragments')
+                return budget.chunks
+            if part:
+                pieces.append(part[:remaining])
+                remaining -= len(pieces[-1])
+            if not remaining:
+                break
+        if not budget.add(locator, ''.join(pieces)):
+            break
+    return budget.chunks
+
+
+def _xlsx_cells(sheets, warnings):
+    from lxml.etree import iterparse
+    from openpyxl.worksheet._reader import CELL_TAG, ROW_TAG, WorkSheetParser
+
+    # Worksheet.iter_rows() pads the reported dimensions. Walk the XML instead
+    # so a cell at the bottom right costs one position, just like a cell at A1.
+    elements = 0
+    for ws in sheets:
+        with ws._get_source() as source:
+            parser = WorkSheetParser(
+                source, ws._shared_strings, epoch=ws.parent.epoch,
+                date_formats=ws.parent._date_formats, timedelta_formats=ws.parent._timedelta_formats,
+            )
+            active_cell = False
+            for event, element in iterparse(source, events=('start', 'end'), resolve_entities=False):
+                if event == 'start':
+                    elements += 1
+                    if elements > MAX_XLSX_XML_ELEMENTS:
+                        warnings.append(f'XLSX truncated after scanning {MAX_XLSX_XML_ELEMENTS} XML elements')
+                        return
+                    if element.tag == ROW_TAG:
+                        parser.row_counter = int(element.get('r', parser.row_counter + 1))
+                        parser.col_counter = 0
+                    elif element.tag == CELL_TAG:
+                        active_cell = True
+                    continue
+                if element.tag == CELL_TAG:
+                    active_cell = False
+                    yield ws.title, parser, element
+                if not active_cell:
+                    parent = element.getparent()
+                    if parent is not None:
+                        parent.remove(element)
+
+
+def _extract_xlsx(data: bytes, sheet: str | None, warnings: list[str]) -> list[tuple[str, str]]:
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import get_column_letter
+
+    _check_zip(data, '.xlsx')
+    wb = load_workbook(io.BytesIO(data), read_only=True, keep_links=False)
     try:
-        parser.feed(text);parser.close()
-    except Exception as error:
-        raise Error('PARSE_ERROR','Malformed HTML could not be read') from error
-    return parser.chunks()
-
-
-def extract(path):
-    ext=path.suffix.lower()
-    if ext in ('.md','.txt'):
-        return [(f'line:{i}',line) for i,line in enumerate(read_shared_bytes(path).decode('utf-8-sig').splitlines(),1) if line.strip()]
-    if ext in ('.html','.htm'):
-        return extract_html(path)
-    if ext=='.docx':
-        from docx import Document
-        doc=Document(path)
-        out=[(f'paragraph:{i}',p.text) for i,p in enumerate(doc.paragraphs,1) if p.text.strip()]
-        out += [(f'table:{t}/row:{r}/cell:{c}',cell.text) for t,table in enumerate(doc.tables,1) for r,row in enumerate(table.rows,1) for c,cell in enumerate(row.cells,1) if cell.text.strip()]
-        return out
-    if ext=='.xlsx':
-        from openpyxl import load_workbook
-        from itertools import zip_longest
-        formulas=load_workbook(path,read_only=True,data_only=False)
-        values=load_workbook(path,read_only=True,data_only=True)
-        out=[]
-        try:
-            # Cached values stream row-by-row alongside the formulas: random
-            # access on a read-only sheet re-parses the XML up to the target
-            # row, which turns formula-heavy sheets quadratic.
-            for sheet in formulas:
-                for row,cached_row in zip_longest(sheet.iter_rows(),values[sheet.title].iter_rows(),fillvalue=()):
-                    cached={c.coordinate:c.value for c in cached_row if c.value is not None}
-                    for cell in row:
-                        if cell.value is not None:
-                            text=str(cell.value)
-                            if cell.data_type=='f': text+=f' [cached={cached.get(cell.coordinate)}; cache may be stale; not recalculated]'
-                            out.append((f'{sheet.title}!{cell.coordinate}',text))
-        finally: formulas.close();values.close()
-        return out
-    if ext=='.pdf':
-        from pypdf import PdfReader
-        out=[]
-        for n,p in enumerate(PdfReader(path).pages,1):
-            text=p.extract_text() or ''
-            if not text.strip(): raise Error('PARSE_LIMITED',f'PDF page {n} has no extractable text; OCR required')
-            out.append((f'page:{n}',text))
-        return out
-    raise Error('PARSE_UNSUPPORTED',f'Unsupported format {ext}')
-
-
-def _stat_signature(path):
-    stat = path.stat()
-    return f'{stat.st_dev}/{stat.st_ino}/{stat.st_size}/{stat.st_mtime_ns}/{stat.st_ctime_ns}'
-
-
-class Retrieval:
-    def __init__(self,w): self.w=w
-    @contextlib.contextmanager
-    def connect(self):
-        db=sqlite3.connect(self.w.path('.workspace/index/sources.sqlite'),timeout=30)
-        db.row_factory=sqlite3.Row
-        try:
-            if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
-                db.execute('PRAGMA journal_mode=WAL')
-            db.execute('CREATE TABLE IF NOT EXISTS sources (source_id TEXT PRIMARY KEY, source_path TEXT, scope_type TEXT, project_id TEXT, title TEXT, locator TEXT, snippet TEXT, sha256 TEXT, indexed_at TEXT, source_status TEXT)')
-            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(source_id UNINDEXED, snippet, tokenize='trigram')")
-            db.execute('CREATE INDEX IF NOT EXISTS sources_by_path ON sources(source_path)')
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS source_files (
-                    root TEXT NOT NULL, path TEXT NOT NULL, version TEXT,
-                    status TEXT, error TEXT, PRIMARY KEY(root,path)
-                )
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS source_file_stats (
-                    root TEXT NOT NULL, path TEXT NOT NULL, signature TEXT NOT NULL,
-                    PRIMARY KEY(root,path)
-                )
-            """)
-            db.execute('CREATE TABLE IF NOT EXISTS history_event_failures (name TEXT PRIMARY KEY, signature TEXT NOT NULL)')
-            # Parsed event files are cacheable by stat signature: once an event
-            # is committed its payload never changes, so a warm refresh reuses
-            # the approval without reopening it.
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS history_events (
-                    name TEXT PRIMARY KEY, signature TEXT NOT NULL,
-                    approved_path TEXT, new_hash TEXT
-                )
-            """)
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-    def update(self, scope=None, *, strict=True):
-        """Refresh selected roots and only replace rows for changed files."""
-        if scope is not None:self.w.scope(scope)
-        projects = self.w.projects() if scope is None else [
-            self.w.project_for(pid) for pid in dict.fromkeys(scope['project_ids'])
-        ]
-        roots = []
-        if scope is None or scope['include_company']:roots.append(('公司知识', None))
-        if scope is None or scope['include_professional']:roots.append(('专业知识', None))
-        roots += [(p['path'],p['project_id']) for p in projects]
-        changed=0;failures={}
-        for root,pid in roots:
-            # A slow file parser may delay another search in this root, but
-            # does not exclude work in unrelated roots or hold a SQLite writer.
-            with self.w.lock('index-root:'+root):
-                n,errors=self._update_root(root,pid,strict)
-            changed+=n
-            failures.update((error['path'],error) for error in errors)
-        with self.connect() as db:
-            count=db.execute('SELECT count(*) FROM sources').fetchone()[0]
-        return {'sources':count,'changed_files':changed,'failures':list(failures.values())}
-
-    def _read_approvals(self, root, strict):
-        approvals={};failures=[];bad={}
-        folder=self.w.path('.workspace/history/events')
-        # Share the failure signatures across callers and report each new bad
-        # version once. Parsed events are cached by stat signature, so an
-        # append-only history costs one read per file instead of one per
-        # refresh. Release this lock before doing any source parsing.
-        with self.w.lock('index-history-events'), self.connect() as db:
-            cached_failures=dict(db.execute('SELECT name, signature FROM history_event_failures'))
-            cached_events={r['name']:dict(r) for r in db.execute(
-                'SELECT name, signature, approved_path, new_hash FROM history_events')}
-            present=set();upserts=[];stale=set()
-            for event in sorted(folder.glob('*.json')):
-                name=event.name
-                present.add(name)
-                try:
-                    signature=_stat_signature(event)
-                except OSError:
-                    signature=None
-                prior=cached_events.get(name)
-                if signature is not None and prior and prior['signature']==signature:
-                    path,new_hash=prior['approved_path'],prior['new_hash']
-                    if path is not None and new_hash is not None and path.startswith(root+'/'):
-                        by_path=approvals.setdefault(path.casefold(),{})
-                        by_path.setdefault(path,set()).add(new_hash)
-                    continue
-                if not strict and signature is not None and cached_failures.get(name)==signature:
-                    bad[name]=signature
-                    continue
-                try:
-                    record=load(event)
-                    if record.get('phase')!='committed' or not record.get('confirmed'):
-                        # Remember irrelevant-but-valid events too: they must
-                        # not be reparsed on every refresh either.
-                        (upserts.append((name,signature,None,None)) if signature is not None
-                         else stale.add(name))
-                        continue
-                    path=record.get('path');new_hash=record.get('new_hash')
-                    if not isinstance(path,str) or not isinstance(new_hash,str):
-                        raise Error('INVALID_DATA','Confirmed history event requires a path and hash')
-                except Error as error:
-                    failures.append({'path':event.relative_to(self.w.root).as_posix(),'code':error.code})
-                    if signature is not None and not isinstance(error.__cause__, OSError):
-                        bad[name]=signature
-                    stale.add(name)
-                    continue
-                if signature is not None:
-                    upserts.append((name,signature,path,new_hash))
-                else:
-                    stale.add(name)
-                if path.startswith(root+'/'):
-                    by_path=approvals.setdefault(path.casefold(),{})
-                    by_path.setdefault(path,set()).add(new_hash)
-            removed=cached_failures.keys()-bad.keys()
-            changed=[(name, signature) for name,signature in bad.items() if cached_failures.get(name)!=signature]
-            if removed:
-                db.executemany('DELETE FROM history_event_failures WHERE name=?',[(name,) for name in removed])
-            if changed:
-                db.executemany('INSERT OR REPLACE INTO history_event_failures VALUES (?,?)',changed)
-            stale |= cached_events.keys()-present
-            if stale:
-                db.executemany('DELETE FROM history_events WHERE name=?',[(name,) for name in stale])
-            if upserts:
-                db.executemany('INSERT OR REPLACE INTO history_events VALUES (?,?,?,?)',upserts)
-        return approvals,failures
-
-    def _update_root(self, root, pid, strict):
-        git=None;observation=None
-        if pid:
-            from .git_store import GitStore
-            git=GitStore(self.w,pid)
-            if git.enabled:observation=git.observe(include_status=False)
-        if observation is not None:
-            candidates=((root+'/'+path,'git:'+oid,path) for path,oid in observation['files'].items())
+        if sheet is not None:
+            if sheet not in wb.sheetnames:
+                raise Error('NOT_FOUND', f'Sheet not found: {sheet}')
+            sheets = [ws for ws in wb.worksheets if ws.title == sheet]
         else:
-            candidates=((p.relative_to(self.w.root).as_posix(),None,None)
-                        for p in sorted(self.w.path(root).rglob('*')) if p.is_file())
-        with self.connect() as db:
-            cached = {r['path']: dict(r) for r in db.execute(
-                'SELECT f.*, s.signature FROM source_files AS f '
-                'LEFT JOIN source_file_stats AS s USING(root,path) WHERE f.root=?', (root,))}
-            # Also see paths from pre-incremental indexes. A first refresh
-            # rebuilds those paths individually and prunes deleted ones.
-            old={r[0] for r in db.execute(
-                'SELECT DISTINCT source_path FROM sources WHERE source_path>=? AND source_path<?',
-                (root+'/',root+'0'))}
+            sheets = list(wb.worksheets)
+        budget = _TextBudget(warnings)
+        with closing(_xlsx_cells(sheets, warnings)) as cells:
+            for i, (title, parser, element) in enumerate(cells):
+                if i >= MAX_XLSX_CELLS:
+                    warnings.append(f'XLSX truncated after {MAX_XLSX_CELLS} cells')
+                    break
+                previous_column = parser.col_counter
+                cell = parser.parse_cell(element)
+                value = cell['value']
+                if value is None:
+                    continue
+                if cell['data_type'] == 'f':
+                    text = value if isinstance(value, str) else getattr(value, 'text', '[data table formula]')
+                    parser.data_only = True
+                    parser.col_counter = previous_column
+                    cached = parser.parse_cell(element)['value']
+                    parser.data_only = False
+                    if cached is not None:
+                        text = f'{text} [cached: {cached}]'
+                else:
+                    text = str(value)
+                coord = f"{get_column_letter(cell['column'])}{cell['row']}"
+                if not budget.add(f'{title}!{coord}', text):
+                    break
+        return budget.chunks
+    finally:
+        wb.close()
 
-        approvals,failures=self._read_approvals(root,strict)
-        seen=set(); replacements=[]; status_updates=[]; changed=0
-        signatures = []
-        for rel,version,local in candidates:
-            parts=Path(rel).parts
-            # Memory is recalled through its own index and is never source evidence.
-            if (any(x.startswith('.') or x.startswith('~$') for x in parts)
-                    or '工作' in parts or '记忆' in parts):
-                continue
-            seen.add(rel)
-            before=cached.get(rel)
-            is_html=Path(rel).suffix.lower() in ('.html','.htm')
-            retry_html=is_html and before and before['error']=='PARSE_UNSUPPORTED'
-            indexed_version=before['version'] if before else None
-            if is_html and indexed_version:
-                # The cache key tracks the extractor revision. References in
-                # sources still use the original content hash or Git object ID.
-                indexed_version=(indexed_version.removesuffix(_HTML_CACHE_SUFFIX)
-                                 if indexed_version.endswith(_HTML_CACHE_SUFFIX) else None)
-            rows=[];status=None;code=None;signature=None
+
+class _PDFLimit(MemoryError):
+    """Stop pypdf visitors, including visitors inside nested PDF forms."""
+
+
+def _pdf_pages(reader, root):
+    from pypdf import PageObject
+    from pypdf.generic import DictionaryObject
+
+    # reader.pages flattens the entire page tree on first access.
+    entries = iter(range(10_000))
+    inherited_keys = ('/Resources', '/MediaBox', '/CropBox', '/Rotate')
+
+    def walk(ref, inherited, depth):
+        if depth > 100 or next(entries, None) is None:
+            raise _PDFLimit('PDF page tree scan limit reached (truncated)')
+        node = ref.get_object()
+        if not isinstance(node, DictionaryObject):
+            return
+        kind = node.get('/Type')
+        if kind == '/Pages' or (kind is None and '/Kids' in node):
+            inherited = inherited | {key: node.raw_get(key) for key in inherited_keys if key in node}
+            for child in node['/Kids']:
+                yield from walk(child, inherited, depth + 1)
+        elif kind == '/Page' or kind is None:
+            page = PageObject(reader)
+            page.indirect_reference = getattr(node, 'indirect_reference', None)
+            page.update({key: val for key, val in inherited.items() if key not in node})
+            page.update(node)
+            yield page
+
+    yield from walk(root, {}, 0)
+
+
+def _extract_pdf(data: bytes, warnings: list[str]) -> list[tuple[str, str]]:
+    from pypdf import PdfReader, apply_configuration
+
+    with apply_configuration(
+        stream_parsing_work_maximum_count=MAX_PDF_OPERATIONS,
+        stream_decoding_work_maximum_length=MAX_FILE_BYTES,
+        array_based_stream_maximum_output_length=MAX_FILE_BYTES,
+        zlib_maximum_output_length=MAX_FILE_BYTES,
+    ), PdfReader(io.BytesIO(data)) as reader:
+        return _read_pdf_pages(reader, warnings)
+
+
+def _read_pdf_pages(reader, warnings: list[str]) -> list[tuple[str, str]]:
+    from pypdf.errors import LimitReachedError
+
+    if reader.is_encrypted:
+        try:
+            ok = reader.decrypt('')
+        except Exception as exc:
+            raise Error('PARSE_LIMITED', 'PDF is encrypted') from exc
+        if not ok:
+            raise Error('PARSE_LIMITED', 'PDF is encrypted')
+    root = reader.root_object['/Pages']
+    budget = _TextBudget(warnings)
+    operations = 0
+
+    def visit_operator(*_):
+        nonlocal operations
+        operations += 1
+        if operations > MAX_PDF_OPERATIONS:
+            raise _PDFLimit('PDF content operation limit reached (truncated)')
+
+    try:
+        for n, page in enumerate(_pdf_pages(reader, root), 1):
+            if n > MAX_PDF_PAGES:
+                total = root.get('/Count', 0)
+                description = f'{total} pages' if isinstance(total, int) and total >= n else f'at least {n} pages'
+                warnings.append(f'PDF has {description}; only the first {MAX_PDF_PAGES} were read (truncated)')
+                break
+            if not budget.remaining:
+                warnings.append(f'Text truncated after {MAX_TEXT_CHARS} characters')
+                break
+            pieces = []
+            remaining = budget.remaining
+
+            def visit_text(text, *_):
+                nonlocal remaining
+                if text:
+                    pieces.append(text[:remaining])
+                    remaining -= len(pieces[-1])
+                    if len(pieces[-1]) < len(text):
+                        raise _PDFLimit(f'Text truncated after {MAX_TEXT_CHARS} characters')
+
             try:
-                path=self.w.path(rel)
-                kind,project_id,status=self.w.classify(rel)
-                approved_versions = set()
-                for approved_path, hashes in approvals.get(rel.casefold(), {}).items():
-                    if approved_path != rel:
-                        # Case folding finds possible aliases. The filesystem decides identity.
-                        try:
-                            if not path.samefile(self.w.path(approved_path)):
-                                continue
-                        except (OSError, Error):
-                            continue
-                    approved_versions.update(hashes)
-                content=None
-                if local is None:
-                    signature = _stat_signature(path)
-                    if (not strict and before and before['signature'] == signature
-                            and indexed_version and not indexed_version.startswith('git:')
-                            and before['error'] in (None, 'PARSE_UNSUPPORTED', 'PARSE_LIMITED')
-                            and not retry_html):
-                        version = indexed_version
+                text = page.extract_text(visitor_operand_before=visit_operator, visitor_text=visit_text) or ''
+            except _PDFLimit as exc:
+                budget.add(f'page:{n}', ''.join(pieces))
+                warnings.append(str(exc))
+                break
+            except LimitReachedError:
+                warnings.append(f'PDF page {n} exceeded parsing limits (truncated)')
+                break
+            except Exception:
+                warnings.append(f'PDF page {n} could not be read (skipped)')
+                continue
+            if not text or text.isspace():
+                warnings.append(f'PDF page {n} has no extractable text (skipped)')
+            elif not budget.add(f'page:{n}', text):
+                break
+    except _PDFLimit as exc:
+        warnings.append(str(exc))
+    if not budget.chunks:
+        message = next((warning for warning in warnings if 'truncated' in warning), None)
+        raise Error('PARSE_LIMITED', message or 'PDF has no extractable text on any scanned page; OCR required')
+    return budget.chunks
+
+
+def _cap_chunks(chunks: list[tuple[str, str]], warnings: list[str]) -> list[tuple[str, str]]:
+    budget = _TextBudget(warnings)
+    for locator, text in chunks:
+        if not budget.add(locator, text):
+            break
+    return budget.chunks
+
+
+def extract_bytes(data: bytes, suffix: str, *, sheet: str | None = None) -> tuple[list[tuple[str, str]], list[str]]:
+    """Extract ``(locator, text)`` chunks from in-memory file bytes.
+
+    Returns ``(chunks, warnings)``. Raises ``PARSE_LIMITED`` (too big / nothing
+    extractable), ``PARSE_UNSUPPORTED`` or ``PARSE_ERROR`` (corrupt input).
+    """
+    if len(data) > MAX_FILE_BYTES:
+        raise Error('PARSE_LIMITED', f'File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit')
+    suffix = (suffix or '').lower()
+    if suffix and not suffix.startswith('.'):
+        suffix = '.' + suffix
+    if suffix not in SUPPORTED_SUFFIXES:
+        raise Error('PARSE_UNSUPPORTED', f'Unsupported format: {suffix}')
+    warnings: list[str] = []
+    try:
+        if suffix in ('.md', '.txt'):
+            text = _decode_text(data, warnings)
+            if len(text) > MAX_TEXT_CHARS:
+                warnings.append(f'Text truncated after {MAX_TEXT_CHARS} characters')
+                text = text[:MAX_TEXT_CHARS]
+            chunks = [(f'line:{i}', line) for i, line in enumerate(text.splitlines(), 1) if line.strip()]
+        elif suffix in ('.html', '.htm'):
+            parser = _HTMLExtractor()
+            parser.feed(_decode_text(data, warnings))
+            parser.close()
+            chunks = _cap_chunks(parser.chunks(), warnings)
+        elif suffix == '.docx':
+            chunks = _extract_docx(data, warnings)
+        elif suffix == '.xlsx':
+            chunks = _extract_xlsx(data, sheet, warnings)
+        else:
+            chunks = _extract_pdf(data, warnings)
+    except Error:
+        raise
+    except Exception as exc:
+        raise Error('PARSE_ERROR', f'Cannot read {suffix} file: {type(exc).__name__}') from exc
+    return chunks, warnings
+
+
+def _read_limited(path: Path) -> bytes:
+    """Read a file for parsing, refusing oversized files before loading them."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise Error('NOT_FOUND', f'Cannot read file: {path.name}') from exc
+    if size > MAX_FILE_BYTES:
+        raise Error('PARSE_LIMITED', f'File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit')
+    try:
+        return read_shared_bytes(path)
+    except OSError as exc:
+        raise Error('NOT_FOUND', f'Cannot read file: {path.name}') from exc
+
+
+def _split_text(text: str, size: int = CHUNK_STORE_CHARS) -> list[str]:
+    if len(text) <= size:
+        return [text]
+    return [text[i:i + size] for i in range(0, len(text), size)]
+
+
+def _snippet(text: str, terms: list[str], width: int = 160) -> str:
+    flat = re.sub(r'\s+', ' ', text).strip()
+    lowered = flat.lower()
+    pos = -1
+    for term in terms:
+        pos = lowered.find(term.lower())
+        if pos >= 0:
+            break
+    if pos < 0:
+        return flat[:width]
+    start = max(0, pos - width // 4)
+    piece = flat[start:start + width]
+    return ('…' if start > 0 else '') + piece + ('…' if start + width < len(flat) else '')
+
+
+# ------------------------------------------------------------------ retrieval
+class Retrieval:
+    """Incremental document index, search and bounded document reads."""
+
+    def __init__(self, w: Workspace):
+        self.w = w
+
+    # ------------------------------------------------------------------ roots
+    def _projects(self, project_id=None) -> list[tuple[str, str]]:
+        if project_id is not None and (not isinstance(project_id, str) or not project_id):
+            raise Error('INVALID_ARGUMENT', 'project_id must be a non-empty string')
+        with self.w.db().connect() as conn:
+            if project_id is not None:
+                row = conn.execute('SELECT project_id, path FROM projects WHERE project_id = ?', (project_id,)).fetchone()
+                if row is None:
+                    raise Error('NOT_FOUND', 'Unknown project')
+                rows = [row]
+            else:
+                rows = conn.execute('SELECT project_id, path FROM projects ORDER BY project_id').fetchall()
+        return [(row['project_id'], Path(row['path']).as_posix()) for row in rows]
+
+    def _scopes(self, project_id, include_public: bool, include_drafts: bool):
+        """Return [(root_key, workspace-relative base, prune_drafts)] to index/search."""
+        scopes = []
+        for pid, rel in self._projects(project_id):
+            scopes.append((f'project:{pid}', rel, True))
+            if include_drafts:
+                scopes.append((f'project:{pid}:drafts', f'{rel}/{DRAFTS_DIR}', False))
+        if include_public:
+            for key, rel in PUBLIC_ROOTS:
+                scopes.append((key, rel, False))
+        return scopes
+
+    # ------------------------------------------------------------------- walk
+    def _walk(self, rel_base: str, prune_drafts: bool) -> dict[str, tuple[Path, os.stat_result]]:
+        base = self.w.path(rel_base)
+        found: dict[str, tuple[Path, os.stat_result]] = {}
+        if not base.is_dir() or is_path_alias(base):
+            return found
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            here = Path(dirpath)
+            top = here == base
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if not name.startswith(('.', '~$'))
+                and name not in PRUNED_DIRS
+                and not (prune_drafts and top and name == DRAFTS_DIR)
+                and not is_path_alias(here / name)
+            )
+            for name in sorted(filenames):
+                if name.startswith(('.', '~$')) or Path(name).suffix.lower() not in SUPPORTED_SUFFIXES:
+                    continue
+                path = here / name
+                try:
+                    if is_path_alias(path):
+                        continue
+                    info = path.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                rel = f'{rel_base}/{path.relative_to(base).as_posix()}'
+                found[rel] = (path, info)
+        return found
+
+    # ------------------------------------------------------------------ index
+    @staticmethod
+    def _delete_path(conn, root_key: str, rel: str) -> None:
+        conn.execute(
+            'DELETE FROM doc_fts WHERE rowid IN (SELECT chunk_id FROM doc_chunks WHERE root_key = ? AND rel_path = ?)',
+            (root_key, rel),
+        )
+        conn.execute('DELETE FROM doc_chunks WHERE root_key = ? AND rel_path = ?', (root_key, rel))
+        conn.execute('DELETE FROM doc_files WHERE root_key = ? AND rel_path = ?', (root_key, rel))
+
+    def _index_file(self, root_key: str, rel: str, path: Path, info: os.stat_result) -> str:
+        """Parse one file and replace its index rows. Returns its warning text."""
+        status, warning, sha, chunks = 'indexed', '', '', []
+        try:
+            if info.st_size > MAX_FILE_BYTES:
+                status = 'skipped'
+                warning = f'File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB limit (not indexed)'
+            else:
+                data = read_shared_bytes(path)
+                sha = sha256_bytes(data)
+                chunks, warns = extract_bytes(data, path.suffix)
+                warning = '; '.join(warns)
+        except Error as exc:
+            status, warning, chunks = 'error', f'{exc.code}: {exc.message}', []
+        except OSError as exc:
+            # Unreadable right now (locked/removed): leave no row so a later run retries.
+            return f'Cannot read file: {type(exc).__name__}'
+        title = Path(rel).name
+        title_fts = cjk_index_text(title)
+        with self.w.db().connect(write=True) as conn:
+            self._delete_path(conn, root_key, rel)
+            conn.execute(
+                'INSERT INTO doc_files(root_key, rel_path, mtime_ns, size, sha256, status, warning, indexed_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                (root_key, rel, info.st_mtime_ns, info.st_size, sha, status, warning, now()),
+            )
+            for locator, text in chunks:
+                for k, piece in enumerate(_split_text(text), 1):
+                    cur = conn.execute(
+                        'INSERT INTO doc_chunks(root_key, rel_path, title, locator, text, sha256) VALUES (?, ?, ?, ?, ?, ?)',
+                        (root_key, rel, title, locator if k == 1 else f'{locator}#{k}', piece, sha),
+                    )
+                    cid = cur.lastrowid
+                    conn.execute(
+                        'INSERT INTO doc_fts(rowid, chunk_id, root_key, title, text) VALUES (?, ?, ?, ?, ?)',
+                        (cid, cid, root_key, title_fts, cjk_index_text(piece)),
+                    )
+        return warning
+
+    def update_index(self, project_id=None, *, include_public=False, include_drafts=False) -> dict:
+        scopes = self._scopes(project_id, include_public, include_drafts)
+        indexed = updated = removed = 0
+        warnings: list[str] = []
+        with self.w.lock('retrieval-index'):
+            with self.w.db().connect() as conn:
+                known = {}
+                for root_key, _, _ in scopes:
+                    known[root_key] = {
+                        row['rel_path']: (row['mtime_ns'], row['size'], row['warning'])
+                        for row in conn.execute(
+                            'SELECT rel_path, mtime_ns, size, warning FROM doc_files WHERE root_key = ?', (root_key,)
+                        )
+                    }
+            for root_key, rel_base, prune in scopes:
+                seen = self._walk(rel_base, prune)
+                existing = known[root_key]
+                stale = [rel for rel in existing if rel not in seen]
+                if stale:
+                    with self.w.db().connect(write=True) as conn:
+                        for rel in stale:
+                            self._delete_path(conn, root_key, rel)
+                    removed += len(stale)
+                for rel in sorted(seen):
+                    path, info = seen[rel]
+                    indexed += 1
+                    cached = existing.get(rel)
+                    if cached is not None and cached[0] == info.st_mtime_ns and cached[1] == info.st_size:
+                        warning = cached[2]
                     else:
-                        content = read_shared_bytes(path)
-                        version = hashlib.sha256(content).hexdigest()
-                        if not before or before['signature'] != signature:
-                            signatures.append((root, rel, signature))
-                    if version in approved_versions:
-                        status = 'approved'
-                elif approved_versions:
-                    content = git.read_version(observation['commit'], local)
-                    if hashlib.sha256(content).hexdigest() in approved_versions:
-                        status = 'approved'
-                if before and indexed_version==version:
-                    if before['error'] is None:
-                        if before['status']!=status:status_updates.append((status,rel))
+                        warning = self._index_file(root_key, rel, path, info)
+                        updated += 1
+                    if warning:
+                        warnings.append(f'{rel}: {warning}')
+            if project_id is None:
+                removed += self._drop_orphans({pid for pid, _ in self._projects()})
+        if len(warnings) > MAX_WARNINGS:
+            extra = len(warnings) - MAX_WARNINGS
+            warnings = warnings[:MAX_WARNINGS] + [f'... and {extra} more warnings']
+        return {'indexed_files': indexed, 'updated_files': updated, 'removed_files': removed, 'warnings': warnings}
+
+    def _drop_orphans(self, project_ids: set[str]) -> int:
+        """Remove index rows of projects that no longer exist."""
+        with self.w.db().connect() as conn:
+            keys = [row['root_key'] for row in conn.execute("SELECT DISTINCT root_key FROM doc_files WHERE root_key LIKE 'project:%'")]
+        orphans = []
+        for key in keys:
+            pid = key[len('project:'):]
+            if pid.endswith(':drafts'):
+                pid = pid[: -len(':drafts')]
+            if pid not in project_ids:
+                orphans.append(key)
+        count = 0
+        if orphans:
+            with self.w.db().connect(write=True) as conn:
+                for key in orphans:
+                    rels = [r['rel_path'] for r in conn.execute('SELECT rel_path FROM doc_files WHERE root_key = ?', (key,))]
+                    for rel in rels:
+                        self._delete_path(conn, key, rel)
+                    count += len(rels)
+        return count
+
+    # ----------------------------------------------------------------- search
+    def search(
+        self,
+        query: str,
+        project_id=None,
+        *,
+        include_public=False,
+        include_drafts=False,
+        limit=20,
+        offset=0,
+    ) -> dict:
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 500:
+            raise Error('INVALID_ARGUMENT', 'query must be 1-500 characters')
+        _int_arg(limit, 'limit', 1, 100)
+        _int_arg(offset, 'offset', 0)
+        report = self.update_index(project_id, include_public=include_public, include_drafts=include_drafts)
+        root_keys = [key for key, _, _ in self._scopes(project_id, include_public, include_drafts)]
+        terms = [t.casefold() for t in query.split()]
+        matches: list[dict] = []
+        total = 0
+        if root_keys:
+            where = [f'c.root_key IN ({",".join("?" * len(root_keys))})']
+            params: list = list(root_keys)
+            fts_tokens: list[str] = []
+            for term in terms:
+                tokens = _query_tokens(term)
+                if tokens:
+                    fts_tokens.extend(tokens)
+                else:
+                    where.append("instr(pyfold(c.title || char(10) || c.text), ?) > 0")
+                    params.append(term)
+            if fts_tokens:
+                where.append('c.chunk_id IN (SELECT rowid FROM doc_fts WHERE doc_fts MATCH ?)')
+                params.append(' AND '.join(fts_tokens))
+            sql = (
+                'SELECT c.chunk_id, c.root_key, c.rel_path, c.title, c.locator, c.text, c.sha256 FROM doc_chunks c '
+                f'WHERE {" AND ".join(where)} ORDER BY c.rel_path, c.chunk_id'
+            )
+            with self.w.db().connect() as conn:
+                conn.create_function('pyfold', 1, lambda s: (s or '').casefold(), deterministic=True)
+                for row in conn.execute(sql, params):
+                    haystack = f"{row['title']}\n{row['text']}".casefold()
+                    if not all(term in haystack for term in terms):
                         continue
-                    if before['error'] in ('PARSE_UNSUPPORTED','PARSE_LIMITED') and not retry_html:
-                        failures.append({'path':rel,'code':before['error']})
-                        continue
-                    # Transient I/O or runtime failures should not hide a
-                    # document forever just because its bytes did not change.
-                changed+=1
-                if content is None:content=git.read_version(observation['commit'],local)
-                for loc,body in self._extract_bytes(content,path.suffix):
-                    sid=hashlib.sha256(f'{kind}:{project_id}:{rel}:{loc}'.encode()).hexdigest()[:32]
-                    rows.append((sid,rel,kind,project_id,path.name,loc,body,version,now(),status))
-            except Exception as e:
-                code=e.code if isinstance(e,Error) else 'PARSE_ERROR'
-                failures.append({'path':rel,'code':code})
-                if before and indexed_version==version and before['error']==code:continue
-            # Replacement removes the previous stats row even if the retry
-            # succeeded on the same bytes.
-            if signature is not None and before and before['signature']==signature:
-                signatures.append((root,rel,signature))
-            cache_version=version+_HTML_CACHE_SUFFIX if is_html and version is not None else version
-            replacements.append((rel,cache_version,status,code,rows))
-        removed=(old|cached.keys())-seen
-        if not (replacements or removed or status_updates or signatures):return changed,failures
-        with self.connect() as db:
-            # No file access or parsing inside this write transaction. A path
-            # and its FTS entries are replaced together even if a write fails.
-            for rel in sorted(removed):self._delete_path(db,root,rel,rel in old)
-            for rel,version,status,code,rows in replacements:
-                self._delete_path(db,root,rel,rel in old)
-                db.executemany('INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?)',rows)
-                db.executemany('INSERT INTO terms VALUES (?,?)',[(r[0],r[6]) for r in rows])
-                db.execute('INSERT INTO source_files VALUES (?,?,?,?,?)',(root,rel,version,status,code))
-            for status,rel in status_updates:
-                db.execute('UPDATE sources SET source_status=? WHERE source_path=?',(status,rel))
-                db.execute('UPDATE source_files SET status=? WHERE root=? AND path=?',(status,root,rel))
-            db.executemany('INSERT OR REPLACE INTO source_file_stats VALUES (?,?,?)', signatures)
-        return changed,failures
+                    total += 1
+                    if offset < total <= offset + limit:
+                        key = row['root_key']
+                        pid = None
+                        if key.startswith('project:'):
+                            pid = key[len('project:'):]
+                            if pid.endswith(':drafts'):
+                                pid = pid[: -len(':drafts')]
+                        matches.append(
+                            {
+                                'rel_path': row['rel_path'],
+                                'abs_path': str(self.w.root / row['rel_path']),
+                                'project_id': pid,
+                                'title': row['title'],
+                                'locator': row['locator'],
+                                'snippet': _snippet(row['text'], terms),
+                                'sha256': row['sha256'],
+                            }
+                        )
+        has_more = total > offset + len(matches)
+        return {
+            'matches': matches,
+            'total': total,
+            'has_more': has_more,
+            'next_offset': offset + len(matches) if has_more else None,
+            'warnings': report['warnings'],
+        }
+
+    # ------------------------------------------------------------------- read
+    def _resolve(self, path, project_id) -> tuple[str, Path]:
+        """Resolve an absolute, workspace-relative or project-relative path to (rel, abs)."""
+        if not isinstance(path, str) or not path.strip():
+            raise Error('INVALID_ARGUMENT', 'path must be a non-empty string')
+        path = path.strip()
+        raw = Path(path.replace('\\', '/'))
+        if '..' in raw.parts or '\x00' in path:
+            raise Error('OUT_OF_ROOT', 'Paths cannot contain parent traversal or null bytes')
+        project_rel = None
+        if project_id is not None:
+            (_, project_path), = self._projects(project_id)
+            project_rel = Path(project_path)
+            project_root = self.w.path(project_rel)
+            if project_root != self.w.root / project_rel:
+                raise Error('OUT_OF_ROOT', 'Project directory resolves outside its assigned path')
+        if raw.is_absolute():
+            try:
+                rel = resolve_path(raw).relative_to(self.w.root)
+            except ValueError as exc:
+                raise Error('OUT_OF_ROOT', 'Absolute path is outside the workspace') from exc
+        else:
+            if raw.anchor or PureWindowsPath(path).drive:
+                raise Error('OUT_OF_ROOT', 'Path has an invalid drive or anchor')
+            rel = raw
+            if project_rel is not None and not raw.is_relative_to(project_rel):
+                rel = project_rel / raw
+        target = self.w.path(rel)
+        if project_rel is not None and not (
+            rel.is_relative_to(project_rel) and target.is_relative_to(project_root)
+        ):
+            raise Error('OUT_OF_ROOT', 'Path escapes the requested project')
+        if not target.is_file():
+            raise Error('NOT_FOUND', f'File not found: {path}')
+        return rel.as_posix(), target
 
     @staticmethod
-    def _delete_path(db,root,rel,has_sources):
-        if has_sources:
-            db.execute('DELETE FROM terms WHERE source_id IN (SELECT source_id FROM sources WHERE source_path=?)',(rel,))
-            db.execute('DELETE FROM sources WHERE source_path=?',(rel,))
-        db.execute('DELETE FROM source_files WHERE root=? AND path=?',(root,rel))
-        db.execute('DELETE FROM source_file_stats WHERE root=? AND path=?',(root,rel))
+    def _diff_lines(chunks: list[tuple[str, str]]) -> tuple[list[str], bool]:
+        lines: list[str] = []
+        remaining = MAX_DIFF_CHARS
+        for locator, text in chunks:
+            prefix = f'{locator}: ' if '!' in locator else ''
+            if len(lines) >= MAX_DIFF_LINES or remaining <= len(prefix):
+                return lines, True
+            window = text[:remaining + 1]
+            for line in window.splitlines():
+                size = len(prefix) + len(line) + 1
+                if len(lines) >= MAX_DIFF_LINES:
+                    return lines, True
+                if size > remaining:
+                    if remaining > len(prefix) + 1:
+                        lines.append(prefix + line[:remaining - len(prefix) - 1])
+                    return lines, True
+                lines.append(prefix + line)
+                remaining -= size
+            if len(window) < len(text):
+                return lines, True
+        return lines, False
 
-    def _extract_bytes(self, content, suffix):
-        folder=self.w.path('.workspace/index/parse-temp');folder.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=folder) as temporary:
-            path=Path(temporary)/('source'+suffix)
-            path.write_bytes(content)
-            return extract(path)
+    def _compare(self, other_rel, other_chunks, rel, chunks, max_chars, *, extraction_limited) -> tuple[str, bool]:
+        old, old_limited = self._diff_lines(other_chunks)
+        new, new_limited = self._diff_lines(chunks)
+        truncated = extraction_limited or old_limited or new_limited
+        diff: list[str] = []
+        remaining = max_chars
+        for line in difflib.unified_diff(old, new, fromfile=other_rel, tofile=rel, lineterm=''):
+            size = len(line) + bool(diff)
+            if size > remaining:
+                if not diff:
+                    diff.append(line[:remaining])
+                truncated = True
+                break
+            diff.append(line)
+            remaining -= size
+        if truncated:
+            diff.append('... (diff truncated)')
+        return '\n'.join(diff), truncated
 
-    def read_project_file(self,project_id,path,commit=None):
-        from .git_store import GitStore
-        project=self.w.project_for(project_id)
-        relative=Path(path)
-        if '..' in relative.parts or (relative.anchor and not relative.is_absolute()):raise Error('OUT_OF_ROOT','Path must stay in the selected project')
-        if relative.is_absolute():
-            try: relative=resolve_path(relative).relative_to(self.w.path(project['path']))
-            except ValueError:raise Error('OUT_OF_ROOT','File is outside the selected project') from None
-        elif relative.parts[:1]==('项目',):
-            try: relative=relative.relative_to(project['path'])
-            except ValueError:raise Error('INVALID_SCOPE','File belongs to another project') from None
-        if not relative.parts:
-            raise Error('INVALID_SCOPE','Path is not a managed knowledge path')
-        target=self.w.path(project['path']+'/'+relative.as_posix())
-        git=GitStore(self.w,project_id)
-        version=commit
-        if commit is not None or git.enabled:
-            if version is None:version=git.observe(include_status=False)['commit']
-            content=git.read_version(version,relative.as_posix())
-        else:
-            if not target.is_file():raise Error('NOT_FOUND','Project file missing')
-            content=read_shared_bytes(target)
-        result={'project_id':project_id,'path':relative.as_posix(),'source_path':project['path']+'/'+relative.as_posix(),'commit':version,
-                'sha256':hashlib.sha256(content).hexdigest()}
-        try:
-            chunks=self._extract_bytes(content,target.suffix)
-            return {**result,'readability':'readable','chunks':[{'locator':loc,'text':text} for loc,text in chunks],'text':'\n'.join(text for _,text in chunks)}
-        except Exception as e:
-            return {**result,'readability':'limited' if isinstance(e,Error) and e.code=='PARSE_LIMITED' else 'unsupported' if isinstance(e,Error) and e.code=='PARSE_UNSUPPORTED' else 'error','code':e.code if isinstance(e,Error) else 'PARSE_ERROR','chunks':[],'text':''}
+    def read_document(
+        self,
+        path: str,
+        project_id=None,
+        *,
+        start=1,
+        count=100,
+        sheet=None,
+        compare_to=None,
+        max_chars=32000,
+    ) -> dict:
+        """Read content in 1-based chunks.
 
-    def compare_project_file(self,project_id,path,before,after=None):
-        old=self.read_project_file(project_id,path,before)
-        new=self.read_project_file(project_id,path,after)
-        return {'before':old,'after':new,'diff':'\n'.join(difflib.unified_diff(old['text'].splitlines(),new['text'].splitlines(),fromfile=before,tofile=new['commit'] or 'working')) if old['readability']==new['readability']=='readable' else None}
-
-    def clause(self,scope):
-        self.w.scope(scope)
-        clauses=[]; args=[]
-        if scope['include_company']: clauses.append("scope_type='company'")
-        if scope['include_professional']: clauses.append("scope_type='professional'")
-        if scope['project_ids']:
-            clauses.append('(scope_type=\'project\' AND project_id IN ('+','.join('?' for _ in scope['project_ids'])+'))')
-            args.extend(scope['project_ids'])
-        return '('+' OR '.join(clauses or ['0'])+')',args
-    def search(self,query,scope,limit=20,strict=False,offset=0):
-        if not isinstance(query,str):raise Error('INVALID_ARGUMENT','Query length must be 1–500')
-        query=query.strip()
-        if not 1<=len(query)<=500:raise Error('INVALID_ARGUMENT','Query length must be 1–500')
-        if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:
-            raise Error('INVALID_ARGUMENT','Invalid pagination')
-        clause,args=self.clause(scope)
-        if type(strict) is not bool: raise Error('INVALID_ARGUMENT','strict must be a boolean')
-        report=self.update(scope, strict=strict)
-        if offset >= 2**63:
-            return {'matches':[],'index':report}
-        with self.connect() as db:
-            # Literal matching keeps punctuation and SQL/FTS operators as data.
-            if len(query)>=3:
-                literal='"'+query.replace('"','""')+'"'
-                condition='source_id IN (SELECT source_id FROM terms WHERE terms MATCH ?)'
-                match=literal
+        Pass next_start back unchanged as start (with the same path and sheet)
+        until has_more is false. It can encode an offset within a chunk when
+        max_chars cuts that chunk. Offsets count Unicode characters.
+        """
+        _int_arg(start, 'start', 1)
+        _int_arg(count, 'count', 1)
+        _int_arg(max_chars, 'max_chars', 1)
+        if sheet is not None and not isinstance(sheet, str):
+            raise Error('INVALID_ARGUMENT', 'sheet must be a string')
+        rel, target = self._resolve(path, project_id)
+        other = self._resolve(compare_to, project_id) if compare_to is not None else None
+        data = _read_limited(target)
+        chunks, warnings = extract_bytes(data, target.suffix, sheet=sheet)
+        total = len(chunks)
+        offset, index = divmod(start, _READ_CURSOR_STRIDE)
+        if offset and (not 1 <= index <= total or offset >= len(chunks[index - 1][1])):
+            raise Error('INVALID_ARGUMENT', 'start is not a valid continuation for this document')
+        index -= 1
+        sliced: list[dict] = []
+        used = 0
+        while index < total and len(sliced) < count:
+            locator, text = chunks[index]
+            remaining = max_chars - used
+            pending = len(text) - offset
+            if sliced and pending > remaining:
+                break
+            size = min(pending, remaining)
+            sliced.append({'locator': locator, 'text': text[offset:offset + size]})
+            used += size
+            if size < pending:
+                offset += size
+                break
+            index += 1
+            offset = 0
+        has_more = index < total
+        result = {
+            'path': rel,
+            'abs_path': str(target),
+            'sha256': sha256_bytes(data),
+            'chunks': sliced,
+            'total_chunks': total,
+            'start': start,
+            'returned': len(sliced),
+            'has_more': has_more,
+            'next_start': (offset * _READ_CURSOR_STRIDE + index + 1) if has_more else None,
+            'warnings': warnings,
+        }
+        if other is not None:
+            other_rel, other_target = other
+            other_data = _read_limited(other_target)
+            other_chunks, other_warnings = extract_bytes(other_data, other_target.suffix, sheet=sheet)
+            extraction_limited = any('truncated' in warning for warning in warnings + other_warnings)
+            if other_chunks == chunks and (not extraction_limited or other_data == data):
+                diff, truncated = '', False
             else:
-                condition='instr(lower(snippet),lower(?))>0'
-                match=query
-            rows=db.execute('SELECT * FROM sources WHERE '+clause+' AND ('+condition+
-                            ' OR instr(lower(title),lower(?))>0) ORDER BY rowid LIMIT ? OFFSET ?',
-                            args+[match,query,limit,offset]).fetchall()
-        return {'matches':[dict(r) for r in rows],'index':report}
-
-    def _read_git_source(self, value, path):
-        from .git_store import GitStore
-
-        git = GitStore(self.w, value['project_id'])
-        local = Path(value['source_path']).relative_to(git.project['path']).as_posix()
-        expected = value['sha256'][4:]
-        try:
-            if git.enabled and path.is_file():
-                content = read_shared_bytes(path)
-                oid = git.blob_oid(local, content)
-                if oid is not None:
-                    if oid != expected:
-                        raise Error('STALE_INDEX', 'Original changed; search again')
-                    return content
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        observation = git.observe(include_status=False)
-        if observation['files'].get(local) != expected:
-            raise Error('STALE_INDEX', 'Original changed; search again')
-        return git.read_version(observation['commit'], local)
-
-    def read(self,source_id,scope,expected_hash=None):
-        clause,args=self.clause(scope)
-        with self.connect() as db:
-            row=db.execute('SELECT * FROM sources WHERE source_id=? AND '+clause,[source_id]+args).fetchone()
-        if row is None: raise Error('NOT_FOUND','Source not found in authorized scope')
-        value=dict(row)
-        if expected_hash is not None and value['sha256']!=expected_hash:
-            raise Error('STALE_INDEX','The cited version was replaced; search for current evidence')
-        self.w.allowed(value['source_path'],scope)
-        path=self.w.path(value['source_path'])
-        if value['sha256'].startswith('git:'):
-            content=self._read_git_source(value,path)
-        else:
-            try:
-                content=read_shared_bytes(path)
-            except FileNotFoundError:
-                raise Error('STALE_INDEX','Original changed; update index and search again') from None
-            if hashlib.sha256(content).hexdigest()!=value['sha256']:
-                raise Error('STALE_INDEX','Original changed; update index and search again')
-        chunks=dict(self._extract_bytes(content,path.suffix))
-        if value['locator'] not in chunks: raise Error('STALE_INDEX','Locator no longer exists')
-        value['snippet']=chunks[value['locator']]
-        return value
+                diff, truncated = self._compare(
+                    other_rel, other_chunks, rel, chunks, max_chars, extraction_limited=extraction_limited,
+                )
+            result.update(
+                {
+                    'compare_to': other_rel,
+                    'compare_sha256': sha256_bytes(other_data),
+                    'diff': diff,
+                    'diff_truncated': truncated,
+                }
+            )
+            result['warnings'] = warnings + [f'compare_to: {w}' for w in other_warnings]
+        return result

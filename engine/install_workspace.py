@@ -17,25 +17,7 @@ from aiws.platform_runtime import is_path_alias
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-# Fingerprints of the default rules shipped before AIWS became mandatory.
-# Migration only: workspaces installed before managed-rules fingerprints
-# existed have no record, so this list is the only way to distinguish a stale
-# default copy from user-customized rules. New installs record the SHA-256 of
-# the rules they wrote in .workspace/config.json and never consult this list
-# again; extend it only while old workspaces still lack that record.
-PREVIOUS_RULES = {
-    '6a06c5f04f4ce42779e3dd4e813db281f1ce25667777c82dfdc466cd5fede42e',
-    '9b505413a1100adece787c914105c6b1333e41a9676bf25af449e8923ec1dbca',
-    'e15002aa8e8f547820d42f1d2ae2bf53a94986cecdcc28e7819dbdfce883a9a7',
-    'd3e48aa4c2b5a8c8a2b9a33336d433ea3aa7b914375cec66fe9c03b50ffedf12',
-    '9d774687bddf22119bd79c0f6c25a190dab1e9939559799cb8d158813c3ae65c',
-    '296512125e5d83b55163c9e35ccc3b232f5c60b2ed791f050a2efde37fdc23e3',
-    'd019da8eaf65054ad14618816bd163a1dbdb3a54578555408e59b022d6a60a39',
-    '5c15bbe2d0d763e6706e0c5d0ab6c0717fefd1fcec3076b7e647c60565348e24',
-    '441c79f9f7cbb9c2ea5acee97b5c4cbaa35820ccd2d53160afb084f5a091fbdc',
-    'f7fe38b67f8f2133e25f9b9ab39ca8987e5f38aabd29742de9d23084f6874832',
-    '44848b50cf0403a4f9e0bb061ada4c5f9aaa08dff8c3d6a3e5c8cdf9180f345c',
-}
+PREVIOUS_RULES: set[str] = set()
 
 RULES_FINGERPRINT = "managed_rules_sha256"
 
@@ -127,7 +109,7 @@ def uses_working_legacy_launcher(existing, workspace: Path, **fields) -> bool:
 
 ROOT_ENTRY_RULES = """# AI Workspace
 
-在此目录处理项目工作和查询项目资料，先调用 AIWS MCP 的 `open_work`。归属不明时只问项目；回答后承接原始需求。业务资料通过已绑定的 AIWS 操作，详细约定在 `Workspace/AGENTS.md`。普通问答可直接回答。
+在此目录处理项目工作和查询项目资料，先调用 AIWS MCP 的 `workspace_context`。归属不明时只问项目；回答后承接原始需求。详细约定在 `Workspace/AGENTS.md`。普通问答可直接回答。
 """
 
 
@@ -166,11 +148,43 @@ async def check_mcp(launcher: Path, workspace: Path) -> None:
     async with stdio_client(params) as (receive, send):
         async with ClientSession(receive, send) as session:
             await session.initialize()
-            response = await session.call_tool("list_projects", {"limit": 1})
-    require_mcp_probe_success(response)
+            response = await session.call_tool("workspace_context", {})
+    require_mcp_probe_success(response, workspace)
 
 
-def require_mcp_probe_success(response) -> None:
+def refresh_desktop(workspace: Path, launcher: Path) -> list[dict]:
+    source = Path(__file__).resolve().parent.parent
+    desktop = workspace / '.workspace' / 'desktop'
+    results = []
+    workbuddy_path = Path.home() / '.workbuddy/mcp.json'
+    found = {}
+    if workbuddy_path.is_file():
+        try:
+            path_guard(workbuddy_path, workspace)
+            existing = json.loads(workbuddy_path.read_text(encoding='utf-8-sig')).get('mcpServers', {}).get('aiws', {})
+            bound = existing.get('env', {}).get('AIWS_WORKSPACE')
+            found['workbuddy'] = bool(bound and Path(bound).resolve() == workspace)
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            if (desktop / 'workbuddy' / 'aiws-mcp.json').is_file():
+                results.append(dict(client='workbuddy', status='blocked', detail=str(exc)))
+    for client, registration in (
+        ('dsh', 'binding.json'),
+        ('workbuddy', 'aiws-mcp.json'),
+        ('claude-desktop', 'AIWS.mcpb'),
+    ):
+        if not (desktop / client / registration).is_file() and not found.get(client):
+            continue
+        try:
+            refreshed = configure(client, workspace, launcher, source=source, register=found.get(client, False))
+            if client == 'claude-desktop':
+                refreshed['action'] = '在 Claude Desktop 重新导入更新后的扩展以启用文件工具'
+            results.append(refreshed)
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            results.append(dict(client=client, status='blocked', detail=str(exc)))
+    return results
+
+
+def require_mcp_probe_success(response, workspace: Path | None = None) -> None:
     result = response.structuredContent
     text = next((block.text.strip() for block in response.content if block.type == "text"), "")
     if result is None and text:
@@ -179,13 +193,15 @@ def require_mcp_probe_success(response) -> None:
         except json.JSONDecodeError:
             pass
     if not response.isError and isinstance(result, dict) and result.get("ok") is True:
-        return
+        payload = result.get("result")
+        if workspace is None or (isinstance(payload, dict) and payload.get("workspace") and workspace.samefile(payload["workspace"])):
+            return
     error = result.get("error") if isinstance(result, dict) else None
     detail = ""
     if isinstance(error, dict):
         detail = ": ".join(str(error[key]) for key in ("code", "message") if error.get(key))
     detail = detail or text or "missing success result"
-    raise ValueError(f"MCP list_projects failed: {detail[:1000]}")
+    raise ValueError(f"MCP workspace_context failed: {detail[:1000]}")
 
 
 def install(workspace: Path, agent: str) -> None:
@@ -199,12 +215,6 @@ def install(workspace: Path, agent: str) -> None:
     initialized = not is_path_alias(state) and not is_path_alias(marker) and marker.is_file()
     if workspace.exists() and (not workspace.is_dir() or (any(workspace.iterdir()) and not initialized)):
         raise ValueError("Choose a new or empty workspace directory.")
-
-    legacy = workspace.parent / "aiws_core"
-    if sys.platform != "win32" and initialized and legacy != source and (legacy / "aiws").is_file():
-        from upgrade import adopt_legacy
-        if adopt_legacy(legacy, workspace):
-            launcher = legacy / "aiws"
 
     documents = [
         (workspace / "AGENTS.md", (source / "engine/workspace_rules.md").read_text(encoding="utf-8")),
@@ -248,10 +258,10 @@ def install(workspace: Path, agent: str) -> None:
                 if directories:
                     result["session_directories"] = [str(path) for path in directories]
                     custom = [str(path) for path in directories
-                              if "open_work" not in (path / "AGENTS.md").read_text(encoding="utf-8")]
+                              if "workspace_context" not in (path / "AGENTS.md").read_text(encoding="utf-8")]
                     if custom:
                         result["custom_instructions"] = custom
-                        result["action"] += "。这些目录保留了自定义规则；启用 AIWS 插件，或在自定义规则中指定项目工作先调用 open_work"
+                        result["action"] += "。这些目录保留了自定义规则；启用 AIWS 插件，或在自定义规则中指定项目工作先调用 workspace_context"
                 desktop_results.append(result)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             desktop_results.append(dict(client=client, status='blocked', detail=str(exc)))
@@ -264,7 +274,7 @@ def install(workspace: Path, agent: str) -> None:
         default_rules = source / "engine" / "workspace_rules.md"
         report["custom_rules"] = [
             {"path": path,
-             "action": f"工作区规则是自定义版本，未自动更新；条目记忆（save_memory_note）等新能力要合并新规则后"
+             "action": f"工作区规则是自定义版本，未自动更新；统一记忆与工作入口（workspace_context / manage_memory）等新能力要合并新规则后"
                        f"才会被 Agent 使用。对照 {default_rules} 合并新约定，或备份后删除该文件重新安装。"}
             for path in custom_rules]
     # Windows PowerShell 5.1 can transcode native output through its console code page.
@@ -278,6 +288,9 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--detect"]:
             print(json.dumps(detect(), ensure_ascii=False))
+            sys.exit(0)
+        if sys.argv[1:2] == ['--refresh-desktop']:
+            print(json.dumps(refresh_desktop(Path(sys.argv[2]).resolve(), Path(sys.argv[3]))))
             sys.exit(0)
         install(Path(sys.argv[1]).expanduser().resolve(), sys.argv[2])
     except Exception as exc:

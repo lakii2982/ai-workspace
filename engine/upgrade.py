@@ -13,14 +13,11 @@ import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-# Keep bootstrap dependencies in the original installation. A candidate never
-# replaces or moves its predecessor's interpreter or in-use work files.
 from aiws.core import atomic, put_json
 
 try:
     from aiws.platform_runtime import file_lock, workspace_release_key
 except ModuleNotFoundError as error:
-    # adopt_legacy copies this bootstrap into a predecessor's POSIX venv.
     if os.name == 'nt' or error.name != 'aiws.platform_runtime':
         raise
     import fcntl
@@ -36,9 +33,8 @@ except ModuleNotFoundError as error:
 
 WINDOWS = os.name == 'nt'
 REPOSITORY = 'lakii2982/ai-workspace'
+# The original bootstrap checks this marker literally before it installs a release.
 SCHEMA = 'employee-additive-v1'
-# A release is a source tree, not a data dump. Refuse archives that would
-# exhaust the disk before anything is written outside the scratch directory.
 MAX_MEMBERS = 20000
 MAX_FILE_BYTES = 200 * 1024 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
@@ -60,8 +56,13 @@ def runtime_command(release, *, mcp=False):
     runtime = release / 'engine' / '.venv'
     if WINDOWS:
         module = 'aiws.mcp_server_entry' if mcp else 'aiws'
-        return [str(runtime / 'Scripts' / 'python.exe'), '-X', 'utf8', '-m', module]
+        return [str(runtime_python(release)), '-X', 'utf8', '-m', module]
     return [str(runtime / 'bin' / ('aiws-mcp' if mcp else 'aiws'))]
+
+
+def runtime_python(release):
+    runtime = release / 'engine' / '.venv'
+    return runtime / ('Scripts/python.exe' if WINDOWS else 'bin/python')
 
 
 def installer_command(release, workspace):
@@ -69,6 +70,13 @@ def installer_command(release, workspace):
         return ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                 '-File', release / 'install.ps1', '-Workspace', workspace, '-Agent', 'cli']
     return [release / 'install.sh', workspace, '--agent', 'cli']
+
+
+def refresh_desktop(root, release, workspace):
+    engine = release / 'engine'
+    launcher = root / ('aiws.cmd' if WINDOWS else 'aiws')
+    return json.loads(run([runtime_python(release), '-X', 'utf8', engine / 'install_workspace.py',
+                           '--refresh-desktop', workspace, launcher]))
 
 
 def current(root, state):
@@ -123,11 +131,7 @@ def get_archive(sha, archive):
 
 
 def resolve_main():
-    """Testing seam over the preview channel resolution.
-
-    Production upgrade paths call ``resolve_channel`` directly; this wrapper
-    keeps the pinning contract (``AIWS_UPGRADE_SHA``) testable without network.
-    """
+    """Testing seam over the preview channel resolution."""
     return resolve_channel('preview')[0]
 
 
@@ -145,14 +149,7 @@ def branch_missing(ref):
 
 
 def resolve_channel(channel=None):
-    """Resolve the release channel to a commit SHA.
-
-    ``stable`` is the default and follows the published release branch.
-    ``preview`` follows main. Until the first release creates ``stable``,
-    the stable channel falls back to main so existing installs can upgrade.
-    ``AIWS_UPGRADE_SHA`` pins an installation to one reviewed commit; the
-    journal records the archive checksum either way.
-    """
+    """Resolve the release channel to a commit SHA."""
     pinned = os.environ.get('AIWS_UPGRADE_SHA')
     if pinned:
         if not re.fullmatch(r'[0-9a-f]{40}', pinned):
@@ -171,10 +168,6 @@ def resolve_channel(channel=None):
         except HTTPError as error:
             if error.code == 404:
                 continue
-            # The commits API answers 422 for a branch that does not exist yet.
-            # Only fall back after the branches API confirms the ref is missing;
-            # permission, rate-limit or server errors must never silently
-            # switch the release channel.
             if error.code == 422 and branch_missing(ref):
                 continue
             raise
@@ -187,7 +180,6 @@ def resolve_channel(channel=None):
 def prepare(root, sha, scratch):
     releases = root / '.aiws-releases'
     target = releases / sha
-    # Different workspaces may upgrade to the same release concurrently.
     with file_lock(releases / 'build.lock'):
         ready = target / '.ready'
         if ready.is_file() and ready.read_text() == sha:
@@ -198,7 +190,6 @@ def prepare(root, sha, scratch):
             raise ValueError('Release requires a dedicated data migration')
         if WINDOWS and not (source / 'install.ps1').is_file():
             raise ValueError('Release does not include a Windows installer')
-        # A venv embeds its absolute installation path. Build at its final path.
         if target.exists():
             if (target.is_symlink() or getattr(target, 'is_junction', lambda: False)()
                     or not (target / '.building').is_file()):
@@ -213,8 +204,12 @@ def prepare(root, sha, scratch):
         return target
 
 
-def cli(release, workspace, *args):
+def cli(release, workspace, *args, hold_migration=False):
     env = {**os.environ, 'AIWS_WORKSPACE': str(workspace)}
+    env['AIWS_INTERNAL_CANDIDATE_VERIFY'] = '1'
+    env.pop('AIWS_HOLD_V1_MIGRATION', None)
+    if hold_migration:
+        env['AIWS_HOLD_V1_MIGRATION'] = str(workspace)
     raw = run([*runtime_command(release), '--workspace', workspace, *args], env)
     result = json.loads(raw)
     if not result['ok']:
@@ -222,29 +217,158 @@ def cli(release, workspace, *args):
     return result['result']
 
 
-def verify(release, workspace, expected):
-    actual = cli(release, workspace, 'doctor')
-    if any(key == 'changed_artifacts' or key.startswith('changed_artifacts/')
-           for key in actual.get('truncation', {})):
-        raise ValueError('Workspace verification failed: incomplete file fingerprints')
-    for key in ('sqlite', 'projects', 'jobs'):
-        if actual[key] != expected[key]:
-            raise ValueError(f'Workspace verification failed: {key}')
-    if sorted(actual['changed_artifacts']) != sorted(expected['changed_artifacts']):
-        raise ValueError('Workspace verification failed: file fingerprints')
-    tasks = cli(release, workspace, 'job', 'list', '--params', '{"limit":1,"status":null}')
-    if tasks['items']:
-        cli(release, workspace, 'job', 'resume', '--params', json.dumps({'jid': tasks['items'][0]['job_id']}))
+def is_v2_release(release: Path) -> bool:
+    return (release / 'engine/aiws/db.py').is_file()
+
+
+def verify(release, workspace, *, hold_migration=False):
+    init_result = cli(release, workspace, 'init', hold_migration=hold_migration)
+    health = cli(release, workspace, 'doctor', '--fast')
+    if health.get('healthy') is not True or health.get('sqlite') != 'ok':
+        raise ValueError(f'Workspace verification failed: {health}')
+    cli(release, workspace, 'task', 'list', '--params', '{"limit":1,"status":"all"}')
+    return init_result, health
+
+
+def restore_trial(previous, workspace, backup, trial, *, legacy):
+    if legacy:
+        # The v1 CLI's public restore disables Feishu authority and rejects
+        # corrupt mirrors. The candidate must see the exact backed-up input.
+        from aiws.core import Workspace
+        from aiws.maintenance import Maintenance
+
+        staged = Workspace(trial)
+        staged.root.mkdir()
+        Maintenance(staged)._extract(backup['path'], staged)
+    else:
+        cli(previous, workspace, 'restore', '--params', json.dumps(
+            dict(archive=backup['path'], destination=str(trial))))
+
+
+def finish_migration(workspace, *, rollback, finalize=None):
+    from aiws.migration import finish_upgrade_migration
+
+    finish_upgrade_migration(workspace, rollback=rollback, finalize=finalize)
+
+
+def legacy_undo_pending(workspace, record):
+    return (record.get('schema_version') == 1
+            and (workspace / '.workspace/migrations/v1-to-v2-undo').is_dir())
+
+
+def legacy_commit_pending(root, state, record):
+    if record.get('schema_version') != 1 or record.get('phase') != 'complete':
+        return False
+    release = current(root, state)
+    return release.name == record.get('target') and is_v2_release(release)
+
+
+def recover_activation(workspace, state, record, phase, **details):
+    def restore_launcher():
+        restore_pointer(state / 'active', record['previous'])
+        record.update(phase=phase, **details)
+        put_json(state / 'upgrade.json', record)
+
+    if record.get('migration_undo') or record.get('schema_version') == 1:
+        # A candidate subprocess can outlive its launcher. End activation
+        # under the same lock that the subprocess uses to check its journal.
+        finish_migration(workspace, rollback=True, finalize=restore_launcher)
+    else:
+        restore_launcher()
+
+
+_BOOTSTRAP_SHIM = '''# AI WorkSpace v2 bootstrap
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parents[1]
+release = root / '.aiws-releases' / {target!r}
+runtime = release / 'engine' / '.venv'
+python = runtime / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+command = [str(python), '-X', 'utf8', str(release / 'engine/upgrade.py'), *sys.argv[1:]]
+os.environ['AIWS_BOOTSTRAP_ROOT'] = str(root)
+if os.name == 'nt':
+    from aiws.platform_runtime import bind_child_process_lifetime
+    bind_child_process_lifetime()
+    sys.exit(subprocess.call(command))
+os.execv(command[0], command)
+'''
+
+
+def install_legacy_bootstrap(root, release):
+    bootstrap = root / 'engine/upgrade.py'
+    if not WINDOWS and '/.aiws-releases/bootstrap.py"' in (root / 'aiws').read_text(encoding='utf-8'):
+        bootstrap = root / '.aiws-releases/bootstrap.py'
+    with file_lock(release.parent / 'build.lock'):
+        if bootstrap.is_symlink() or not bootstrap.is_file():
+            raise ValueError('Cannot replace the legacy launcher bootstrap')
+        original = bootstrap.read_text(encoding='utf-8')
+        if original.startswith('# AI WorkSpace v2 bootstrap\n'):
+            return
+        if "SCHEMA = 'employee-additive-v1'" not in original or 'def verify(release, workspace, expected):' not in original:
+            raise ValueError('Unrecognized legacy launcher bootstrap')
+        if not runtime_python(release).is_file() or not (release / 'engine/upgrade.py').is_file():
+            raise ValueError('Candidate bootstrap runtime is incomplete')
+        atomic(bootstrap, _BOOTSTRAP_SHIM.format(target=release.name).encode(), sync=True)
+
+
+def legacy_activation_command(release, workspace, record, operation):
+    root = release.parent.parent
+    _, state = directories(root, workspace)
+    launcher = root / ('engine/upgrade.py' if WINDOWS else 'aiws')
+    if Path(os.environ.get('AIWS_LAUNCHER', '')) != launcher or current(root, state) != release:
+        raise ValueError('Legacy activation must run through the installed AIWS launcher')
+    previous = record['previous']
+    if previous is not None and not re.fullmatch(r'[0-9a-f]{40}', previous):
+        raise ValueError('Invalid previous release')
+    previous = root if previous is None else release.parent / previous
+    if operation != ('init',):
+        return cli(previous, workspace, *operation)
+
+    # v1 has already checked its own verification view. Validate v2 against
+    # the archived input before the final v1 backfill call can change live data.
+    with tempfile.TemporaryDirectory(dir=state) as stage:
+        trial = Path(stage) / 'trial'
+        restore_trial(previous, workspace, record['backup'], trial, legacy=True)
+        verify(release, trial)
+    rules_note(release, workspace)
+    # This subprocess runs while the original launcher is holding session.lock.
+    install_legacy_bootstrap(root, release)
+    try:
+        result, _ = verify(release, workspace, hold_migration=True)
+    except Exception:
+        finish_migration(workspace, rollback=True)
+        raise
+    return result
+
+
+def refresh_after_activation(root, release, workspace, state, record):
+    if (release / 'engine/install_workspace.py').is_file():
+        try:
+            desktop = refresh_desktop(root, release, workspace)
+        except (OSError, ValueError, RuntimeError) as error:
+            desktop = [{'status': 'blocked', 'detail': str(error)}]
+        if desktop:
+            record['desktop'] = desktop
+            put_json(state / 'upgrade.json', record)
+
+
+def settle_activation(root, workspace, state, record):
+    if record.get('phase') == 'activating':
+        recover_activation(workspace, state, record, 'recovered')
+    elif legacy_commit_pending(root, state, record):
+        finish_migration(workspace, rollback=False)
+        refresh_after_activation(root, current(root, state), workspace, state, record)
+        record['schema_version'] = 2
+        put_json(state / 'upgrade.json', record)
+    elif legacy_undo_pending(workspace, record):
+        recover_activation(workspace, state, record, 'recovered')
 
 
 def rules_note(release, workspace):
-    """Explain when workspace rules predate the release and were left alone.
-
-    Upgrades never overwrite AGENTS.md: a customized copy would lose the
-    user's edits, and agents keep following stale rules silently. New
-    capabilities such as entry memory only activate once the rules mention
-    them, so the upgrade record must say so.
-    """
+    """Explain when customized workspace rules differ from the release defaults."""
     rules = workspace / 'AGENTS.md'
     default = release / 'engine' / 'workspace_rules.md'
     if not rules.is_file() or not default.is_file():
@@ -253,80 +377,62 @@ def rules_note(release, workspace):
         return None
     installer = 'install.ps1' if WINDOWS else 'install.sh'
     return ('工作区 AGENTS.md 与新版默认规则不同，升级未覆盖；'
-            '条目记忆（save_memory_note）等新能力要合并 engine/workspace_rules.md '
-            f'的新约定后才会被 Agent 使用，或备份后重跑 {installer} 更新规则')
+            '请对照 engine/workspace_rules.md 合并 workspace_context / manage_memory 等新约定，'
+            f'或备份后重跑 {installer} 更新规则')
 
 
 def upgrade(root, workspace, state):
-    from aiws.core import Workspace
-    from aiws.maintenance import Maintenance
-
-    previous = current(root, state)
     journal = state / 'upgrade.json'
     marker = state / 'active'
-    # An interrupted activation can only be pending in the short interval
-    # between the atomic pointer write and the final journal update.
     record = json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {}
-    if record.get('phase') == 'activating':
-        restore_pointer(marker, record['previous'])
-        record.update(phase='recovered')
-        put_json(journal, record)
-        previous = current(root, state)
+    settle_activation(root, workspace, state, record)
+    previous = current(root, state)
     sha, channel = resolve_channel()
     if previous.name == sha:
         return {'phase': 'current', 'version': sha, 'channel': channel}
     prior = None if previous == root else previous.name
-    record = dict(schema_version=1, phase='preparing', target=sha, previous=prior, channel=channel)
+    record = dict(schema_version=2, phase='preparing', target=sha, previous=prior, channel=channel)
     put_json(journal, record)
     try:
-        # The bootstrap's runtime supports fast doctor even when the active
-        # or requested release predates the flag. An adopted legacy launcher
-        # can still run this script in its original, older environment.
-        maintenance = Maintenance(Workspace(workspace))
-        verify_backup = getattr(maintenance, 'verify_upgrade_backup', None)
-        live = None
-        if verify_backup is not None:
-            bootstrap_release = Path(__file__).resolve().parents[1]
-            live = cli(bootstrap_release, workspace, 'doctor', '--fast')
-            if live['sqlite'] != 'ok':
-                raise ValueError('Workspace verification failed: sqlite')
-        backup = cli(previous, workspace, 'backup')
+        is_v2_prev = is_v2_release(previous)
+        backup = (
+            cli(previous, workspace, 'backup', '--metadata-only')
+            if is_v2_prev
+            else cli(previous, workspace, 'backup')
+        )
         record.update(phase='backup_created', backup=backup)
         put_json(journal, record)
         with tempfile.TemporaryDirectory(dir=state) as stage:
             scratch = Path(stage)
-            if live is None:
-                restored = cli(previous, workspace, 'restore', '--params', json.dumps(
-                    dict(archive=backup['path'], destination=str(scratch / 'trial'))))
-                live = restored['health']
-            else:
-                live['changed_artifacts'] = verify_backup(backup['path'], scratch)
             candidate = prepare(root, sha, scratch)
+            if not is_v2_release(candidate):
+                raise ValueError('This launcher requires an AI WorkSpace v2 release')
+            trial = scratch / 'trial'
+            restore_trial(previous, workspace, backup, trial, legacy=not is_v2_prev)
+            verify(candidate, trial)
             archive = candidate / '.archive-sha256'
             if archive.is_file():
                 record.update(archive_sha256=archive.read_text().strip())
                 put_json(journal, record)
-            record.update(phase='activating')
+            note = rules_note(candidate, workspace)
+            if note:
+                record.update(workspace_rules=note)
+            record.update(phase='activating', migration_undo=not is_v2_prev)
             put_json(journal, record)
             atomic(marker, sha.encode())
-            verify(current(root, state), workspace, live)
-        # Backfill additive workspace structure (e.g. 记忆/条目/ and MEMORY.md
-        # for projects created before entry memory) with the active release.
-        active = current(root, state)
-        backfilled = cli(active, workspace, 'init').get('memory_backfill')
-        if backfilled:
-            record.update(memory_backfill=backfilled)
-        note = rules_note(active, workspace)
-        if note:
-            record.update(workspace_rules=note)
-        record.update(phase='complete')
-        put_json(journal, record)
-        return record
+            if not is_v2_prev:
+                init_result, _ = verify(candidate, workspace, hold_migration=True)
+                if init_result.get('migrated'):
+                    record.update(migrated=init_result.get('migration'))
+            complete = {**record, 'phase': 'complete'}
+            put_json(journal, complete)
     except Exception as error:
-        restore_pointer(marker, prior)
-        record.update(phase='rolled_back', detail=str(error))
-        put_json(journal, record)
+        recover_activation(workspace, state, record, 'rolled_back', detail=str(error))
         raise
+    if complete['migration_undo']:
+        finish_migration(workspace, rollback=False)
+    refresh_after_activation(root, candidate, workspace, state, complete)
+    return complete
 
 
 def restore_pointer(marker, prior):
@@ -336,45 +442,11 @@ def restore_pointer(marker, prior):
         atomic(marker, prior.encode())
 
 
-def adopt_legacy(root, workspace):
-    """Bootstrap the previous split-directory release in place, retaining its old runtime."""
-    if WINDOWS:
-        return False
-    launcher = root / 'aiws'
-    if not launcher.is_file() or launcher.is_symlink():
-        return False
-    original = launcher.read_bytes()
-    legacy_hash = '13b268aceef2424dfdf025366b91db325a24382cd0235ac6ec08ae8e034e189d'
-    shim = (b'#!/bin/sh\nset -eu\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
-            b'exec "$base/engine/.venv/bin/python" "$base/.aiws-releases/bootstrap.py" "$@"\n')
-    if original == shim:
-        return True
-    if hashlib.sha256(original).hexdigest() != legacy_hash:
-        return False
-    releases, state = directories(root, workspace)
-    state.mkdir(parents=True, exist_ok=True)
-    with file_lock(releases / 'adopt.lock'):
-        if launcher.read_bytes() == shim:
-            return True
-        upgrade(root, workspace, state)
-        atomic(releases / 'legacy-launcher', original)
-        atomic(releases / 'bootstrap.py', Path(__file__).read_bytes())
-        # Replace only after checking the candidate. Preserve the executable bit
-        # across rename; a power loss leaves either launcher runnable.
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
-            temp.write(shim)
-            temp.flush()
-            os.fchmod(temp.fileno(), 0o755)
-            os.fsync(temp.fileno())
-        Path(temp.name).replace(launcher)
-    return True
-
-
 def main():
-    root = Path(__file__).resolve().parents[1]
+    forwarded_root = os.environ.pop('AIWS_BOOTSTRAP_ROOT', None)
+    root = Path(forwarded_root) if forwarded_root else Path(__file__).resolve().parents[1]
     args = sys.argv[1:]
     workspace = Path(os.environ.get('AIWS_WORKSPACE', root.parent / 'Workspace'))
-    # argparse also accepts --workspace after the operation.
     for index, arg in enumerate(args):
         if arg == '--workspace' and index + 1 < len(args):
             workspace = Path(args[index + 1])
@@ -386,7 +458,7 @@ def main():
     _, state = directories(root, workspace)
     state.mkdir(parents=True, exist_ok=True)
     operation = [arg for i, arg in enumerate(args) if arg != '--workspace' and
-                 not arg.startswith('--workspace=') and (i == 0 or args[i-1] != '--workspace')]
+                 not arg.startswith('--workspace=') and (i == 0 or args[i - 1] != '--workspace')]
     session_lock = state / 'session.lock'
     if operation in (['upgrade'], ['upgrade', '--apply']):
         with file_lock(session_lock):
@@ -395,15 +467,15 @@ def main():
         return 0
 
     journal = state / 'upgrade.json'
-    mcp = operation == ['--mcp']
+    mcp = bool(operation) and operation[0] == '--mcp'
+    mcp_args = operation[1:] if mcp else []
     while True:
         with file_lock(session_lock, exclusive=False) as lock:
             interrupted = json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {}
-            if interrupted.get('phase') != 'activating':
+            if (interrupted.get('phase') != 'activating' and not legacy_undo_pending(workspace, interrupted)
+                    and not legacy_commit_pending(root, state, interrupted)):
                 command = runtime_command(current(root, state), mcp=mcp)
                 if mcp:
-                    # Each tool call goes through the launcher and sees the
-                    # latest release. An idle server must not block upgrades.
                     break
                 if WINDOWS:
                     return subprocess.call([*command, *args])
@@ -411,12 +483,10 @@ def main():
                 os.execv(command[0], [*command, *args])
         with file_lock(session_lock):
             interrupted = json.loads(journal.read_text(encoding='utf-8'))
-            if interrupted.get('phase') == 'activating':
-                restore_pointer(state / 'active', interrupted['previous'])
-                put_json(journal, {**interrupted, 'phase': 'recovered'})
+            settle_activation(root, workspace, state, interrupted)
     if WINDOWS:
-        return subprocess.call(command)
-    os.execv(command[0], command)
+        return subprocess.call([*command, *mcp_args])
+    os.execv(command[0], [*command, *mcp_args])
 
 
 if __name__ == '__main__':

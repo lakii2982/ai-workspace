@@ -2,6 +2,13 @@
 
 ## [未发布]
 
+### 兼容性变更
+
+- **v2 本地架构重构**：工作区数据版本升级至 `schema_version: 2`（SQLite `user_version: 2`），同时保留 `engine/upgrade-schema.txt` 中的 `employee-additive-v1` 作为旧版启动器跨版本一键升级的兼容引导标记。本地 SQLite（`.workspace/aiws.sqlite`）统一承载项目、任务、会话、文件快照、发布台账与全文索引；磁盘目录成为文件唯一事实来源。遇到旧版 `schema_version: 1` 工作区时，新版 `init`、升级与核心操作自动执行一次强制迁移（先备份元数据，活跃飞书全量拉取，异常 `job.json` 隔离至 `.workspace/migrations/quarantined/`，失败自动回滚）。
+- **零冲突 MCP 工具分层**：本地 Agent 默认仅暴露 8 个纯领域工具（`workspace_context`、`manage_project`、`manage_task`、`manage_memory`、`publish_deliverable`、`search_documents`、`read_document`、`sync_feishu`），不注入通用文件读写删工具；无本机文件权限的桌面客户端（Claude Desktop、WorkBuddy）通过 `--with-fs` 额外启用 `workspace_write_file` 与 `workspace_file_op`。
+- **统一可读记忆与解耦飞书同步**：合并时间线、记忆条目与场景模板为可自由手改的 Markdown（`记忆/` 与 `模板/`）；飞书同步改由独立 `sync_feishu` 在本地主权威之上按可读列增量双向同步，支持统一超时控制与冲突提示。
+- **检索与安全加固**：内存 `BytesIO` 直接解析文档（加文件大小、页数、单元格数硬上限），PDF 遇单页无文本跳过告警而不整份报废，支持中文 1–2 字精确检索，删除影子 Git、`WarmWorker` 与事后 JSON 切片预算器。
+
 ## [0.4.0] - 2026-12-07
 
 ### 兼容性变更

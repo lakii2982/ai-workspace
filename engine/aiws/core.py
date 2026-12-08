@@ -1,4 +1,6 @@
+"""Core workspace primitives, path safety, atomic writes, and v2 lifecycle."""
 from __future__ import annotations
+
 import contextlib
 import datetime as dt
 import hashlib
@@ -6,287 +8,213 @@ import json
 import os
 import tempfile
 import unicodedata
-from copy import deepcopy
 from pathlib import Path
 
-from .platform_runtime import directory_label, file_lock, invalid_windows_component, is_path_alias, read_shared_bytes, read_utf8, replace_file, resolve_path
+from .platform_runtime import (
+    file_lock,
+    invalid_windows_component,
+    read_shared_bytes,
+    read_utf8,
+    replace_file,
+    resolve_path,
+)
+
+SCHEMA_VERSION = 2
+WORKSPACE_DIRS = (
+    '项目',
+    '公共资料',
+    '模板',
+    '.workspace',
+    '.workspace/locks',
+    '.workspace/backups',
+    '.workspace/migrations',
+)
+
 
 class Error(Exception):
-    def __init__(self, code, message):
-        self.code, self.message = code, message
+    """Structured domain error raised across AIWS core, CLI, and MCP."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
         super().__init__(message)
 
-def normalize_project_name(name):
-    if not isinstance(name, str):
-        raise Error('INVALID_NAME', 'Project name must be one directory component')
-    name = unicodedata.normalize('NFC', name.strip())
-    if not name or '/' in name or '\\' in name or name in ('.', '..'):
-        raise Error('INVALID_NAME', 'Project name must be one directory component')
-    return name
 
-def now():
+def now() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
-def digest(path):
-    return hashlib.sha256(read_shared_bytes(path)).hexdigest()
 
-def atomic(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix='.aiws-', dir=path.parent)
+def sha256_bytes(data: bytes) -> str:
+    """Return the lowercase hex SHA-256 digest of bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(path: str | Path) -> str:
+    """Return the lowercase hex SHA-256 digest of a file using shared reads."""
+    return sha256_bytes(read_shared_bytes(path))
+
+
+def normalize_project_name(name: str) -> str:
+    """Validate and NFC-normalize a single-component project name."""
+    if not isinstance(name, str):
+        raise Error('INVALID_NAME', 'Project name must be one directory component')
+    normalized = unicodedata.normalize('NFC', name.strip())
+    if (
+        not normalized
+        or '/' in normalized
+        or '\\' in normalized
+        or normalized in ('.', '..')
+        or invalid_windows_component(normalized)
+    ):
+        raise Error('INVALID_NAME', 'Project name must be one valid directory component')
+    return normalized
+
+
+def name_key(name: str) -> str:
+    """Canonical case-folded NFC lookup key for project names and aliases."""
+    return unicodedata.normalize('NFC', name.strip()).casefold()
+
+
+def atomic(path: str | Path, data: bytes, *, sync: bool = False) -> None:
+    """Atomically write bytes to path via mkstemp + replace_file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.aiws-', dir=target.parent)
     try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        replace_file(name, path)
-        if os.name != 'nt':
-            d = os.open(path.parent, os.O_RDONLY)
-            try: os.fsync(d)
-            finally: os.close(d)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            if sync:
+                stream.flush()
+                os.fsync(stream.fileno())
+        replace_file(tmp_name, target)
+        if sync and os.name != 'nt':
+            dir_fd = os.open(target.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     finally:
-        if os.path.exists(name): os.unlink(name)
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
-def put_json(path, value):
-    atomic(path, (json.dumps(value, ensure_ascii=False, indent=2)+'\n').encode())
 
-def load(path):
+def put_json(path: str | Path, value: dict | list, *, sync: bool = True) -> None:
+    """Atomically serialize JSON to UTF-8."""
+    payload = (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    atomic(path, payload, sync=sync)
+
+
+def load_json(path: str | Path, *, require_schema: int | None = None) -> dict:
+    """Load a JSON object file using shared reads and uniform error codes."""
+    target = Path(path)
     try:
-        value = json.loads(read_utf8(path))
-    except (FileNotFoundError, NotADirectoryError) as e:
-        raise Error('NOT_FOUND', f'Missing data file: {Path(path).name}') from e
-    except (OSError, ValueError) as e:
-        raise Error('INVALID_DATA', f'Cannot read {Path(path).name}: {type(e).__name__}') from e
-    if not isinstance(value, dict) or value.get('schema_version') != 1:
-        raise Error('SCHEMA_UNSUPPORTED', 'Expected schema_version 1')
+        value = json.loads(read_utf8(target))
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise Error('NOT_FOUND', f'Missing data file: {target.name}') from exc
+    except (OSError, ValueError) as exc:
+        raise Error('INVALID_DATA', f'Cannot read {target.name}: {type(exc).__name__}') from exc
+    if not isinstance(value, dict):
+        raise Error('INVALID_DATA', f'Expected JSON object in {target.name}')
+    if require_schema is not None and value.get('schema_version') != require_schema:
+        raise Error('SCHEMA_UNSUPPORTED', f'Expected schema_version {require_schema} in {target.name}')
     return value
 
 
-def _file_version(path):
-    try:
-        info = path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 class Workspace:
-    def __init__(self, root):
+    """Local v2 workspace root, path guard, process locks, and lifecycle."""
+
+    def __init__(self, root: str | Path):
         self.root = resolve_path(Path(root).expanduser())
         self.state = self.root / '.workspace'
-        self._project_metadata = {}
-        self._project_paths = {}
-        self._job_cache = {}
-        self._remote_projects = None
-        self._remote_project_lookup = {}
+        self.db_path = self.state / 'aiws.sqlite'
 
-    def path(self, relative):
-        p = Path(relative)
-        if p.anchor or '..' in p.parts:
+    def path(self, relative: str | Path, *, allow_external_read: bool = False) -> Path:
+        """Resolve a workspace-relative path safely inside root (unless external read allowed)."""
+        rel = Path(relative)
+        if rel.anchor or '..' in rel.parts:
             raise Error('OUT_OF_ROOT', 'Use a relative path without parent traversal')
-        cursor = self.root
-        for part in p.parts:
+        for part in rel.parts:
             if invalid_windows_component(part):
                 raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
-            cursor = cursor / part
-            if is_path_alias(cursor):
-                raise Error('OUT_OF_ROOT', 'Links are not allowed in managed paths')
-        resolved = resolve_path(self.root / p)
-        if not resolved.is_relative_to(self.root):
+        resolved = resolve_path(self.root / rel)
+        if not allow_external_read and not resolved.is_relative_to(self.root):
             raise Error('OUT_OF_ROOT', 'Path escapes workspace')
         return resolved
 
     @contextlib.contextmanager
-    def lock(self, key):
+    def lock(self, key: str):
+        """Acquire a cross-process named lock under .workspace/locks."""
         folder = self.path('.workspace/locks')
         folder.mkdir(parents=True, exist_ok=True)
-        name = hashlib.sha256(key.encode()).hexdigest()
-        with file_lock(folder / name):
-            # Read-modify-write callers must start from the state protected by
-            # the lock, even if they read the same record while waiting for it.
-            if key.startswith('job:'):
-                self.invalidate_job_cache(key.removeprefix('job:'))
-            elif key == 'projects':
-                self.invalidate_projects_cache()
+        digest_name = sha256_bytes(key.encode('utf-8'))
+        with file_lock(folder / digest_name):
             yield
 
-    def invalidate_job_cache(self, jid):
-        self._job_cache.pop(jid, None)
+    def db(self):
+        """Return a Database accessor bound to this workspace."""
+        from .db import Database
 
-    def invalidate_projects_cache(self):
-        self._project_metadata.clear()
-        self._project_paths.clear()
-        self._remote_projects = None
-        self._remote_project_lookup.clear()
-        # Task validation depends on registered project paths and scope.
-        self._job_cache.clear()
+        return Database(self)
 
-    def read_job(self, jid, path, validate):
-        version = _file_version(path)
-        cached = self._job_cache.get(jid)
-        if cached is not None and cached[0] == version and all(
-                _file_version(self.path(relative)) == known for relative, known in cached[2]):
-            job = cached[1]
-            # A referenced file or directory can become an alias even though
-            # the task and project metadata have not changed.
-            for artifact in job['artifacts']:
-                self.path(artifact['path'])
-            return deepcopy(job)
-        self.invalidate_job_cache(jid)
-        if version is None:
-            raise Error('NOT_FOUND', 'Job not found')
-        job = validate(load(path))
-        # Keep only validated snapshots and never associate bytes read during a
-        # concurrent replacement with the replacement file's version.
-        projects = []
-        for pid in job['scope']['project_ids']:
-            meta = self._project_paths.get(pid)
-            known = self._project_metadata.get(meta)
-            if known is None:
-                return job
-            projects.append((meta.relative_to(self.root), known[0]))
-        if job['job_id'] == jid and _file_version(path) == version:
-            self._job_cache[jid] = version, deepcopy(job), projects
-        return job
+    def init(self) -> dict:
+        """Initialize a v2 workspace or run forced v1->v2 migration if needed."""
+        for relative in WORKSPACE_DIRS:
+            self.path(relative).mkdir(parents=True, exist_ok=True)
+        with self.lock('workspace'):
+            config_path = self.path('.workspace/config.json')
+            if config_path.exists():
+                config = load_json(config_path)
+                version = config.get('schema_version')
+                if version == 1:
+                    from .migration import Migration
 
-    def _read_project_metadata(self, meta):
-        version = _file_version(meta)
-        cached = self._project_metadata.get(meta)
-        if cached is not None and cached[0] == version:
-            return deepcopy(cached[1])
-        self._project_metadata.pop(meta, None)
-        data = load(meta)
-        if version is not None and _file_version(meta) == version:
-            self._project_metadata[meta] = version, deepcopy(data)
-        return data
+                    report = Migration(self).migrate_v1_to_v2()
+                    return {
+                        'workspace': str(self.root),
+                        'schema_version': SCHEMA_VERSION,
+                        'migrated': True,
+                        'migration': report,
+                    }
+                if version != SCHEMA_VERSION:
+                    raise Error('SCHEMA_UNSUPPORTED', f'Unsupported workspace schema_version: {version}')
+                self.db().initialize()
+                return {
+                    'workspace': str(self.root),
+                    'schema_version': SCHEMA_VERSION,
+                    'migrated': False,
+                }
+            self.db().initialize()
+            put_json(
+                config_path,
+                {'schema_version': SCHEMA_VERSION, 'name': 'AI WorkSpace', 'created_at': now()},
+                sync=True,
+            )
+            return {
+                'workspace': str(self.root),
+                'schema_version': SCHEMA_VERSION,
+                'migrated': False,
+            }
 
-    def path_lock_key(self, relative):
-        return 'file:' + os.path.normcase(self.path(relative).relative_to(self.root).as_posix())
+    def ensure_ready(self) -> dict:
+        """Verify workspace is v2 ready; force one-time v1->v2 migration when v1 detected."""
+        config_path = self.path('.workspace/config.json')
+        if not config_path.exists():
+            raise Error('NOT_FOUND', 'Workspace not initialized; run init first')
+        config = load_json(config_path)
+        version = config.get('schema_version')
+        if version == 1:
+            with self.lock('workspace'):
+                config = load_json(config_path)
+                version = config.get('schema_version')
+                if version == 1:
+                    from .migration import Migration
 
-    def init(self):
-        for p in ['公司知识/公司档案','公司知识/产品与技术','公司知识/经营管理','公司知识/规章制度','公司知识/公司资质','专业知识/项目管理','专业知识/供应链管理','专业知识/招投标','专业知识/经营分析','专业知识/文档模板','项目','跨项目专题','待整理'] + ['.workspace/'+p for p in ['index','jobs','locks','history','backups']]:
-            self.path(p).mkdir(parents=True, exist_ok=True)
-        with self.lock('config'):
-            p = self.path('.workspace/config.json')
-            if not p.exists(): put_json(p, {'schema_version':1,'name':'AI WorkSpace','created_at':now()})
-            else: load(p)
-        from .memories import backfill
-        backfilled = backfill(self)
-        # Backfill scanned the project list; do not leave that snapshot cached
-        # on a long-lived instance (init historically never populated it).
-        self.invalidate_projects_cache()
-        return {'workspace':str(self.root),'schema_version':1,'memory_backfill':backfilled}
-
-    def projects(self):
-        from .remote_store import enabled, RemoteStore
-        if enabled(self):
-            if self._remote_projects is None:
-                self._remote_projects = RemoteStore(self).projects()
-            return deepcopy(self._remote_projects)
-        result, paths = [], {}
-        for meta in sorted(self.path('项目').rglob('.project.json')):
-            meta = self.path(meta.relative_to(self.root))
-            data = self._read_project_metadata(meta)
-            pid = data.get('project_id')
-            if not isinstance(pid,str) or not pid.startswith('PRJ-') or pid in paths:
-                raise Error('DUPLICATE_PROJECT','Invalid or duplicate project identity')
-            paths[pid] = meta
-            result.append({**data,'path':meta.parent.relative_to(self.root).as_posix()})
-        self._project_paths = paths
-        return result
-
-    def project_for(self,project_id):
-        from .remote_store import enabled,RemoteStore
-        if enabled(self):
-            if project_id not in self._remote_project_lookup:
-                remote=RemoteStore(self);row=remote.read_row('projects',project_id)
-                if not row:raise Error('INVALID_SCOPE','Unknown project')
-                self._remote_project_lookup[project_id] = remote.decode('projects',row)
-            return deepcopy(self._remote_project_lookup[project_id])
-        meta = self._project_paths.get(project_id)
-        if meta is not None:
-            relative = meta.relative_to(self.root)
-            if self.path(relative).exists():
-                value = self._read_project_metadata(meta)
-                if value.get('project_id') == project_id:
-                    return {**value, 'path': relative.parent.as_posix()}
-        value=next((p for p in self.projects() if p['project_id']==project_id),None)
-        if not value:raise Error('INVALID_SCOPE','Unknown project')
-        return value
-
-    def project_query(self,query='',limit=20,offset=0):
-        if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise Error('INVALID_ARGUMENT','Invalid pagination')
-        from .remote_store import enabled,RemoteStore
-        if enabled(self):
-            remote=RemoteStore(self)
-            conditions=[] if not query else [[('项目ID' if query.startswith('PRJ-') else '项目名称'),'intersects',query]]
-            page=remote.transport.rows('projects',conditions=conditions,limit=limit,offset=offset,projection=['项目ID','项目名称','状态','项目目录'])
-            return {'items':[{'project_id':r['项目ID'],'name':r['项目名称'],'status':{'待启动':'new','进行中':'active','暂停':'paused','已完成':'completed','已归档':'archived'}.get((r.get('状态') or [''])[0],'unknown'),'path':r['项目目录']} for r in page['items']], 'has_more':page['has_more'],'next_offset':offset+limit if page['has_more'] else None}
-        rows=[p for p in self.projects() if not query or any(query.casefold() in x.casefold() for x in [p['project_id'],p['name']]+p.get('aliases',[]))]
-        return {'items':[{k:p[k] for k in ('project_id','name','status','path')} for p in rows[offset:offset+limit]],'has_more':len(rows)>offset+limit,'next_offset':offset+limit if len(rows)>offset+limit else None}
-
-    def project_create(self, name):
-        from .remote_store import enabled, RemoteStore
-        name = normalize_project_name(name)
-        with self.lock('projects'):
-            projects = self.projects()
-            if any(p['name']==name for p in projects):raise Error('CONFLICT','Project name exists')
-            if not invalid_windows_component(name) and self.path('项目/'+name).exists():
-                raise Error('CONFLICT','Project directory already exists')
-            pid = 'PRJ-'+str(max([int(p['project_id'][4:]) for p in projects]+[0])+1).zfill(4)
-            target = self.path('项目/'+pid+'_'+directory_label(name))
-            if target.exists():raise Error('CONFLICT','Project directory already exists')
-            target.mkdir()
-            for sub in ['资料','工作','成果','记忆','记忆/条目']: (target/sub).mkdir()
-            data = {'schema_version':1,'project_id':pid,'name':name,'aliases':[],'status':'active'}
-            self.invalidate_projects_cache()
-            put_json(target/'.project.json',data)
-            atomic(target/'记忆/TIMELINE.md',f'# {name} 时间线\n\n项目编号：{pid}\n'.encode())
-            from .memories import Memories
-            atomic(target/'记忆/MEMORY.md',Memories.index_text(data,[]).encode())
-            atomic(target/'PROJECT.md',f'# {name}\n\n项目编号：{pid}\n\n## 背景\n待补充\n\n## 目标\n待补充\n\n## 范围\n本项目资料与成果\n\n## 关键角色\n本地用户：确认与验收\n\n## 当前里程碑\n已立项\n\n## 有效决策\n暂无\n\n## 待确认事项\n暂无\n\n## 权威资料目录\n资料/\n'.encode())
-            if enabled(self):
-                RemoteStore(self).write('projects',pid,{**data,'path':target.relative_to(self.root).as_posix()})
-            created=next(p for p in self.projects() if p['project_id']==pid)
-        # Git stays opt-in (AGENTS.md), but the caller must see that it is off.
-        return {**created,'git':{'enabled':False,'hint':'Call initialize_project_git to enable change tracking for this project'}}
-
-    def scope(self, scope):
-        required = {'include_company', 'include_professional', 'project_ids'}
-        supported = required | {'topic_ids'}
-        if not isinstance(scope, dict) or not required <= scope.keys() <= supported:
-            raise Error('INVALID_SCOPE', 'Explicit complete scope required')
-        topic_ids = scope.get('topic_ids', [])
-        if (any(type(scope[key]) is not bool for key in ('include_company', 'include_professional'))
-                or any(not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)
-                       for ids in (scope['project_ids'], topic_ids))):
-            raise Error('INVALID_SCOPE', 'Incorrect scope field types')
-        for project_id in scope['project_ids']:
-            self.project_for(project_id)
-        if topic_ids:
-            raise Error('INVALID_SCOPE', 'V1 topic registration not enabled; use explicit project scopes')
-        # Job records and creation requests persist this same scope object.
-        scope.setdefault('topic_ids', topic_ids)
-        return scope
-
-    def classify(self, relative):
-        parts = Path(relative).parts
-        if not parts:
-            raise Error('INVALID_SCOPE', 'Path is not a managed knowledge path')
-        if parts[0]=='公司知识': return 'company',None,'original'
-        if parts[0]=='专业知识': return 'professional',None,'original'
-        if len(parts)>=3 and parts[0]=='项目':
-            meta=self.path(str(Path(*parts[:2])/'.project.json'))
-            if meta.exists():
-                p=self.project_for(self._read_project_metadata(meta)['project_id'])
-                if not Path(relative).is_relative_to(p['path']):raise Error('INVALID_SCOPE','Project path drift')
-                status='draft' if '工作' in parts else 'archived' if '归档' in parts else 'original'
-                return 'project',p['project_id'],status
-        raise Error('INVALID_SCOPE','Not a registered knowledge location')
-
-    def allowed(self, relative, scope, drafts=False):
-        self.path(relative)
-        kind,pid,status = self.classify(relative)
-        ok = (kind=='company' and scope['include_company']) or (kind=='professional' and scope['include_professional']) or (kind=='project' and pid in scope['project_ids'])
-        if not ok or (status=='draft' and not drafts): raise Error('INVALID_SCOPE','Source outside permitted scope')
-        return kind,pid,status
+                    Migration(self).migrate_v1_to_v2()
+                    config = load_json(config_path)
+                    version = config.get('schema_version')
+        if version != SCHEMA_VERSION:
+            raise Error('SCHEMA_UNSUPPORTED', f'Unsupported workspace schema_version: {version}')
+        if not self.db_path.is_file():
+            raise Error('INVALID_DATA', 'Workspace database aiws.sqlite is missing; run doctor or restore')
+        return config

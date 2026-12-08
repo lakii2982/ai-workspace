@@ -1,0 +1,523 @@
+"""Tests for v2 installer, desktop client tool exposure, and release upgrader."""
+from __future__ import annotations
+
+import io
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tarfile
+import tomllib
+import zipfile
+
+import pytest
+
+import desktop_install
+import install_workspace
+import upgrade as upgrader
+from aiws.core import put_json
+from aiws.service import Service
+
+ROOT = Path(__file__).resolve().parents[2]
+V1_BOOTSTRAP_COMMIT = '3275ee0027c61090928d0848a9c048a51ea83609'
+
+
+def _make_release_tar(sha: str, *, schema: str = upgrader.SCHEMA, include_runtime=False) -> bytes:
+    buf = io.BytesIO()
+    prefix = f'ai-workspace-{sha}'
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        def add_bytes(rel: str, data: bytes, mode: int = 0o644):
+            info = tarfile.TarInfo(f'{prefix}/{rel}')
+            info.size = len(data)
+            info.mode = mode
+            tar.addfile(info, io.BytesIO(data))
+
+        add_bytes('engine/upgrade-schema.txt', (schema + '\n').encode('utf-8'))
+        if include_runtime:
+            for path in (ROOT / 'engine/aiws').glob('*.py'):
+                add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes())
+            add_bytes('engine/upgrade.py', (ROOT / 'engine/upgrade.py').read_bytes())
+        else:
+            add_bytes('engine/aiws/db.py', (ROOT / 'engine/aiws/db.py').read_bytes())
+        add_bytes('install.sh', b'#!/bin/sh\nexit 0\n', 0o755)
+        add_bytes('install.ps1', b'exit 0\n')
+        add_bytes('engine/workspace_rules.md', (ROOT / 'engine/workspace_rules.md').read_bytes())
+    return buf.getvalue()
+
+
+def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path / 'home'))
+    (tmp_path / 'home').mkdir()
+
+    ws = tmp_path / 'Workspace'
+    install_workspace.install(ws, 'cli,codex,claude')
+
+    rules = (ws / 'AGENTS.md').read_text(encoding='utf-8')
+    assert 'AIWS 项目' in rules
+    assert 'workspace_context' in rules
+    assert (ws / 'CLAUDE.md').read_text(encoding='utf-8').strip() == '@AGENTS.md'
+
+    # Codex config & skills updated without checkout_draft/commit_draft.
+    codex_toml = tomllib.loads((ws / '.codex' / 'config.toml').read_text(encoding='utf-8'))
+    aiws_cfg = codex_toml['mcp_servers']['aiws']
+    assert '--with-fs' not in aiws_cfg['args']
+    assert set(aiws_cfg['tools']) == set(desktop_install.ROUTINE_AGENT)
+
+    claude_mcp = json.loads((ws / '.mcp.json').read_text(encoding='utf-8'))
+    assert '--with-fs' not in claude_mcp['mcpServers']['aiws']['args']
+
+    docx_skill = (ws / '.claude/skills/aiws-docx/SKILL.md').read_text(encoding='utf-8')
+    assert 'checkout_draft' not in docx_skill and 'commit_draft' not in docx_skill
+    assert 'workspace_context' in docx_skill
+
+    launcher = ROOT / ('aiws.cmd' if os.name == 'nt' else 'aiws')
+
+    # Desktop sandbox clients receive --with-fs; DSH receives the exact 8 zero-conflict tools.
+    wb = desktop_install.configure('workbuddy', ws, launcher, activate=False, source=ROOT)
+    wb_json = json.loads(Path(wb['package']).read_text(encoding='utf-8'))
+    assert '--with-fs' in wb_json['mcpServers']['aiws']['args']
+
+    cd = desktop_install.configure('claude-desktop', ws, launcher, activate=False, source=ROOT)
+    with zipfile.ZipFile(cd['package']) as zf:
+        if desktop_install.WINDOWS:
+            binding = json.loads(zf.read('server/binding.json'))
+            assert '--with-fs' in binding['args']
+        else:
+            launch_sh = zf.read('server/launch').decode('utf-8')
+            assert '--with-fs' in launch_sh
+
+    dsh = desktop_install.configure('dsh', ws, launcher, activate=False, source=ROOT)
+    dsh_binding = json.loads((Path(dsh['package']) / 'binding.json').read_text(encoding='utf-8'))
+    assert {t['name'] for t in dsh_binding['tools']} == set(desktop_install.ROUTINE_AGENT)
+
+    doubao = desktop_install.configure('doubao', ws, launcher, activate=False, source=ROOT)
+    with zipfile.ZipFile(doubao['package']) as zf:
+        assert 'aiws/SKILL.md' in zf.namelist()
+
+
+def test_path_guard_rejects_symlink(tmp_path):
+    target = tmp_path / 'real.json'
+    target.write_text('{}', encoding='utf-8')
+    link = tmp_path / 'link.json'
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip('Symlinks require elevated privileges on this Windows host')
+    with pytest.raises(ValueError, match='regular configuration path'):
+        desktop_install.path_guard(link, tmp_path)
+
+
+def test_existing_desktop_registrations_update_in_place(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: home))
+    ws = tmp_path / 'Workspace'
+    launcher = ROOT / ('aiws.cmd' if os.name == 'nt' else 'aiws')
+    desktop = ws / '.workspace/desktop'
+    v1_entry = desktop_install.launcher_entry(launcher, ws)
+    registered = {
+        'mcpServers': {
+            'aiws': {'type': 'stdio', **v1_entry, 'timeout': 83,
+                     'env': {**v1_entry['env'], 'SHARED_SETTING': 'preserved'}},
+            'other': {'command': 'user-server'},
+        },
+        'preferences': {'prompt': False},
+    }
+    workbuddy = home / '.workbuddy/mcp.json'
+    package = desktop / 'workbuddy/aiws-mcp.json'
+    for path in (package, workbuddy):
+        put_json(path, registered)
+    binding = desktop / 'dsh/binding.json'
+    put_json(binding, {'tools': [{'name': 'open_work'}, {'name': 'checkout_draft'}],
+                       'user_config': {'preserve': True}})
+    put_json(binding.parent / 'package.json', {'custom': 'user data', 'dsh': {'bundle': {'extra': True}}})
+    assert {result['client'] for result in install_workspace.refresh_desktop(ws, launcher)} == {'dsh', 'workbuddy'}
+    for path in (package, workbuddy):
+        current = json.loads(path.read_text(encoding='utf-8'))
+        installed = current['mcpServers']['aiws']
+        assert installed['args'] == [*v1_entry['args'], '--with-fs']
+        assert installed['env'] == registered['mcpServers']['aiws']['env']
+        assert installed['timeout'] == 83
+        assert current['mcpServers']['other'] == registered['mcpServers']['other']
+        assert current['preferences'] == registered['preferences']
+    current = json.loads(binding.read_text(encoding='utf-8'))
+    assert {tool['name'] for tool in current['tools']} == set(desktop_install.ROUTINE_AGENT)
+    assert current['user_config'] == {'preserve': True}
+    saved_package = json.loads((binding.parent / 'package.json').read_text(encoding='utf-8'))
+    assert saved_package['custom'] == 'user data'
+    assert saved_package['dsh']['bundle'] == {'extra': True, 'patch': './cordis.patch.yml'}
+
+
+def test_upgrade_fast_backup_and_candidate_trial_rollback(tmp_path, monkeypatch):
+    root = tmp_path / 'core'
+    root.mkdir()
+    (root / 'engine').mkdir()
+    (root / 'engine/aiws').mkdir()
+    (root / 'engine/aiws/db.py').touch()
+    (root / 'engine/upgrade-schema.txt').write_text(upgrader.SCHEMA + '\n', encoding='utf-8')
+    (root / 'engine/workspace_rules.md').write_text((ROOT / 'engine/workspace_rules.md').read_text(encoding='utf-8'), encoding='utf-8')
+
+    ws = tmp_path / 'ws'
+    Service(ws).call('init', {})
+    pid = Service(ws).call('manage_project', {'action': 'create', 'name': '升级项目'})['project_id']
+    assert pid == 'PRJ-0001'
+
+    sha = 'a' * 40
+    releases, state = upgrader.directories(root, ws)
+    state.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv('AIWS_UPGRADE_SHA', sha)
+
+    def fake_runtime_cmd(release, *, mcp=False):
+        mod = 'aiws.mcp_server_entry' if mcp else 'aiws'
+        return [sys.executable, '-X', 'utf8', '-m', mod]
+
+    def fake_run(argv, env=None):
+        # Skip heavy venv creation during install step inside unit test.
+        if str(argv[0]).endswith(('install.sh', 'install.ps1')) or (len(argv) >= 5 and str(argv[4]).endswith('install.ps1')):
+            return ''
+        res = subprocess.run(argv, env={**os.environ, **(env or {}), 'PYTHONPATH': str(ROOT / 'engine')},
+                             capture_output=True, encoding='utf-8')
+        if res.returncode:
+            raise RuntimeError((res.stderr or res.stdout)[-1000:])
+        return res.stdout
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.close()
+
+    tar_bytes = _make_release_tar(sha)
+    monkeypatch.setattr(upgrader, 'runtime_command', fake_runtime_cmd)
+    monkeypatch.setattr(upgrader, 'run', fake_run)
+    monkeypatch.setattr(upgrader, 'urlopen', lambda url, timeout=90: _FakeResp(tar_bytes))
+
+    result = upgrader.upgrade(root, ws, state)
+    assert result['phase'] == 'complete'
+    assert result['target'] == sha
+    assert result['backup']['metadata_only'] is True
+    assert Path(result['backup']['path']).is_file()
+    assert upgrader.current(root, state).name == sha
+
+    second = upgrader.upgrade(root, ws, state)
+    assert second['phase'] == 'current' and second['version'] == sha
+
+    # Rollback when new release verification fails.
+    sha2 = 'b' * 40
+    monkeypatch.setenv('AIWS_UPGRADE_SHA', sha2)
+    monkeypatch.setattr(upgrader, 'urlopen', lambda url, timeout=90: _FakeResp(_make_release_tar(sha2)))
+    monkeypatch.setattr(upgrader, 'verify', lambda release, workspace: (_ for _ in ()).throw(RuntimeError('boom')))
+    with pytest.raises(RuntimeError, match='boom'):
+        upgrader.upgrade(root, ws, state)
+    assert upgrader.current(root, state).name == sha
+    assert json.loads((state / 'upgrade.json').read_text(encoding='utf-8'))['phase'] == 'rolled_back'
+
+
+def _install_test_runtime(root, dependencies):
+    from pathlib import Path
+    import os
+    import subprocess
+    import venv
+
+    engine = root / 'engine'
+    runtime = engine / '.venv'
+    venv.create(runtime, with_pip=False)
+    python = runtime / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    purelib = Path(subprocess.check_output(
+        [python, '-X', 'utf8', '-c', "import sysconfig;print(sysconfig.get_path('purelib'))"],
+        encoding='utf-8').strip())
+    (purelib / 'aiws-test.pth').write_text(
+        f'import sys, site; site.addsitedir({str(dependencies)!r}); sys.path.insert(0, {str(engine)!r})\n',
+        encoding='utf-8')
+    if os.name != 'nt':
+        launcher = python.parent / 'aiws'
+        launcher.write_text(
+            '#!/bin/sh\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            'exec "$base/python" -X utf8 -m aiws "$@"\n',
+            encoding='utf-8')
+        launcher.chmod(0o755)
+    return python
+
+
+@pytest.fixture
+def installed_v1(tmp_path):
+    original = subprocess.run(
+        ['git', 'archive', V1_BOOTSTRAP_COMMIT, 'engine/upgrade.py', 'engine/upgrade-schema.txt',
+         'engine/aiws', 'aiws', 'aiws.cmd'],
+        cwd=ROOT, capture_output=True, check=False,
+    )
+    if original.returncode:
+        message = 'The checkout does not contain the published v1 bootstrap commit'
+        if os.environ.get('CI'):
+            pytest.fail(message)
+        pytest.skip(message)
+    root = tmp_path / 'installed-v1'
+    root.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(original.stdout)) as package:
+        package.extractall(root, filter='data')
+    dependencies = sysconfig.get_path('purelib')
+    python = _install_test_runtime(root, dependencies)
+    workspace = tmp_path / 'Workspace'
+    command = [python, '-X', 'utf8', '-m', 'aiws', '--workspace', workspace]
+    subprocess.run([*command, 'init'], check=True, capture_output=True)
+    created = json.loads(subprocess.check_output([*command, 'project', 'create', '--name', '旧项目'], encoding='utf-8'))
+    project = created['result']
+    job_params = {'title': '从旧启动器升级', 'goal': '迁移回归', 'scope': {
+        'project_ids': [project['project_id']], 'include_company': False,
+        'include_professional': False, 'topic_ids': [],
+    }}
+    created = json.loads(subprocess.check_output(
+        [*command, 'job', 'create', '--params', json.dumps(job_params)], encoding='utf-8'))
+    return root, workspace, python, dependencies, project, created['result']
+
+
+@pytest.mark.parametrize('fault', ['none', 'failure', 'interrupted'])
+def test_origin_main_v1_one_command_upgrade(installed_v1, tmp_path, monkeypatch, fault):
+    root, workspace, python, dependencies, project, job = installed_v1
+    config = workspace / '.workspace/config.json'
+    timeline = workspace / project['path'] / '记忆/TIMELINE.md'
+    original_config, original_timeline = config.read_bytes(), timeline.read_bytes()
+    sha = 'c' * 40
+    releases, state = upgrader.directories(root, workspace)
+    candidate = releases / sha
+    archive = tmp_path / 'candidate.tar.gz'
+    archive.write_bytes(_make_release_tar(
+        sha, schema=(ROOT / 'engine/upgrade-schema.txt').read_text().strip(), include_runtime=True))
+    monkeypatch.setenv('AIWS_UPGRADE_SHA', sha)
+    script = root / 'engine/upgrade.py'
+    harness = tmp_path / 'start-unmodified-v1.py'
+    # The real v1 module owns locking, backup, preparation, verification and
+    # activation. Substitute only archive transport and dependency installation.
+    harness.write_text(inspect.getsource(_install_test_runtime) + '''
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+script, workspace, archive, dependencies, candidate, fault = sys.argv[1:]
+spec = importlib.util.spec_from_file_location('original_v1_upgrade', script)
+legacy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(legacy)
+legacy.urlopen = lambda *args, **kwargs: open(archive, 'rb')
+original_run = legacy.run
+
+def run(argv, env=None):
+    for arg in argv:
+        if Path(arg).name in ('install.sh', 'install.ps1'):
+            _install_test_runtime(Path(arg).parent, dependencies)
+            return ''
+    output = original_run(argv, env)
+    if str(argv[0]).startswith(candidate + os.sep) and argv[-1] == 'init':
+        if fault == 'failure':
+            raise RuntimeError('injected failure after legacy init migrated live data')
+        if fault == 'interrupted':
+            os._exit(42)
+    return output
+
+legacy.run = run
+sys.argv = [script, '--workspace', workspace, 'upgrade']
+sys.exit(legacy.main())
+''', encoding='utf-8')
+    first = subprocess.run([python, '-X', 'utf8', harness, script, workspace, archive, dependencies, candidate, fault],
+                           capture_output=True, encoding='utf-8', check=False, timeout=30)
+    assert (candidate / '.ready').read_text() == sha
+    assert script.read_text(encoding='utf-8').startswith('# AI WorkSpace v2 bootstrap')
+    assert json.loads(config.read_text(encoding='utf-8'))['schema_version'] == 2
+    undo = workspace / '.workspace/migrations/v1-to-v2-undo'
+    assert undo.is_dir()
+
+    def launch(*operation):
+        output = subprocess.check_output([python, '-X', 'utf8', script, '--workspace', workspace, *operation],
+                                         encoding='utf-8', timeout=30)
+        return json.loads(output)['result']
+
+    if fault == 'none':
+        assert first.returncode == 0, first.stderr or first.stdout
+        assert json.loads(first.stdout)['result']['phase'] == 'complete'
+    else:
+        assert first.returncode == (42 if fault == 'interrupted' else 1), first.stderr or first.stdout
+        old_health = launch('doctor')
+        assert old_health['jobs'] == 1
+        assert config.read_bytes() == original_config
+        assert timeline.read_bytes() == original_timeline
+        assert not (workspace / '.workspace/aiws.sqlite').exists()
+        assert not undo.exists()
+        assert upgrader.current(root, state) == root
+        assert launch('upgrade')['phase'] == 'complete'
+    tasks = launch('task', 'list', '--params', '{"status":"all"}')['items']
+    assert [item['task_id'] for item in tasks] == [job['job_id']]
+    assert upgrader.current(root, state) == candidate
+    assert not undo.exists()
+    assert json.loads(config.read_text(encoding='utf-8'))['schema_version'] == 2
+
+
+def _v1_archive(workspace, archive):
+    manifest = {}
+    with tarfile.open(archive, 'w:gz') as tar:
+        for path in sorted(workspace.rglob('*')):
+            if path.is_file():
+                relative = path.relative_to(workspace).as_posix()
+                tar.add(path, arcname=relative, recursive=False)
+                manifest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        data = json.dumps({'schema_version': 1, 'files': manifest}).encode()
+        info = tarfile.TarInfo('BACKUP_MANIFEST.json')
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    return {'path': str(archive)}
+
+
+@pytest.mark.parametrize('fault', ['trial', 'after_init', 'after_doctor', 'interrupted'])
+def test_v1_activation_faults_restore_data_and_selected_runtime(tmp_path, monkeypatch, fault):
+    root = tmp_path / 'installed-v1'
+    workspace = tmp_path / 'Workspace'
+    config = workspace / '.workspace/config.json'
+    project = workspace / '项目' / '项目'
+    put_json(config, {'schema_version': 1, 'name': '恢复验收'})
+    put_json(project / '.project.json', {
+        'schema_version': 1, 'project_id': 'PRJ-0001', 'name': '项目',
+    })
+    timeline = project / '记忆/TIMELINE.md'
+    timeline.parent.mkdir()
+    timeline.write_bytes('原始内容\n'.encode())
+    original_config, original_timeline = config.read_bytes(), timeline.read_bytes()
+    sha = 'a' * 40
+    releases, state = upgrader.directories(root, workspace)
+    state.mkdir(parents=True)
+    candidate = releases / sha
+    (candidate / 'engine/aiws').mkdir(parents=True)
+    (candidate / 'engine/aiws/db.py').touch()
+    backup = _v1_archive(workspace, tmp_path / 'v1.tar.gz')
+    monkeypatch.setenv('AIWS_UPGRADE_SHA', sha)
+    monkeypatch.setattr(upgrader, 'prepare', lambda *args: candidate)
+    operations = []
+
+    def fake_cli(release, path, operation, *args, hold_migration=False):
+        operations.append((path, operation))
+        if release == root:
+            assert (path, operation) == (workspace, 'backup')
+            return backup
+        if path != workspace:
+            assert config.read_bytes() == original_config
+        if fault == 'trial' and path != workspace:
+            raise RuntimeError('injected failure in trial')
+        if hold_migration:
+            monkeypatch.setenv('AIWS_HOLD_V1_MIGRATION', str(path))
+        else:
+            monkeypatch.delenv('AIWS_HOLD_V1_MIGRATION', raising=False)
+        if operation == 'task':
+            return Service(path).call('manage_task', {'action': 'list', 'status': 'all'})
+        result = Service(path).call(operation, {'fast': True} if operation == 'doctor' else {})
+        if path == workspace:
+            if operation == 'init' and fault == 'after_init':
+                raise RuntimeError('injected failure after init')
+            if operation == 'doctor' and fault == 'after_doctor':
+                raise RuntimeError('injected failure after doctor')
+            if operation == 'doctor' and fault == 'interrupted':
+                raise SystemExit(42)
+        return result
+
+    monkeypatch.setattr(upgrader, 'cli', fake_cli)
+    if fault == 'interrupted':
+        with pytest.raises(SystemExit, match='42'):
+            upgrader.upgrade(root, workspace, state)
+        assert upgrader.current(root, state) == candidate
+        assert json.loads(config.read_text(encoding='utf-8'))['schema_version'] == 2
+        launched = []
+        monkeypatch.setattr(upgrader, 'runtime_command', lambda rel, mcp=False: [str(rel / 'run')])
+        if upgrader.WINDOWS:
+            monkeypatch.setattr(subprocess, 'call', lambda argv: launched.append(argv) or 0)
+        else:
+            monkeypatch.setattr(os, 'execv', lambda executable, argv: launched.append(argv))
+        monkeypatch.setattr(upgrader, '__file__', str(root / 'engine/upgrade.py'))
+        monkeypatch.setattr(sys, 'argv', ['aiws', '--workspace', str(workspace), '--mcp'])
+        upgrader.main()
+        assert launched == [[str(root / 'run')]]
+        expected_phase = 'recovered'
+    else:
+        with pytest.raises(RuntimeError, match='injected failure'):
+            upgrader.upgrade(root, workspace, state)
+        expected_phase = 'rolled_back'
+    assert upgrader.current(root, state) == root
+    assert json.loads((state / 'upgrade.json').read_text(encoding='utf-8'))['phase'] == expected_phase
+    assert config.read_bytes() == original_config
+    assert timeline.read_bytes() == original_timeline
+    assert not (workspace / '.workspace/aiws.sqlite').exists()
+    assert not (project / '记忆/TIMELINE-archive.md').exists()
+    if fault != 'trial':
+        assert [action for path, action in operations if path != workspace] == ['init', 'doctor', 'task']
+
+
+def test_upgrade_migrates_v1_workspace_and_forwards_with_fs(tmp_path, monkeypatch):
+    root = tmp_path / 'core'
+    (root / 'engine').mkdir(parents=True)
+    (root / 'engine/upgrade-schema.txt').write_text('employee-additive-v1\n', encoding='utf-8')
+    (root / 'engine/workspace_rules.md').write_text((ROOT / 'engine/workspace_rules.md').read_text(encoding='utf-8'), encoding='utf-8')
+
+    # Build a v1 workspace.
+    ws = tmp_path / 'v1-ws'
+    (ws / '.workspace' / 'jobs' / 'JOB-0001').mkdir(parents=True)
+    (ws / '项目' / 'PRJ-0001_旧项目' / '资料').mkdir(parents=True)
+    put_json(ws / '.workspace' / 'config.json', {'schema_version': 1, 'name': 'v1'})
+    put_json(ws / '项目' / 'PRJ-0001_旧项目' / '.project.json', {
+        'schema_version': 1, 'project_id': 'PRJ-0001', 'name': '旧项目', 'aliases': [], 'status': 'active',
+    })
+    put_json(ws / '.workspace' / 'jobs' / 'JOB-0001' / 'job.json', {
+        'schema_version': 1, 'job_id': 'JOB-0001', 'title': '旧任务', 'goal': '升级测试',
+        'status': 'in_progress', 'last_agent': 'codex', 'updated_at': '2026-01-01T00:00:00Z',
+        'scope': {'include_company': False, 'include_professional': False, 'project_ids': ['PRJ-0001']},
+        'revision': 1, 'acceptance': [], 'completed': [], 'next_steps': [], 'open_issues': [],
+        'decisions': [], 'artifacts': [], 'sources': [],
+    })
+
+    # Verify upgrade.verify() triggers forced v1->v2 migration when run on the new release.
+    monkeypatch.setattr(upgrader, 'runtime_command', lambda rel, mcp=False: [sys.executable, '-X', 'utf8', '-m', 'aiws'])
+    monkeypatch.setattr(upgrader, 'run', lambda argv, env=None: subprocess.check_output(
+        argv, env={**os.environ, **(env or {}), 'PYTHONPATH': str(ROOT / 'engine')}, encoding='utf-8',
+    ))
+    init_res, health = upgrader.verify(ROOT, ws)
+    assert init_res['migrated'] is True
+    assert health['healthy'] is True
+    assert json.loads((ws / '.workspace' / 'config.json').read_text(encoding='utf-8'))['schema_version'] == 2
+
+    # Verify --mcp --with-fs passes --with-fs through upgrade launcher.
+    captured = []
+    if os.name == 'nt':
+        monkeypatch.setattr(subprocess, 'call', lambda argv: captured.append(argv) or 0)
+    else:
+        monkeypatch.setattr(os, 'execv', lambda path, argv: captured.append(argv))
+    monkeypatch.setattr(sys, 'argv', [str(root / 'engine/upgrade.py'), '--workspace', str(ws), '--mcp', '--with-fs'])
+    monkeypatch.setattr(upgrader, '__file__', str(root / 'engine/upgrade.py'))
+    upgrader.main()
+    assert captured and '--with-fs' in captured[0]
+
+    shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def test_refresh_desktop_regenerates_claude_desktop_bundle_with_fs(tmp_path):
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    launcher = ROOT / ('aiws.cmd' if os.name == 'nt' else 'aiws')
+    bundle = ws / '.workspace/desktop/claude-desktop/AIWS.mcpb'
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    # Seed a legacy v1 Claude Desktop bundle that lacked --with-fs.
+    with zipfile.ZipFile(bundle, 'w') as archive:
+        archive.writestr('manifest.json', json.dumps({'name': 'aiws'}))
+        archive.writestr('server/launch', '#!/bin/sh\nexec aiws --mcp\n')
+
+    refreshed = install_workspace.refresh_desktop(ws, launcher)
+    claude_entry = next((item for item in refreshed if item.get('client') == 'claude-desktop'), None)
+    assert claude_entry is not None
+    assert claude_entry['status'] == 'awaiting_host_verification'
+    assert '重新导入' in claude_entry['action']
+    with zipfile.ZipFile(bundle) as archive:
+        if os.name == 'nt':
+            binding = json.loads(archive.read('server/binding.json').decode('utf-8'))
+            assert '--with-fs' in binding['args']
+        else:
+            launch = archive.read('server/launch').decode('utf-8')
+            assert '--with-fs' in launch
