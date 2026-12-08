@@ -2,6 +2,8 @@
 
 ## [未发布]
 
+## [1.0.0] - 2026-12-08
+
 ### 兼容性变更
 
 - **v2 本地架构重构**：工作区数据版本升级至 `schema_version: 2`（SQLite `user_version: 2`），同时保留 `engine/upgrade-schema.txt` 中的 `employee-additive-v1` 作为旧版启动器跨版本一键升级的兼容引导标记。本地 SQLite（`.workspace/aiws.sqlite`）统一承载项目、任务、会话、文件快照、发布台账与全文索引；磁盘目录成为文件唯一事实来源。遇到旧版 `schema_version: 1` 工作区时，新版 `init`、升级与核心操作自动执行一次强制迁移（先备份元数据，活跃飞书全量拉取，异常 `job.json` 隔离至 `.workspace/migrations/quarantined/`，失败自动回滚）。
