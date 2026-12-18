@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from .core import Error
+from .platform_runtime import configure_utf8_stdio
 from .service import Service
 
 INSTRUCTIONS = (
@@ -323,6 +324,7 @@ server = build_server(with_fs=False)
 
 
 def main(argv: list[str] | None = None) -> None:
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(prog='aiws-mcp', add_help=True)
     parser.add_argument(
         '--with-fs',

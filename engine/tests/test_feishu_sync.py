@@ -105,6 +105,18 @@ def make_sync(w, fake):
 
 # -- configuration -----------------------------------------------------------
 
+def test_record_list_passes_workspace_relative_posix_output(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    sync.pull()
+    outputs = [argv[argv.index('--output') + 1] for argv in fake.calls if '--output' in argv]
+    assert outputs
+    assert all(output.startswith('.workspace/feishu-cache/') for output in outputs)
+    assert all('\\' not in output for output in outputs)
+
+
 def test_configure_writes_schema_v2(tmp_path):
     w = Workspace(tmp_path)
     w.init()

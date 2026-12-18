@@ -17,6 +17,7 @@ from .platform_runtime import (
     read_utf8,
     replace_file,
     resolve_path,
+    windows_reserved_name,
 )
 
 SCHEMA_VERSION = 2
@@ -56,7 +57,13 @@ def digest(path: str | Path) -> str:
 
 
 def normalize_project_name(name: str) -> str:
-    """Validate and NFC-normalize a single-component project name."""
+    """Validate and NFC-normalize a single-component project name.
+
+    Names are human-facing metadata; the generated directory label sanitizes
+    characters Windows cannot store (``:``, ``?`` ...) via ``directory_label``.
+    Only path traversal, NUL, and Windows reserved device names are rejected
+    on every platform so the same names work on macOS and Windows.
+    """
     if not isinstance(name, str):
         raise Error('INVALID_NAME', 'Project name must be one directory component')
     normalized = unicodedata.normalize('NFC', name.strip())
@@ -64,8 +71,9 @@ def normalize_project_name(name: str) -> str:
         not normalized
         or '/' in normalized
         or '\\' in normalized
+        or '\x00' in normalized
         or normalized in ('.', '..')
-        or invalid_windows_component(normalized)
+        or windows_reserved_name(normalized)
     ):
         raise Error('INVALID_NAME', 'Project name must be one valid directory component')
     return normalized

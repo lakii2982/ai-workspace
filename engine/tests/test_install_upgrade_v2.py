@@ -100,6 +100,23 @@ def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
         assert 'aiws/SKILL.md' in zf.namelist()
 
 
+def test_windows_launcher_entry_quotes_unicode_arguments(monkeypatch):
+    from pathlib import PureWindowsPath
+
+    monkeypatch.setattr(desktop_install, 'WINDOWS', True)
+    root = PureWindowsPath(r'C:\AI WorkSpace\分支 & 资料')
+    workspace = PureWindowsPath(r"C:\用户\O'Neil & 合同")
+    entry = desktop_install.launcher_entry(root / 'aiws.cmd', workspace, with_fs=True)
+    assert entry == {
+        'command': str(root / 'engine/.venv/Scripts/python.exe'),
+        'args': ['-X', 'utf8', str(root / 'engine/upgrade.py'), '--mcp', '--with-fs'],
+        'env': {'AIWS_WORKSPACE': str(workspace)},
+    }
+    command = desktop_install.shell_command([entry['command'], '--workspace', workspace])
+    assert command.endswith(r"'C:\用户\O''Neil & 合同'")
+    assert command.startswith('& ')
+
+
 def test_path_guard_rejects_symlink(tmp_path):
     target = tmp_path / 'real.json'
     target.write_text('{}', encoding='utf-8')
@@ -178,7 +195,7 @@ def test_upgrade_fast_backup_and_candidate_trial_rollback(tmp_path, monkeypatch)
 
     def fake_run(argv, env=None):
         # Skip heavy venv creation during install step inside unit test.
-        if str(argv[0]).endswith(('install.sh', 'install.ps1')) or (len(argv) >= 5 and str(argv[4]).endswith('install.ps1')):
+        if any(Path(arg).name in ('install.sh', 'install.ps1') for arg in argv):
             return ''
         res = subprocess.run(argv, env={**os.environ, **(env or {}), 'PYTHONPATH': str(ROOT / 'engine')},
                              capture_output=True, encoding='utf-8')

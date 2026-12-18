@@ -12,7 +12,7 @@
 
 ### `manage_project(action, project_id?, name?, aliases?, goal?, status?, status_note?, owner?, query='', limit=20, offset=0)`
 - `action`: `create` | `update` | `get` | `list`
-- 名称规范化使用 Unicode NFC，`name_key = NFC + casefold` 全局唯一索引（新建与改名共用校验），拒绝 `/`、`\`、`.`、`..` 及 Windows 保留名。项目名与别名在同一规范键空间内去重，避免后续定位产生歧义。
+- 名称规范化使用 Unicode NFC，`name_key = NFC + casefold` 全局唯一索引（新建与改名共用校验），在所有平台一致拒绝 `/`、`\`、`.`、`..`、NUL 及 Windows 保留设备名（如 `CON`、`NUL.txt`）；`:`、`?` 等仅用于展示的名称字符保留在元数据中，目录名由 `directory_label` 在 Windows 下安全清洗。项目名与别名在同一规范键空间内去重，避免后续定位产生歧义。
 - `status`: `new` | `active` | `paused` | `completed` | `archived`。
 
 ### `manage_task(action, project_id?, task_id?, title?, goal?, status?, working_on?, resume_note?, primary_draft?, completed?, append_completed?, next_steps?, open_issues?, decisions?, acceptance?, metadata?, agent?, session_id?, query='', limit=20, offset=0)`

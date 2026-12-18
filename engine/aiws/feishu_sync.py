@@ -66,7 +66,7 @@ def lark_executable():
 
 
 def _default_runner(argv, cwd, timeout):
-    return subprocess.run(argv, cwd=cwd, capture_output=True, encoding='utf-8', timeout=timeout)
+    return subprocess.run(argv, cwd=cwd, capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
 
 
 class _TimedOut(Exception):
@@ -474,7 +474,7 @@ class FeishuSync:
         fields = PROJECT_COLUMNS if entity == 'projects' else TASK_COLUMNS
         with self._rows_file() as dest:
             args = ['--limit', str(limit), '--offset', str(offset), '--format', 'ndjson',
-                    '--output', str(dest.relative_to(self.w.root))]
+                    '--output', dest.relative_to(self.w.root).as_posix()]
             for field in fields:
                 args += ['--field-id', field]
             result = self._command('+record-list', table, args, deadline)
@@ -486,7 +486,7 @@ class FeishuSync:
         table = self._table_for(entity)
         with self._rows_file() as dest:
             args = ['--limit', '2', '--offset', '0', '--format', 'ndjson',
-                    '--output', str(dest.relative_to(self.w.root)),
+                    '--output', dest.relative_to(self.w.root).as_posix(),
                     '--field-id', key,
                     '--filter-json', json.dumps({'logic': 'and', 'conditions': [[key, '==', value]]},
                                                 ensure_ascii=False)]
