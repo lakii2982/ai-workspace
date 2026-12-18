@@ -13,7 +13,7 @@ import tomllib
 from desktop_install import (
     CLIENTS, codex_config, configure, config_json, detect, launcher_command, launcher_entry, office_skills, path_guard, save,
 )
-from aiws.platform_runtime import is_path_alias
+from aiws.platform_runtime import is_path_alias, resolve_path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -153,7 +153,7 @@ async def check_mcp(launcher: Path, workspace: Path) -> None:
 
 
 def refresh_desktop(workspace: Path, launcher: Path) -> list[dict]:
-    source = Path(__file__).resolve().parent.parent
+    source = resolve_path(Path(__file__).resolve().parent.parent)
     desktop = workspace / '.workspace' / 'desktop'
     results = []
     workbuddy_path = Path.home() / '.workbuddy/mcp.json'
@@ -163,7 +163,7 @@ def refresh_desktop(workspace: Path, launcher: Path) -> list[dict]:
             path_guard(workbuddy_path, workspace)
             existing = json.loads(workbuddy_path.read_text(encoding='utf-8-sig')).get('mcpServers', {}).get('aiws', {})
             bound = existing.get('env', {}).get('AIWS_WORKSPACE')
-            found['workbuddy'] = bool(bound and Path(bound).resolve() == workspace)
+            found['workbuddy'] = bool(bound and resolve_path(Path(bound)) == resolve_path(workspace))
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             if (desktop / 'workbuddy' / 'aiws-mcp.json').is_file():
                 results.append(dict(client='workbuddy', status='blocked', detail=str(exc)))
@@ -205,7 +205,7 @@ def require_mcp_probe_success(response, workspace: Path | None = None) -> None:
 
 
 def install(workspace: Path, agent: str) -> None:
-    source = Path(__file__).resolve().parent.parent
+    source = resolve_path(Path(__file__).resolve().parent.parent)
     if workspace == source or source in workspace.parents or workspace in source.parents:
         raise ValueError("Choose a workspace directory separate from the source checkout.")
 
@@ -216,18 +216,18 @@ def install(workspace: Path, agent: str) -> None:
     if workspace.exists() and (not workspace.is_dir() or (any(workspace.iterdir()) and not initialized)):
         raise ValueError("Choose a new or empty workspace directory.")
 
+    clients = [client.strip() for client in agent.split(",") if client.strip()]
     documents = [
         (workspace / "AGENTS.md", (source / "engine/workspace_rules.md").read_text(encoding="utf-8")),
         (workspace / "START.md", (source / "WORKSPACE.md").read_text(encoding="utf-8")),
     ]
-    if "claude" in agent.split(","):
+    if "claude" in clients:
         documents.append((workspace / "CLAUDE.md", "@AGENTS.md\n"))
     for path, _ in documents:
         if is_path_alias(path) or (path.exists() and not path.is_file()):
             raise ValueError(f"Refusing to write workspace document: {path}")
 
-    clients = agent.split(",")
-    if any(client not in (*CLIENTS, "claude", "cli") for client in clients):
+    if not clients or any(client not in (*CLIENTS, "claude", "cli") for client in clients):
         raise ValueError("Unknown desktop client")
     env = {**os.environ, "AIWS_WORKSPACE": str(workspace)}
     command = launcher_command(launcher)
@@ -290,8 +290,8 @@ if __name__ == "__main__":
             print(json.dumps(detect(), ensure_ascii=False))
             sys.exit(0)
         if sys.argv[1:2] == ['--refresh-desktop']:
-            print(json.dumps(refresh_desktop(Path(sys.argv[2]).resolve(), Path(sys.argv[3]))))
+            print(json.dumps(refresh_desktop(resolve_path(Path(sys.argv[2])), Path(sys.argv[3]))))
             sys.exit(0)
-        install(Path(sys.argv[1]).expanduser().resolve(), sys.argv[2])
+        install(resolve_path(Path(sys.argv[1]).expanduser()), sys.argv[2])
     except Exception as exc:
         raise SystemExit(f"AI WorkSpace setup failed: {exc}") from None

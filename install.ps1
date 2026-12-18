@@ -5,7 +5,7 @@ param(
     [string]$Workspace,
 
     [ValidateNotNullOrEmpty()]
-    [string]$Agent = 'cli',
+    [string[]]$Agent = @('cli'),
 
     [switch]$Help
 )
@@ -31,6 +31,8 @@ if (-not $PSBoundParameters.ContainsKey('Workspace')) {
     $Workspace = Join-Path (Split-Path -Parent $PSScriptRoot) 'Workspace'
 }
 $workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
+$agentList = ($Agent | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ','
+if (-not $agentList) { $agentList = 'cli' }
 $engine = Join-Path $PSScriptRoot 'engine'
 $runtime = Join-Path $engine '.venv'
 $python = Join-Path $runtime 'Scripts\python.exe'
@@ -44,5 +46,5 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $uvPath pip check --python $python
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $python -X utf8 (Join-Path $engine 'install_workspace.py') $workspacePath $Agent
+& $python -X utf8 (Join-Path $engine 'install_workspace.py') $workspacePath $agentList
 exit $LASTEXITCODE

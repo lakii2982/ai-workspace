@@ -1,6 +1,6 @@
 param(
     [string]$Workspace,
-    [string]$Agent
+    [string[]]$Agent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -145,7 +145,8 @@ try {
         $Agent = $selection.Agent
     }
     Ensure-Uv
-    & (Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1') -Workspace $Workspace -Agent $Agent
+    $agentList = ($Agent | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ','
+    & (Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1') -Workspace $Workspace -Agent $agentList
     exit $LASTEXITCODE
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)

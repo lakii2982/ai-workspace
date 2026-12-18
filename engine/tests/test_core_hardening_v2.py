@@ -9,7 +9,8 @@ import sys
 import pytest
 
 from aiws import files as files_module
-from aiws.core import Error, Workspace
+from aiws import platform_runtime
+from aiws.core import Error, Workspace, normalize_project_name
 from aiws.files import Files
 from aiws.projects import Projects
 from aiws.service import Service
@@ -22,6 +23,38 @@ def _work(tmp_path):
     project = Projects(workspace).create('项目')
     task = Tasks(workspace).create(project['project_id'], '任务')['task']
     return workspace, project, task
+
+
+def test_platform_helpers_match_windows_contracts(tmp_path, monkeypatch):
+    # Human-facing project names use directory_label for the generated folder,
+    # so Windows-incompatible punctuation stays usable on every platform while
+    # reserved device names are rejected consistently.
+    assert normalize_project_name('客户: 报价? 终稿') == '客户: 报价? 终稿'
+    for bad in ('CON', 'nul.txt', 'a/b', 'a\\b', '.', '..', 'a\x00b'):
+        with pytest.raises(Error) as caught:
+            normalize_project_name(bad)
+        assert caught.value.code == 'INVALID_NAME'
+
+    path = tmp_path / 'shared.bin'
+    path.write_bytes(b'payload')
+    with platform_runtime.open_shared_read(path) as stream:
+        assert stream.read() == b'payload'
+
+    source, target = tmp_path / 'source-dir', tmp_path / 'target-dir'
+    source.mkdir()
+    (source / 'inside.txt').write_bytes(b'inside')
+    calls = []
+
+    def move(source_path, target_path, flags):
+        calls.append((source_path, target_path, flags))
+        os.rename(source_path, target_path)
+        return 1
+
+    monkeypatch.setattr(platform_runtime.os, 'name', 'nt')
+    monkeypatch.setattr(platform_runtime, 'move_file', move, raising=False)
+    platform_runtime.replace_directory(source, target)
+    assert calls == [(str(source), str(target), 0)]
+    assert (target / 'inside.txt').read_bytes() == b'inside'
 
 
 def test_service_rejects_task_from_another_project(tmp_path):

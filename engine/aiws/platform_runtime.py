@@ -96,6 +96,23 @@ def replace_file(source, target):
         time.sleep(0.01)
 
 
+def replace_directory(source, target):
+    """Move a directory to a fresh destination.
+
+    Win32 MoveFileEx cannot use MOVEFILE_REPLACE_EXISTING (or write-through)
+    when a directory is involved; callers verify the destination does not
+    exist, so a plain rename is both atomic and safe on Windows.
+    """
+    if os.name != 'nt':
+        os.replace(source, target)
+        return
+    if not move_file(os.fspath(source), os.fspath(target), 0):
+        error = ctypes.get_last_error()
+        if error in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+            raise FileExistsError(error)
+        raise ctypes.WinError(error)
+
+
 def move_file_no_replace(source, target):
     """Move one file without replacing an existing destination.
 
@@ -118,14 +135,19 @@ def move_file_no_replace(source, target):
         raise
 
 
-def _read_file_bytes(path):
-    """Platform read seam: tests patch this to simulate a concurrent replace.
+@contextmanager
+def open_shared_read(path):
+    """Open a file for reading without denying a concurrent Windows replace.
 
-    Split from ``read_shared_bytes`` so a single monkeypatch intercepts every
-    caller even though modules import the public helper by name.
+    Plain ``open(..., 'rb')`` on Windows does not share delete access, so an
+    atomic rename racing with a streaming reader (backup, migration) can fail
+    with WinError 32. Every streamed read of a replaceable file should use
+    this helper, mirroring ``read_shared_bytes`` for whole-file reads.
     """
     if os.name != 'nt':
-        return Path(path).read_bytes()
+        with Path(path).open('rb') as stream:
+            yield stream
+        return
 
     share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     handle = create_file(os.fspath(path), GENERIC_READ, share, None,
@@ -139,6 +161,16 @@ def _read_file_bytes(path):
         raise
     # The descriptor now owns the Windows handle.
     with os.fdopen(descriptor, 'rb') as stream:
+        yield stream
+
+
+def _read_file_bytes(path):
+    """Platform read seam: tests patch this to simulate a concurrent replace.
+
+    Split from ``read_shared_bytes`` so a single monkeypatch intercepts every
+    caller even though modules import the public helper by name.
+    """
+    with open_shared_read(path) as stream:
         return stream.read()
 
 
@@ -170,10 +202,15 @@ def is_path_alias(path):
     return os.name == 'nt' and bool(info.st_reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE)
 
 
-def _invalid_windows_component(component):
+def windows_reserved_name(component):
+    """Detect Windows device names (CON, NUL, COM1...) on every platform."""
     if hasattr(ntpath, 'isreserved'):
         return ntpath.isreserved(component)
-    return (component.endswith((' ', '.')) or PureWindowsPath(component).is_reserved()
+    return PureWindowsPath(component).is_reserved()
+
+
+def _invalid_windows_component(component):
+    return (component.endswith((' ', '.')) or windows_reserved_name(component)
             or any(char in '<>:"|?*' or ord(char) < 32 for char in component))
 
 
@@ -221,13 +258,13 @@ def directory_label(label):
 
 
 def workspace_release_key(workspace):
-    canonical = os.path.normcase(Path(workspace).resolve())
+    canonical = os.path.normcase(resolve_path(Path(workspace)))
     return hashlib.sha256(os.fsencode(canonical)).hexdigest()
 
 
 def configure_utf8_stdio():
     # On Windows, redirected Python streams default to the active code page.
-    for stream in (sys.stdin, sys.stdout):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8')
 

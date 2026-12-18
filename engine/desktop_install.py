@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 from aiws.core import atomic
-from aiws.platform_runtime import is_path_alias
+from aiws.platform_runtime import is_path_alias, resolve_path
 
 WINDOWS = os.name == 'nt'
 CLIENTS = ('codex', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
@@ -73,7 +73,7 @@ def _trusted_roots(workspace=None, trusted_roots=()):
     resolved = []
     for root in roots:
         try:
-            root = root.expanduser().resolve()
+            root = resolve_path(root.expanduser())
         except (OSError, RuntimeError):
             continue
         if root not in resolved:
@@ -99,7 +99,7 @@ def path_guard(path, workspace=None, trusted_roots=()):
     """
     path = Path(path)
     try:
-        resolved = path.resolve()
+        resolved = resolve_path(path)
     except (OSError, RuntimeError):
         raise ValueError(f'Choose a regular configuration path: {path}') from None
     if not _trusted_root(resolved, workspace, trusted_roots) or is_path_alias(path):

@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 from aiws.core import atomic, put_json
 
 try:
-    from aiws.platform_runtime import file_lock, workspace_release_key
+    from aiws.platform_runtime import file_lock, resolve_path, workspace_release_key
 except ModuleNotFoundError as error:
     if os.name == 'nt' or error.name != 'aiws.platform_runtime':
         raise
@@ -31,6 +31,9 @@ except ModuleNotFoundError as error:
     def workspace_release_key(workspace):
         return hashlib.sha256(os.fsencode(workspace)).hexdigest()
 
+    def resolve_path(path):
+        return path.resolve()
+
 WINDOWS = os.name == 'nt'
 REPOSITORY = 'lakii2982/ai-workspace'
 # The original bootstrap checks this marker literally before it installs a release.
@@ -41,7 +44,7 @@ MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def run(argv, env=None):
-    result = subprocess.run(argv, env=env, capture_output=True, encoding='utf-8')
+    result = subprocess.run(argv, env=env, capture_output=True, encoding='utf-8', errors='replace')
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout)[-1500:])
     return result.stdout
@@ -444,7 +447,7 @@ def restore_pointer(marker, prior):
 
 def main():
     forwarded_root = os.environ.pop('AIWS_BOOTSTRAP_ROOT', None)
-    root = Path(forwarded_root) if forwarded_root else Path(__file__).resolve().parents[1]
+    root = Path(forwarded_root) if forwarded_root else resolve_path(Path(__file__).resolve().parents[1])
     args = sys.argv[1:]
     workspace = Path(os.environ.get('AIWS_WORKSPACE', root.parent / 'Workspace'))
     for index, arg in enumerate(args):
@@ -452,7 +455,7 @@ def main():
             workspace = Path(args[index + 1])
         elif arg.startswith('--workspace='):
             workspace = Path(arg.partition('=')[2])
-    workspace = workspace.expanduser().resolve()
+    workspace = resolve_path(workspace.expanduser())
     launcher = root / 'engine' / 'upgrade.py' if WINDOWS else root / 'aiws'
     os.environ.update(AIWS_WORKSPACE=str(workspace), AIWS_LAUNCHER=str(launcher))
     _, state = directories(root, workspace)

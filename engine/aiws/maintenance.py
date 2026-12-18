@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .core import Error, Workspace, digest, load_json
 from .files import Files
-from .platform_runtime import is_path_alias, replace_file
+from .platform_runtime import is_path_alias, open_shared_read, replace_directory, replace_file
 
 MAX_MEMBERS = 50_000
 MAX_FILE_BYTES = 200 * 1024 * 1024
@@ -73,7 +73,7 @@ def _write_archive(target: Path, sources, *, metadata_only: bool | None = None) 
                 if info.isdir():
                     archive.addfile(info)
                 elif info.isfile():
-                    with path.open('rb') as stream:
+                    with open_shared_read(path) as stream:
                         reader = _HashReader(stream)
                         archive.addfile(info, reader)
                     files[name] = reader.hash.hexdigest()
@@ -289,6 +289,6 @@ class Maintenance:
                 raise Error('INVALID_DATA', 'Restored workspace failed doctor')
             if target.exists() or is_path_alias(target):
                 raise Error('CONFLICT', 'Restore requires a new destination directory')
-            replace_file(staged.root, target)
+            replace_directory(staged.root, target)
         return {'workspace': str(Workspace(target).root), 'health': health,
                 'metadata_only': manifest.get('metadata_only', False)}

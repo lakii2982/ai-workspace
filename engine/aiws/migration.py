@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from .core import Error, Workspace, atomic, digest, load_json, name_key, now, put_json
 from .files import Files, _filename, _input_path
 from .maintenance import _stamp, _tree, _write_archive
-from .platform_runtime import directory_label, is_path_alias, read_shared_bytes, read_utf8, replace_file, workspace_release_key
+from .platform_runtime import directory_label, is_path_alias, read_shared_bytes, read_utf8, replace_directory, replace_file, workspace_release_key
 from .projects import PROJECT_STATUSES
 from .tasks import VALID_STATUSES
 
@@ -58,7 +58,7 @@ def _lark_executable() -> str:
     if os.name != 'nt':
         return 'lark-cli'
     executable = shutil.which('lark-cli.exe')
-    if executable:
+    if executable and Path(executable).suffix.lower() == '.exe':
         return executable
     shim = shutil.which('lark-cli.cmd')
     if shim:
@@ -149,7 +149,7 @@ class _MigrationUndo:
         if self.folder.is_dir():
             # The restore is complete before its inputs become disposable.
             discarded = self.folder.with_name(self.folder.name + '-discarded-' + uuid.uuid4().hex)
-            replace_file(self.folder, discarded)
+            replace_directory(self.folder, discarded)
             shutil.rmtree(discarded)
 
 
@@ -347,7 +347,7 @@ class Migration:
             try:
                 value = (runner(argv, remaining) if runner else
                          subprocess.run(argv, cwd=self.w.root, capture_output=True, encoding='utf-8',
-                                        timeout=remaining, check=True))
+                                        errors='replace', timeout=remaining, check=True))
                 if isinstance(value, subprocess.CompletedProcess):
                     value.check_returncode()
                     value = value.stdout
