@@ -21,6 +21,8 @@
 - **Claude Desktop / WorkBuddy**：无宿主机文件系统访问权限，安装器自动为 MCP 入口附加 `--with-fs`，额外提供 `workspace_write_file` 与 `workspace_file_op`。
 - 路径守卫仅允许将配置文件写入用户目录、系统临时目录或当前工作空间内，拒绝将配置写入符号链接或 junction。
 
+- **多智能体常驻共享（如 OpenClaw）**：避免每个会话拉起独立 stdio 进程，可通过 `./aiws_core/aiws --mcp --transport streamable-http --host 127.0.0.1 --port <port>` 启动单个常驻无状态 HTTP MCP 服务，在客户端配置 `streamable-http` URL（`http://127.0.0.1:<port>/mcp`）。通过 `./aiws_core/aiws upgrade` 升级后重启常驻进程即可无缝切换到最新 `stable` 版本。
+
 ## 开发与验证
 
 ```sh

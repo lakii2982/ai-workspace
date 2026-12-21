@@ -1,6 +1,10 @@
 # AI WorkSpace v2 接口与数据契约
 
-所有入口（stdio MCP 与 CLI）共用 `aiws.service.Service`。CLI 输出 `{"ok": true, "result": ...}` 或 `{"ok": false, "error": {"code": ..., "message": ...}}`（失败退出码 1）。
+所有入口（stdio / Streamable HTTP MCP 与 CLI）共用 `aiws.service.Service`。CLI 输出 `{"ok": true, "result": ...}` 或 `{"ok": false, "error": {"code": ..., "message": ...}}`（失败退出码 1）。
+
+### MCP 启动参数
+- 默认：`aiws --mcp`（等价 `stdio` 传输，8 个核心领域工具；附加 `--with-fs` 启用 2 个沙箱文件工具）。
+- 常驻共享 HTTP 模式：`aiws --mcp --transport streamable-http --host 127.0.0.1 --port 18761 [--path /mcp] [--with-fs]`（默认无状态 `stateless_http=True`，平滑重启升级不失效客户端会话；如需有状态会话可加 `--stateful-http`）。亦支持通过环境变量 `AIWS_MCP_TRANSPORT`、`AIWS_MCP_HOST`、`AIWS_MCP_PORT`、`AIWS_MCP_PATH`、`AIWS_MCP_STATEFUL_HTTP` 配置。
 
 ## 1. MCP 工具（默认 8 个核心工具 + `--with-fs` 2 个沙箱文件工具）
 
