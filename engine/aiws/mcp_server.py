@@ -39,9 +39,23 @@ def invoke(operation: str, args: dict[str, Any]) -> dict[str, Any]:
         return {'ok': False, 'error': {'code': 'INTERNAL_ERROR', 'message': f'{type(exc).__name__}: {exc}'}}
 
 
-def build_server(*, with_fs: bool = False) -> FastMCP:
+def build_server(
+    *,
+    with_fs: bool = False,
+    host: str = '127.0.0.1',
+    port: int = 8000,
+    streamable_http_path: str = '/mcp',
+    stateless_http: bool = True,
+) -> FastMCP:
     """Create the FastMCP server exposing 8 domain tools (plus 2 FS tools when with_fs=True)."""
-    app = FastMCP('AI WorkSpace', instructions=INSTRUCTIONS)
+    app = FastMCP(
+        'AI WorkSpace',
+        instructions=INSTRUCTIONS,
+        host=host,
+        port=port,
+        streamable_http_path=streamable_http_path,
+        stateless_http=stateless_http,
+    )
 
     @app.tool(annotations=ToolAnnotations(destructiveHint=False))
     def workspace_context(
@@ -323,8 +337,7 @@ def build_server(*, with_fs: bool = False) -> FastMCP:
 server = build_server(with_fs=False)
 
 
-def main(argv: list[str] | None = None) -> None:
-    configure_utf8_stdio()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog='aiws-mcp', add_help=True)
     parser.add_argument(
         '--with-fs',
@@ -332,5 +345,49 @@ def main(argv: list[str] | None = None) -> None:
         default=os.environ.get('AIWS_MCP_WITH_FS') == '1',
         help='Expose sandboxed workspace_write_file and workspace_file_op tools',
     )
+    parser.add_argument(
+        '--transport',
+        choices=('stdio', 'streamable-http'),
+        default=os.environ.get('AIWS_MCP_TRANSPORT', 'stdio'),
+        help='MCP transport mode (default: stdio)',
+    )
+    parser.add_argument(
+        '--host',
+        default=os.environ.get('AIWS_MCP_HOST', '127.0.0.1'),
+        help='Bind host for streamable-http transport (default: 127.0.0.1)',
+    )
+    parser.add_argument(
+        '--port',
+        type=int,
+        default=int(os.environ.get('AIWS_MCP_PORT', '8000')),
+        help='Bind port for streamable-http transport (default: 8000)',
+    )
+    parser.add_argument(
+        '--path',
+        default=os.environ.get('AIWS_MCP_PATH', '/mcp'),
+        help='HTTP endpoint path for streamable-http transport (default: /mcp)',
+    )
+    parser.add_argument(
+        '--stateful-http',
+        action='store_true',
+        default=os.environ.get('AIWS_MCP_STATEFUL_HTTP') == '1',
+        help='Use stateful HTTP sessions instead of stateless streamable-http (default: stateless)',
+    )
     parsed = parser.parse_args(argv)
-    build_server(with_fs=parsed.with_fs).run(transport='stdio')
+    if not (1 <= parsed.port <= 65535):
+        parser.error('--port must be between 1 and 65535')
+    if not parsed.path.startswith('/'):
+        parser.error('--path must start with /')
+    return parsed
+
+
+def main(argv: list[str] | None = None) -> None:
+    configure_utf8_stdio()
+    parsed = parse_args(argv)
+    build_server(
+        with_fs=parsed.with_fs,
+        host=parsed.host,
+        port=parsed.port,
+        streamable_http_path=parsed.path,
+        stateless_http=not parsed.stateful_http,
+    ).run(transport=parsed.transport)

@@ -6,13 +6,19 @@ import base64
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import time
 
+import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamablehttp_client
+import pytest
 
 from aiws.core import put_json
+from aiws.mcp_server import parse_args
 from aiws.service import Service
 
 EXPECTED_AGENT_TOOLS = {
@@ -271,3 +277,93 @@ def test_feishu_auto_push_failure_never_breaks_local_writes(tmp_path):
     # Regardless of whether lark-cli exists on host, local create/update succeeds!
     task = svc.call('manage_task', {'action': 'create', 'project_id': 'PRJ-0001', 'title': '本地任务'})
     assert task['task']['task_id'] == 'JOB-0001'
+
+
+def test_mcp_parse_args_defaults_and_validation(monkeypatch):
+    for key in ('AIWS_MCP_WITH_FS', 'AIWS_MCP_TRANSPORT', 'AIWS_MCP_HOST', 'AIWS_MCP_PORT', 'AIWS_MCP_PATH', 'AIWS_MCP_STATEFUL_HTTP'):
+        monkeypatch.delenv(key, raising=False)
+    defaults = parse_args([])
+    assert defaults.transport == 'stdio'
+    assert defaults.host == '127.0.0.1'
+    assert defaults.port == 8000
+    assert defaults.path == '/mcp'
+    assert defaults.stateful_http is False
+
+    custom = parse_args(['--transport', 'streamable-http', '--host', '127.0.0.1', '--port', '18761', '--path', '/aiws', '--with-fs'])
+    assert custom.transport == 'streamable-http'
+    assert custom.port == 18761
+    assert custom.path == '/aiws'
+    assert custom.with_fs is True
+
+    with pytest.raises(SystemExit):
+        parse_args(['--port', '70000'])
+    with pytest.raises(SystemExit):
+        parse_args(['--path', 'mcp'])
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def test_mcp_streamable_http_stateless_and_restart_resilient(tmp_path):
+    workspace = tmp_path / 'ws-http'
+    Service(workspace).call('init', {})
+    port = _free_port()
+    url = f'http://127.0.0.1:{port}/mcp'
+    env = {**os.environ, 'AIWS_WORKSPACE': str(workspace), 'PYTHONUTF8': '1'}
+
+    def start_proc():
+        return subprocess.Popen(
+            [
+                sys.executable, '-X', 'utf8', '-m', 'aiws.mcp_server_entry',
+                '--transport', 'streamable-http', '--host', '127.0.0.1', '--port', str(port),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def wait_listening(proc, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(f'HTTP MCP exited early: {proc.stderr.read().decode(errors="replace")}')
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                if sock.connect_ex(('127.0.0.1', port)) == 0:
+                    return
+            time.sleep(0.1)
+        raise AssertionError('Timed out waiting for streamable-http MCP server')
+
+    async def exercise():
+        def no_proxy_client(**kwargs):
+            kwargs['trust_env'] = False
+            return httpx.AsyncClient(**kwargs)
+
+        async with streamablehttp_client(url, timeout=10.0, httpx_client_factory=no_proxy_client) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                tools = {tool.name for tool in (await session.list_tools()).tools}
+                assert tools == EXPECTED_AGENT_TOOLS
+                res = _payload(await session.call_tool('workspace_context', {}))
+                assert res['ok'] is True
+                assert workspace.samefile(res['result']['workspace'])
+
+    proc = start_proc()
+    try:
+        wait_listening(proc)
+        asyncio.run(exercise())
+        # Verify clean HTTP response without leaving stale session state after restart.
+        proc.terminate()
+        proc.wait(timeout=5)
+        proc = start_proc()
+        wait_listening(proc)
+        asyncio.run(exercise())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
