@@ -114,7 +114,11 @@ ROOT_ENTRY_RULES = """# AI Workspace
 
 
 def client_config(workspace: Path, launcher: Path, agent: str):
+    if agent not in ("codex", "claude"):
+        return None
     server = launcher_entry(launcher, workspace)
+    root = workspace.parent
+    default_layout = workspace == launcher.parent.parent / "Workspace"
     if agent == "codex":
         path = workspace / ".codex" / "config.toml"
         path_guard(path, workspace)
@@ -122,25 +126,30 @@ def client_config(workspace: Path, launcher: Path, agent: str):
         legacy = {key: value for key, value in (old or {}).items()
                   if key not in {"tools", "required"}}
         config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace), workspace=workspace)
-        directories = [workspace]
-        if workspace == launcher.parent.parent / "Workspace":
-            root = workspace.parent
+        if default_layout:
             modes = {tool: options["approval_mode"] for tool, options in config.get("tools", {}).items()
                      if "approval_mode" in options}
             codex_config(root / ".codex" / "config.toml", server, tool_defaults=modes,
                          workspace=workspace, trusted_roots=(root,))
-            root_rules = root / "AGENTS.md"
-            if not root_rules.exists():
-                write_file(root_rules, ROOT_ENTRY_RULES)
-            directories.append(root)
-        return directories
-    elif agent == "claude":
+    else:
         path = workspace / ".mcp.json"
         path_guard(path, workspace)
         existing = json.loads(path.read_text(encoding="utf-8-sig")).get("mcpServers", {}).get("aiws") if path.exists() else None
         if not uses_working_legacy_launcher(existing, workspace, type="stdio"):
             config_json(path, {"type": "stdio", **server}, workspace)
-    return None
+        if default_layout:
+            config_json(root / ".mcp.json", {"type": "stdio", **server}, workspace, trusted_roots=(root,))
+
+    if not default_layout:
+        return [workspace]
+    documents = [(root / "AGENTS.md", ROOT_ENTRY_RULES)]
+    if agent == "claude":
+        documents.append((root / "CLAUDE.md", "@AGENTS.md\n"))
+    for path, content in documents:
+        path_guard(path, workspace, (root,))
+        if not path.exists():
+            write_file(path, content)
+    return [workspace, root]
 
 
 async def check_mcp(launcher: Path, workspace: Path) -> None:
@@ -167,12 +176,16 @@ def refresh_desktop(workspace: Path, launcher: Path) -> list[dict]:
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             if (desktop / 'workbuddy' / 'aiws-mcp.json').is_file():
                 results.append(dict(client='workbuddy', status='blocked', detail=str(exc)))
+    # Codex refresh also updates the shared Claude Code plugin.
+    plugin = workspace / 'plugins/aiws'
+    code_client = 'codex' if (plugin / '.codex-plugin/plugin.json').is_file() else 'claude'
     for client, registration in (
-        ('dsh', 'binding.json'),
-        ('workbuddy', 'aiws-mcp.json'),
-        ('claude-desktop', 'AIWS.mcpb'),
+        (code_client, plugin / f'.{code_client}-plugin/plugin.json'),
+        ('dsh', desktop / 'dsh/binding.json'),
+        ('workbuddy', desktop / 'workbuddy/aiws-mcp.json'),
+        ('claude-desktop', desktop / 'claude-desktop/AIWS.mcpb'),
     ):
-        if not (desktop / client / registration).is_file() and not found.get(client):
+        if not registration.is_file() and not found.get(client):
             continue
         try:
             refreshed = configure(client, workspace, launcher, source=source, register=found.get(client, False))
@@ -227,7 +240,7 @@ def install(workspace: Path, agent: str) -> None:
         if is_path_alias(path) or (path.exists() and not path.is_file()):
             raise ValueError(f"Refusing to write workspace document: {path}")
 
-    if not clients or any(client not in (*CLIENTS, "claude", "cli") for client in clients):
+    if not clients or any(client not in (*CLIENTS, "cli") for client in clients):
         raise ValueError("Unknown desktop client")
     env = {**os.environ, "AIWS_WORKSPACE": str(workspace)}
     command = launcher_command(launcher)
@@ -261,7 +274,7 @@ def install(workspace: Path, agent: str) -> None:
                               if "workspace_context" not in (path / "AGENTS.md").read_text(encoding="utf-8")]
                     if custom:
                         result["custom_instructions"] = custom
-                        result["action"] += "。这些目录保留了自定义规则；启用 AIWS 插件，或在自定义规则中指定项目工作先调用 workspace_context"
+                        result["action"] += "\n这些目录保留了自定义规则；启用 AIWS 插件，或在自定义规则中指定项目工作先调用 workspace_context"
                 desktop_results.append(result)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             desktop_results.append(dict(client=client, status='blocked', detail=str(exc)))

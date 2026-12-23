@@ -19,7 +19,8 @@ from aiws.core import atomic
 from aiws.platform_runtime import is_path_alias, resolve_path
 
 WINDOWS = os.name == 'nt'
-CLIENTS = ('codex', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
+CLIENTS = ('codex', 'claude', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
+PROJECT = tomllib.loads(Path(__file__).with_name('pyproject.toml').read_text(encoding='utf-8'))['project']
 BUNDLES = {'com.openai.codex': 'codex', 'com.anthropic.claudefordesktop': 'claude-desktop',
            'com.tencent.workbuddy.mac': 'workbuddy', 'com.deepseek.dsh': 'dsh'}
 ROUTINE_AGENT = (
@@ -214,7 +215,7 @@ def archive(path, files, workspace=None):
 
 
 def claude_bundle(path, entry, workspace=None):
-    manifest = dict(manifest_version='0.3', name='aiws', version='0.1.0', description='本地工作空间',
+    manifest = dict(manifest_version='0.3', name='aiws', version=PROJECT['version'], description='本地工作空间',
                     author={'name': 'AI WorkSpace'})
     if WINDOWS:
         main = 'server/launch.cjs'
@@ -247,6 +248,38 @@ def install_dsh(executable, directory):
     return subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace', **options)
 
 
+def code_plugin(workspace, client, skill, office):
+    """Share skills between clients without registering a second MCP server."""
+    plugin = workspace / 'plugins/aiws'
+    manifest = dict(name='aiws', version=PROJECT['version'], description='在本地工作空间接续任务、检索资料和发布成果')
+    catalog = workspace / '.claude-plugin/marketplace.json'
+    path_guard(catalog, workspace)
+    author = {'name': 'AI WorkSpace'}
+    market = (json.loads(catalog.read_text(encoding='utf-8-sig')) if catalog.exists()
+              else {'name': 'aiws-workspace', 'owner': author,
+                    'metadata': {'description': 'AI WorkSpace 本地工作区技能'}, 'plugins': []})
+    if (not isinstance(market, dict) or not market.get('name') or not isinstance(market.get('plugins'), list)
+            or any(not isinstance(p, dict) or not p.get('name') for p in market['plugins'])):
+        raise ValueError(f'Invalid Claude Code marketplace: {catalog}')
+    source = './plugins/aiws'
+    existing = next((p for p in market['plugins'] if p['name'] == 'aiws'), None)
+    if existing is None:
+        market['plugins'].append({**manifest, 'source': source})
+    elif existing.get('source') != source:
+        raise ValueError(f'Another aiws plugin already exists: {catalog}')
+    else:
+        existing.update(manifest)
+
+    if client == 'codex':
+        save(plugin / '.codex-plugin/plugin.json', encoded(dict(manifest, skills='./skills/')), workspace)
+    save(plugin / '.claude-plugin/plugin.json', encoded(dict(manifest, license=PROJECT['license'], author=author)), workspace)
+    save(plugin / 'skills/aiws/SKILL.md', skill.encode(), workspace)
+    for name, text in office.items():
+        save(plugin / 'skills' / name / 'SKILL.md', text.encode(), workspace)
+    save(catalog, encoded(market), workspace)
+    return catalog, market['name']
+
+
 def configure(client, workspace, launcher, *, activate=False, source=None, register=True):
     with_fs = client in ('claude-desktop', 'workbuddy')
     entry = launcher_entry(launcher, workspace, with_fs=with_fs)
@@ -256,14 +289,13 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
     skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、发布成果和复用工作模板。\n---\n\n' + rules
     office = office_skills(core)
     result = dict(client=client, status='awaiting_host_verification')
-    if client == 'codex':
-        # The plugin supplies instructions; there is only one MCP registration.
-        plugin = workspace / 'plugins' / 'aiws'
-        save(plugin / '.codex-plugin/plugin.json', encoded(dict(name='aiws', version='0.2.0',
-             description='在本地工作空间接续任务、检索资料和发布成果', skills='./skills/')), workspace)
-        save(plugin / 'skills/aiws/SKILL.md', skill.encode(), workspace)
-        for name, text in office.items():
-            save(plugin / 'skills' / name / 'SKILL.md', text.encode(), workspace)
+    if client in ('codex', 'claude'):
+        catalog, name = code_plugin(workspace, client, skill, office)
+        if client == 'claude':
+            add = shell_command(['claude', 'plugin', 'marketplace', 'add', workspace])
+            install = shell_command(['claude', 'plugin', 'install', f'aiws@{name}'])
+            result.update(marketplace=str(catalog), action=f'可选：在终端依次执行以下命令启用 Claude Code 插件\n{add}\n{install}')
+            return result
         catalog = workspace / '.agents/plugins/marketplace.json'
         path_guard(catalog, workspace)
         market = json.loads(catalog.read_text(encoding='utf-8')) if catalog.exists() else {'name': 'workspace', 'plugins': []}
@@ -326,7 +358,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
         from aiws.mcp_server import build_server
         catalog = asyncio.run(build_server(with_fs=False).list_tools())
         save_fields(directory / 'package.json', {'name': '@local/aiws-desktop', 'private': True,
-             'version': '0.2.0', 'type': 'module', 'main': './index.mjs',
+             'version': PROJECT['version'], 'type': 'module', 'main': './index.mjs',
              'dsh': {'bundle': {'patch': './cordis.patch.yml'}}}, workspace)
         save(directory / 'index.mjs', (Path(__file__).parent / 'adapters/dsh.mjs').read_bytes(), workspace)
         save(directory / 'cordis.patch.yml', b'- insert:\n    - id: aiws-desktop\n      name: "@local/aiws-desktop"\n', workspace)

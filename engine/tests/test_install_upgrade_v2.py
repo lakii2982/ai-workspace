@@ -24,6 +24,7 @@ from aiws.core import put_json
 from aiws.service import Service
 
 ROOT = Path(__file__).resolve().parents[2]
+ENGINE_VERSION = tomllib.loads((ROOT / 'engine/pyproject.toml').read_text(encoding='utf-8'))['project']['version']
 V1_BOOTSTRAP_COMMIT = '3275ee0027c61090928d0848a9c048a51ea83609'
 
 
@@ -65,6 +66,7 @@ def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
     # Codex config & skills updated without checkout_draft/commit_draft.
     codex_toml = tomllib.loads((ws / '.codex' / 'config.toml').read_text(encoding='utf-8'))
     aiws_cfg = codex_toml['mcp_servers']['aiws']
+    assert json.loads((ws / 'plugins/aiws/.codex-plugin/plugin.json').read_bytes())['version'] == ENGINE_VERSION
     assert '--with-fs' not in aiws_cfg['args']
     assert set(aiws_cfg['tools']) == set(desktop_install.ROUTINE_AGENT)
 
@@ -84,6 +86,9 @@ def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
 
     cd = desktop_install.configure('claude-desktop', ws, launcher, activate=False, source=ROOT)
     with zipfile.ZipFile(cd['package']) as zf:
+        manifest = json.loads(zf.read('manifest.json'))
+        assert manifest['version'] == ENGINE_VERSION
+        assert manifest['manifest_version'] == '0.3'
         if desktop_install.WINDOWS:
             binding = json.loads(zf.read('server/binding.json'))
             assert '--with-fs' in binding['args']
@@ -92,12 +97,111 @@ def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
             assert '--with-fs' in launch_sh
 
     dsh = desktop_install.configure('dsh', ws, launcher, activate=False, source=ROOT)
+    assert json.loads((Path(dsh['package']) / 'package.json').read_bytes())['version'] == ENGINE_VERSION
     dsh_binding = json.loads((Path(dsh['package']) / 'binding.json').read_text(encoding='utf-8'))
     assert {t['name'] for t in dsh_binding['tools']} == set(desktop_install.ROUTINE_AGENT)
 
     doubao = desktop_install.configure('doubao', ws, launcher, activate=False, source=ROOT)
     with zipfile.ZipFile(doubao['package']) as zf:
         assert 'aiws/SKILL.md' in zf.namelist()
+
+
+def test_claude_default_layout_binds_both_directories_and_preserves_user_files(tmp_path):
+    ws = tmp_path / 'Workspace'
+    ws.mkdir()
+    launcher = tmp_path / 'aiws_core' / ('aiws.cmd' if os.name == 'nt' else 'aiws')
+    other = {'command': 'user-server'}
+    put_json(tmp_path / '.mcp.json', {'mcpServers': {'other': other}, 'preferences': {'prompt': False}})
+    for _ in range(2):
+        assert install_workspace.client_config(ws, launcher, 'claude') == [ws, tmp_path]
+        for directory in (ws, tmp_path):
+            config = json.loads((directory / '.mcp.json').read_bytes())
+            assert config['mcpServers']['aiws'] == {
+                'type': 'stdio', **desktop_install.launcher_entry(launcher, ws),
+            }
+            assert config['mcpServers']['aiws']['env']['AIWS_WORKSPACE'] == str(ws)
+        assert config['mcpServers']['other'] == other
+        assert config['preferences'] == {'prompt': False}
+    assert (tmp_path / 'CLAUDE.md').read_bytes() == b'@AGENTS.md\n'
+    assert 'workspace_context' in (tmp_path / 'AGENTS.md').read_text(encoding='utf-8')
+
+    for name in ('AGENTS.md', 'CLAUDE.md'):
+        (tmp_path / name).write_bytes(b'custom instructions\r\n')
+    install_workspace.client_config(ws, launcher, 'claude')
+    for name in ('AGENTS.md', 'CLAUDE.md'):
+        assert (tmp_path / name).read_bytes() == b'custom instructions\r\n'
+    conflict = {'mcpServers': {'aiws': {'env': {'AIWS_WORKSPACE': 'another workspace'}}}}
+    put_json(tmp_path / '.mcp.json', conflict)
+    with pytest.raises(ValueError, match='already bound'):
+        install_workspace.client_config(ws, launcher, 'claude')
+    assert json.loads((tmp_path / '.mcp.json').read_bytes()) == conflict
+
+
+def test_claude_only_install_stays_in_custom_workspace(tmp_path, monkeypatch, capsys):
+    ws = tmp_path / 'Custom Workspace'
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path / 'home'))
+    install_workspace.install(ws, 'claude')
+    report = json.loads(capsys.readouterr().out)
+    client, = report['clients']
+    assert client['session_directories'] == [str(ws)]
+    assert 'marketplace' in client['action'] and 'aiws@aiws-workspace' in client['action']
+    assert (ws / '.mcp.json').is_file()
+    assert (ws / '.claude-plugin/marketplace.json').is_file()
+    assert (ws / 'plugins/aiws/.claude-plugin/plugin.json').is_file()
+    assert not (ws / 'plugins/aiws/.codex-plugin').exists()
+    for name in ('.mcp.json', 'AGENTS.md', 'CLAUDE.md', '.claude-plugin', 'home/.claude'):
+        assert not (tmp_path / name).exists()
+
+
+def test_code_plugin_manifests_and_upgrade_refresh(tmp_path):
+    ws = tmp_path / 'Workspace'
+    launcher = ROOT / ('aiws.cmd' if os.name == 'nt' else 'aiws')
+    plugin = ws / 'plugins/aiws'
+    codex = plugin / '.codex-plugin/plugin.json'
+    claude = plugin / '.claude-plugin/plugin.json'
+    catalog = ws / '.claude-plugin/marketplace.json'
+    desktop_install.configure('codex', ws, launcher)
+    manifest = json.loads(claude.read_bytes())
+    assert manifest['name'] == 'aiws' and manifest['version'] == ENGINE_VERSION
+    assert manifest['license'] == 'MIT' and manifest['description']
+    assert {p.parent.name for p in (plugin / 'skills').glob('*/SKILL.md')} == {'aiws', 'aiws-docx', 'aiws-xlsx'}
+    market = json.loads(catalog.read_bytes())
+    assert market['name'] == 'aiws-workspace' and market['owner']['name']
+    item, = market['plugins']
+    assert item['name'] == 'aiws' and item['source'] == './plugins/aiws'
+    assert item['version'] == ENGINE_VERSION
+    original = {p: p.read_bytes() for p in (codex, claude, catalog)}
+    desktop_install.configure('codex', ws, launcher)
+    assert {p: p.read_bytes() for p in original} == original
+
+    # A pre-upgrade Codex installation has no Claude Code manifest.
+    put_json(codex, {'name': 'aiws', 'version': '0.2.0'})
+    claude.unlink()
+    catalog.unlink()
+    refreshed, = install_workspace.refresh_desktop(ws, launcher)
+    assert refreshed['client'] == 'codex'
+    assert {p: p.read_bytes() for p in original} == original
+
+
+def test_claude_marketplace_merges_and_rejects_conflicting_sources(tmp_path):
+    ws = tmp_path / 'Workspace'
+    launcher = ROOT / 'aiws'
+    catalog = ws / '.claude-plugin/marketplace.json'
+    other = {'name': 'other', 'source': './other'}
+    market = {'name': 'custom', 'owner': {'name': 'Owner'}, 'plugins': [other]}
+    put_json(catalog, market)
+    for _ in range(2):
+        result = desktop_install.configure('claude', ws, launcher)
+        assert 'aiws@custom' in result['action']
+        updated = json.loads(catalog.read_bytes())
+        assert updated['owner'] == market['owner']
+        kept, aiws = updated['plugins']
+        assert kept == other and aiws['version'] == ENGINE_VERSION
+    aiws['source'] = './other-aiws'
+    put_json(catalog, updated)
+    with pytest.raises(ValueError, match='Another aiws plugin'):
+        desktop_install.configure('claude', ws, launcher)
+    assert json.loads(catalog.read_bytes()) == updated
 
 
 def test_windows_launcher_entry_quotes_unicode_arguments(monkeypatch):
