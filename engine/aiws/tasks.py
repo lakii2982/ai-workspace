@@ -97,8 +97,8 @@ class Tasks:
                     if session_id is not None:
                         self._bind(conn, session_id, tid)
                     task = self._get(conn, tid)
-                    files._checkpoint(conn, project, task)
-                    result = files.list_task_files(project, task)
+                    snapshot = files._checkpoint(conn, project, task)
+                    result = files.list_task_files(project, task, snapshot=snapshot)
             except BaseException:
                 for folder in reversed(created):
                     if folder.is_dir() and not any(folder.iterdir()):
@@ -187,9 +187,9 @@ class Tasks:
             if session_id is not None:
                 self._bind(conn, session_id, task_id)
             task = self._get(conn, task_id)
-            files._checkpoint(conn, project, task)
+            snapshot = files._checkpoint(conn, project, task)
             return {'task': task, 'directories': files.task_directories(project, task),
-                    'files': files.list_task_files(project, task)}
+                    'files': files.list_task_files(project, task, snapshot=snapshot)}
 
     def _bind(self, conn, session_id: str, task_id: str) -> None:
         if not require_text(session_id, 'Session ID').strip():
@@ -224,9 +224,9 @@ class Tasks:
     def _opened(self, task: dict, project: dict, query: str, session_id: str | None) -> dict:
         files = Files(self.w)
         pid, tid = project['project_id'], task['task_id']
-        changed = files.diff_task_baseline(tid, pid)
+        changed, snapshot = files.diff_with_snapshot(tid, pid)
         directories = files.task_directories(project, task)
-        task_files = files.list_task_files(project, task)
+        task_files = files.list_task_files(project, task, snapshot=snapshot)
         pubs = files.list_publications(pid, task_id=tid, limit=10)['items']
         memory, templates = self._memory(pid, query or task['title'])
         if session_id is not None and self.session_task_id(session_id) != tid:

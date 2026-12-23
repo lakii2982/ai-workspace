@@ -5,13 +5,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import shutil
-import subprocess
 import sys
-import tarfile
-import tempfile
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 from aiws.core import atomic, put_json
 
@@ -43,7 +37,15 @@ MAX_FILE_BYTES = 200 * 1024 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 
+def urlopen(*args, **kwargs):
+    from urllib.request import urlopen as open_url
+
+    return open_url(*args, **kwargs)
+
+
 def run(argv, env=None):
+    import subprocess
+
     result = subprocess.run(argv, env=env, capture_output=True, encoding='utf-8', errors='replace')
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout)[-1500:])
@@ -94,6 +96,8 @@ def current(root, state):
 
 def unpack(package, sha, destination):
     """Extract a release archive with explicit size limits; returns the file count."""
+    import shutil
+
     members = package.getmembers()
     if len(members) > MAX_MEMBERS:
         raise ValueError(f'Release archive has too many entries ({len(members)})')
@@ -124,6 +128,9 @@ def unpack(package, sha, destination):
 
 
 def get_archive(sha, archive):
+    import shutil
+    import tarfile
+
     url = f'https://codeload.github.com/{REPOSITORY}/tar.gz/{sha}'
     with urlopen(url, timeout=90) as response, archive.open('wb') as output:
         shutil.copyfileobj(response, output)
@@ -140,6 +147,9 @@ def resolve_main():
 
 def branch_missing(ref):
     """Confirm a ref does not exist; any other API failure propagates."""
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
     req = Request(f'https://api.github.com/repos/{REPOSITORY}/branches/{ref}',
                   headers={'User-Agent': 'aiws-local-upgrade'})
     try:
@@ -153,6 +163,9 @@ def branch_missing(ref):
 
 def resolve_channel(channel=None):
     """Resolve the release channel to a commit SHA."""
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
     pinned = os.environ.get('AIWS_UPGRADE_SHA')
     if pinned:
         if not re.fullmatch(r'[0-9a-f]{40}', pinned):
@@ -181,6 +194,8 @@ def resolve_channel(channel=None):
 
 
 def prepare(root, sha, scratch):
+    import shutil
+
     releases = root / '.aiws-releases'
     target = releases / sha
     with file_lock(releases / 'build.lock'):
@@ -318,6 +333,8 @@ def install_legacy_bootstrap(root, release):
 
 
 def legacy_activation_command(release, workspace, record, operation):
+    import tempfile
+
     root = release.parent.parent
     _, state = directories(root, workspace)
     launcher = root / ('engine/upgrade.py' if WINDOWS else 'aiws')
@@ -385,6 +402,8 @@ def rules_note(release, workspace):
 
 
 def upgrade(root, workspace, state):
+    import tempfile
+
     journal = state / 'upgrade.json'
     marker = state / 'active'
     record = json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {}
@@ -477,17 +496,30 @@ def main():
             interrupted = json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {}
             if (interrupted.get('phase') != 'activating' and not legacy_undo_pending(workspace, interrupted)
                     and not legacy_commit_pending(root, state, interrupted)):
-                command = runtime_command(current(root, state), mcp=mcp)
+                release = current(root, state)
+                # A forwarded bootstrap may be running another release's interpreter.
+                local = (release == root and not forwarded_root
+                         and Path(sys.prefix) == root / 'engine' / '.venv')
+                if local and not mcp:
+                    from aiws.cli import main as cli_main
+                    return cli_main(args)
+                command = runtime_command(release, mcp=mcp)
                 if mcp:
                     break
                 if WINDOWS:
+                    import subprocess
                     return subprocess.call([*command, *args])
                 os.set_inheritable(lock.fileno(), True)
                 os.execv(command[0], [*command, *args])
         with file_lock(session_lock):
             interrupted = json.loads(journal.read_text(encoding='utf-8'))
             settle_activation(root, workspace, state, interrupted)
+    # Like the external MCP process, never hold the session lock for the server lifetime.
+    if local:
+        from aiws.mcp_server import main as mcp_main
+        return mcp_main(mcp_args)
     if WINDOWS:
+        import subprocess
         return subprocess.call([*command, *mcp_args])
     os.execv(command[0], [*command, *mcp_args])
 

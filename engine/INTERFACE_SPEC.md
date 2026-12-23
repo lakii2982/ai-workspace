@@ -2,6 +2,12 @@
 
 所有入口（stdio / Streamable HTTP MCP 与 CLI）共用 `aiws.service.Service`。CLI 输出 `{"ok": true, "result": ...}` 或 `{"ok": false, "error": {"code": ..., "message": ...}}`（失败退出码 1）。
 
+### MCP 回包与兼容模式
+
+- stdio 和 Streamable HTTP 默认在唯一的 `content[0].text` 中返回紧凑 JSON，沿用上述成功与错误结构，不再重复发送 `structuredContent` 或声明 `outputSchema`。兼容两种版本的客户端可先取 `structuredContent`，缺失时解析首个文本块的 JSON。
+- 默认 MCP 项目、任务对象省略内部 `name_key` 和空的 `feishu_record_id`、`feishu_synced_hash`、`feishu_synced_at`，保留已有同步值、告警和自定义 `metadata`。`directories` 仅保留 `abs` 下的绝对路径。`memory_index` 仅保留工作区相对路径 `path`，可与 `workspace` 拼接得到绝对路径。
+- 依赖旧字段或结构化输出的客户端可在启动 MCP 服务时设置 `AIWS_MCP_LEGACY_OUTPUT=1` 恢复原有字段和双份输出。CLI 与 Service 保留原有字段。
+
 ### MCP 启动参数
 - 默认：`aiws --mcp`（等价 `stdio` 传输，8 个核心领域工具；附加 `--with-fs` 启用 2 个沙箱文件工具）。
 - 常驻共享 HTTP 模式：`aiws --mcp --transport streamable-http --host 127.0.0.1 --port 18761 [--path /mcp] [--with-fs]`（默认无状态 `stateless_http=True`，平滑重启升级不失效客户端会话；如需有状态会话可加 `--stateful-http`）。亦支持通过环境变量 `AIWS_MCP_TRANSPORT`、`AIWS_MCP_HOST`、`AIWS_MCP_PORT`、`AIWS_MCP_PATH`、`AIWS_MCP_STATEFUL_HTTP` 配置。
@@ -13,6 +19,7 @@
 - `task_id` 显式命中（或 `session_id` 已绑定任务，或明确 `project` + `query` 唯一命中活跃任务）：返回 `status="opened"`，包含 `project`、`task`、`changed_since_checkpoint`（自上次检查点后的文件增删改）、`directories`（含绝对路径 `directories.abs`）、`files`（磁盘实时扫描的 `drafts`/`process`/`deliverables`）、`publications`、`memory_index` 与 `templates`。
 - 明确 `project` 但未定位唯一任务：返回 `status="project_overview"`，列出活跃任务、记忆索引、模板和最近发布；**不会**在无 `query` 时盲目把新意图挂到唯一存量任务上。
 - 未定位项目或存在歧义：返回 `status="candidates"` 与可读候选（零写入）。
+- `memory_index` 每份笔记仅读取前 1 KiB 生成预览。超长 frontmatter 或靠后的摘要可能不完整，需用 `manage_memory` 的 `read` 读取全文，`list` 的正文查询仍覆盖整份笔记。
 
 ### `manage_project(action, project_id?, name?, aliases?, goal?, status?, status_note?, owner?, query='', limit=20, offset=0)`
 - `action`: `create` | `update` | `get` | `list`
@@ -36,6 +43,7 @@
 
 ### `search_documents(query, project_id?, include_public=false, include_drafts=false, limit=20, offset=0)`
 - 基于 `(mtime_ns, size)` 增量更新 `aiws.sqlite` 索引；`include_public=true` 同时索引 `公共资料/`（及兼容旧目录 `公司知识/`、`专业知识/`）；默认跳过 `工作/`，传 `include_drafts=true` 时单独索引。
+- 检索按工作区相对路径和分块 ID 排序。所有查询词须在标题或正文中匹配，过滤后再计算 `total` 和分页。越界页返回空 `matches`、实际总数、`has_more=false` 和 `next_offset=null`。
 - 支持 `.md`、`.txt`、`.html`/`.htm`、`.docx`、`.xlsx`、`.pdf` 及中文 1–2 字查询。
 
 ### `read_document(path, project_id?, start=1, count=100, sheet?, compare_to?, max_chars=32000)`

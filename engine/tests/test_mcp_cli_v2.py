@@ -37,10 +37,12 @@ CONFLICTING_GENERIC_NAMES = {'read_file', 'write_file', 'list_files', 'search_fi
 
 def _payload(response) -> dict:
     assert not response.isError, response.content
-    if response.structuredContent is not None:
-        return response.structuredContent
-    text = next(block.text for block in response.content if block.type == 'text')
-    return json.loads(text)
+    assert response.structuredContent is None
+    block, = response.content
+    assert block.type == 'text'
+    payload = json.loads(block.text)
+    assert block.text == json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    return payload
 
 
 def _mcp_params(workspace: Path, *, with_fs: bool = False) -> StdioServerParameters:
@@ -89,6 +91,8 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
                     {'action': 'create', 'name': '秋季采购', 'goal': '报价整理'},
                 ))
                 assert created_proj['ok'] is True
+                assert 'name_key' not in created_proj['result']
+                assert 'feishu_record_id' not in created_proj['result']
                 pid = created_proj['result']['project_id']
 
                 created_task = _payload(await session.call_tool(
@@ -112,11 +116,11 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
                         'working_on': '核对交期',
                         'primary_draft': '报价.md',
                         'append_completed': ['初稿完成'],
-                        'metadata': {'custom': {'step': 1}},
+                        'metadata': {'custom': {'step': 1}, 'name_key': 'keep', 'feishu_record_id': None},
                     },
                 ))
                 assert updated['ok'] is True
-                assert updated['result']['task']['metadata'] == {'custom': {'step': 1}}
+                assert updated['result']['task']['metadata'] == {'custom': {'step': 1}, 'name_key': 'keep', 'feishu_record_id': None}
 
                 # Add another file after checkpoint so diff_task_baseline spots it on resume.
                 (drafts_dir / '补充说明.md').write_text('补充条款\n', encoding='utf-8')
@@ -141,6 +145,14 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
                      'content': '金额保留两位小数'},
                 ))
                 assert mem['ok'] is True
+                context = _payload(await session.call_tool('workspace_context', {'task_id': tid}))['result']
+                assert set(context['directories']) == {'abs'}
+                assert context['directories']['abs']['drafts_dir'] == str(drafts_dir)
+                note, = context['memory_index']
+                assert 'abs_path' not in note and note['path'] == mem['result']['path']
+                assert 'feishu_synced_at' not in context['task']
+                error = _payload(await session.call_tool('manage_task', {'action': 'get', 'task_id': 'missing'}))
+                assert error['ok'] is False and error['error']['code'] == 'NOT_FOUND'
                 tpl = _payload(await session.call_tool(
                     'manage_memory',
                     {'action': 'save', 'name': 'quote-tpl', 'kind': 'template', 'content': '模板正文'},
@@ -156,6 +168,29 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
 
                 feishu = _payload(await session.call_tool('sync_feishu', {'action': 'status'}))
                 assert feishu['ok'] is True and feishu['result']['configured'] is False
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=30))
+
+
+def test_mcp_legacy_output_matches_cli_context(tmp_path, monkeypatch):
+    workspace = tmp_path / 'ws'
+    svc = Service(workspace)
+    svc.call('init', {})
+    pid = svc.call('manage_project', {'action': 'create', 'name': '旧客户端'})['project_id']
+    task = svc.call('manage_task', {'action': 'create', 'project_id': pid, 'title': '报价'})['task']
+    svc.call('manage_memory', {'action': 'save', 'project_id': pid, 'name': 'rule', 'content': '正文'})
+    args = {'task_id': task['task_id']}
+    cli = _run_cli(workspace, 'call', 'workspace_context', '--params', json.dumps(args))
+    assert 'name_key' in cli['result']['project'] and 'feishu_record_id' in cli['result']['task']
+    assert 'drafts_dir' in cli['result']['directories'] and 'abs_path' in cli['result']['memory_index'][0]
+    monkeypatch.setenv('AIWS_MCP_LEGACY_OUTPUT', '1')
+
+    async def exercise():
+        async with stdio_client(_mcp_params(workspace)) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
+                response = await session.call_tool('workspace_context', args)
+                assert response.structuredContent == json.loads(response.content[0].text) == cli
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=30))
 

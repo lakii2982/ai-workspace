@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from functools import wraps
+import json
 import os
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from .core import Error
 from .platform_runtime import configure_utf8_stdio
@@ -39,6 +41,27 @@ def invoke(operation: str, args: dict[str, Any]) -> dict[str, Any]:
         return {'ok': False, 'error': {'code': 'INTERNAL_ERROR', 'message': f'{type(exc).__name__}: {exc}'}}
 
 
+def _compact_result(operation: str, result: dict) -> None:
+    """Trim only known response objects, never arbitrary task metadata or sync payloads."""
+    if operation not in ('workspace_context', 'manage_project', 'manage_task'):
+        return
+    rows = [result]
+    for field in ('project', 'task'):
+        if field in result:
+            rows.append(result[field])
+    for field in ('projects', 'tasks', 'items'):
+        rows.extend(result.get(field, ()))
+    for row in rows:
+        row.pop('name_key', None)
+        for field in ('feishu_record_id', 'feishu_synced_hash', 'feishu_synced_at'):
+            if not row.get(field):
+                row.pop(field, None)
+    if 'directories' in result:
+        result['directories'] = {'abs': result['directories']['abs']}
+    for note in result.get('memory_index', ()):
+        note.pop('abs_path', None)
+
+
 def build_server(
     *,
     with_fs: bool = False,
@@ -57,7 +80,24 @@ def build_server(
         stateless_http=stateless_http,
     )
 
-    @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+    def tool(*, annotations: ToolAnnotations):
+        if os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1':
+            return app.tool(annotations=annotations)
+
+        def register(fn):
+            @app.tool(annotations=annotations, structured_output=False)
+            @wraps(fn)
+            def compact(*args, **kwargs):
+                payload = fn(*args, **kwargs)
+                if payload['ok']:
+                    _compact_result(fn.__name__, payload['result'])
+                return TextContent(type='text', text=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
+
+            return compact
+
+        return register
+
+    @tool(annotations=ToolAnnotations(destructiveHint=False))
     def workspace_context(
         project: str | None = None,
         task_id: str | None = None,
@@ -71,7 +111,7 @@ def build_server(
             {'project': project, 'task_id': task_id, 'session_id': session_id, 'query': query, 'limit': limit},
         )
 
-    @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+    @tool(annotations=ToolAnnotations(destructiveHint=False))
     def manage_project(
         action: Literal['create', 'update', 'get', 'list'],
         project_id: str | None = None,
@@ -103,7 +143,7 @@ def build_server(
             },
         )
 
-    @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+    @tool(annotations=ToolAnnotations(destructiveHint=False))
     def manage_task(
         action: Literal['create', 'update', 'get', 'list'],
         project_id: str | None = None,
@@ -154,7 +194,7 @@ def build_server(
             args['status'] = status
         return invoke('manage_task', args)
 
-    @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+    @tool(annotations=ToolAnnotations(destructiveHint=False))
     def manage_memory(
         action: Literal['list', 'read', 'save', 'delete'],
         project_id: str | None = None,
@@ -186,7 +226,7 @@ def build_server(
             },
         )
 
-    @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+    @tool(annotations=ToolAnnotations(destructiveHint=False))
     def publish_deliverable(
         action: Literal['publish', 'record_sent', 'list'],
         project_id: str,
@@ -216,7 +256,7 @@ def build_server(
             },
         )
 
-    @app.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def search_documents(
         query: str,
         project_id: str | None = None,
@@ -238,7 +278,7 @@ def build_server(
             },
         )
 
-    @app.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    @tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def read_document(
         path: str,
         project_id: str | None = None,
@@ -262,7 +302,7 @@ def build_server(
             },
         )
 
-    @app.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True))
+    @tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True))
     def sync_feishu(
         action: Literal['status', 'configure', 'push', 'pull', 'both'] = 'status',
         base_token: str | None = None,
@@ -285,7 +325,7 @@ def build_server(
         )
 
     if with_fs:
-        @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+        @tool(annotations=ToolAnnotations(destructiveHint=False))
         def workspace_write_file(
             project_id: str,
             path: str,
@@ -307,7 +347,7 @@ def build_server(
                 },
             )
 
-        @app.tool(annotations=ToolAnnotations(destructiveHint=False))
+        @tool(annotations=ToolAnnotations(destructiveHint=False))
         def workspace_file_op(
             action: Literal['list', 'move', 'delete'],
             project_id: str,
