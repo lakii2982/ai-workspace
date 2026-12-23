@@ -212,30 +212,36 @@ class Tasks:
                                (session_id,)).fetchone()
         return row['task_id'] if row else None
 
-    def _memory(self, project_id: str, query: str) -> tuple:
-        try:
-            from .memories import Memories
-        except ImportError:
-            return [], []
-        memory = Memories(self.w)
-        return (memory.list_index(project_id=project_id, scope='project', limit=50),
-                memory.match_templates(query, limit=3))
-
-    def _opened(self, task: dict, project: dict, query: str, session_id: str | None) -> dict:
+    def _opened(self, task: dict, project: dict, session_id: str | None) -> dict:
         files = Files(self.w)
         pid, tid = project['project_id'], task['task_id']
         changed, snapshot = files.diff_with_snapshot(tid, pid)
         directories = files.task_directories(project, task)
         task_files = files.list_task_files(project, task, snapshot=snapshot)
         pubs = files.list_publications(pid, task_id=tid, limit=10)['items']
-        memory, templates = self._memory(pid, query or task['title'])
         if session_id is not None and self.session_task_id(session_id) != tid:
             self.bind_session(session_id, tid)
         return {'status': 'opened', 'workspace': str(self.w.root), 'project': project, 'task': task,
                 'changed_since_checkpoint': changed, 'directories': directories, 'files': task_files,
-                'publications': pubs, 'memory_index': memory, 'templates': templates}
+                'publications': pubs}
 
-    def workspace_context(self, project=None, task_id=None, session_id=None, query='', limit=20) -> dict:
+    def workspace_context(self, project=None, task_id=None, session_id=None, query='', limit=20,
+                          *, legacy_output=False) -> dict:
+        from .memories import Memories
+
+        result = self._resolve_context(project, task_id, session_id, query, limit)
+        pid = result.get('project', {}).get('project_id')
+        memory = Memories(self.w)
+        if legacy_output:
+            if pid:
+                result['memory_index'] = memory.list_index(pid)
+        else:
+            result.update(memory.context(pid))
+        if pid:
+            result['templates'] = memory.match_templates(query.strip() or result.get('task', {}).get('title', ''))
+        return result
+
+    def _resolve_context(self, project, task_id, session_id, query, limit) -> dict:
         validate_pagination(limit)
         query = require_text(query, 'Query').strip()
         projects = Projects(self.w)
@@ -246,7 +252,7 @@ class Tasks:
             if project is not None and not any(match['project_id'] == task['project_id']
                                                for match in projects.resolve(project)):
                 raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
-            return self._opened(task, selected, query, session_id)
+            return self._opened(task, selected, session_id)
         if project is not None:
             matches = projects.resolve(project)
             if len(matches) > 1:
@@ -261,19 +267,17 @@ class Tasks:
             if bound is not None:
                 task = self.get(bound)
                 if task['project_id'] == pid:
-                    return self._opened(task, selected, query, session_id)
+                    return self._opened(task, selected, session_id)
             if query:
                 matching = self.list(project_id=pid, query=query, limit=2)
                 if matching['total'] == 1:
-                    return self._opened(matching['items'][0], selected, query, session_id)
-            memory, templates = self._memory(pid, query)
+                    return self._opened(matching['items'][0], selected, session_id)
             return {**workspace, 'status': 'project_overview', 'project': selected,
                     'tasks': self.list(project_id=pid, limit=limit)['items'],
-                    'memory_index': memory, 'templates': templates,
                     'publications': Files(self.w).list_publications(pid, limit=10)['items']}
         if session_id is not None and (bound := self.session_task_id(session_id)) is not None:
             task = self.get(bound)
-            return self._opened(task, projects.get(task['project_id']), query, session_id)
+            return self._opened(task, projects.get(task['project_id']), session_id)
         return {**workspace, 'status': 'candidates', 'reason': 'select_project_or_task',
                 'projects': projects.list(limit=limit)['items'],
                 'tasks': self.list(query=query, limit=limit)['items'] if query else []}

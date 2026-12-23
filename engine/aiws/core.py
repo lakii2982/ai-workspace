@@ -24,6 +24,7 @@ WORKSPACE_DIRS = (
     '项目',
     '公共资料',
     '模板',
+    '记忆',
     '.workspace',
     '.workspace/locks',
     '.workspace/backups',

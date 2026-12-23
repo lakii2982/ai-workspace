@@ -148,14 +148,16 @@ def test_forced_migration_preserves_paths_notes_and_publication_history(v1):
     assert 'kind: template' in template and 'summary: 复用场景' in template and '新步骤' in template
     assert '旧步骤' not in template
     context = Tasks(v1).workspace_context(task_id='JOB-0004', query='复用场景')
-    try:
-        from aiws.memories import Memories
-    except ImportError:
-        assert context['memory_index'] == context['templates'] == []
-    else:
-        assert context['memory_index'] == Memories(v1).list_index(project_id='PRJ-0002')
-        assert {'scope', 'migrated-decisions'} <= {note['name'] for note in context['memory_index']}
-        assert context['templates'][0]['name'] == 'reusable'
+    # The four original files in 记忆/条目/ are now addressable alongside the migrated notes.
+    from aiws.memories import Memories
+    notes = Memories(v1).list('PRJ-0002')['items']
+    assert {f'{nested}/记忆/{name}.md' for name in ('scope', '条目/scope', 'migrated-decisions')} <= {
+        note['id'] for note in notes
+    }
+    assert context['memory_counts']['project'] == {'decision': 1, 'fact': 6, 'preference': 2}
+    assert context['memory_omitted_count'] == 4
+    assert context['memory_index'][0]['id'] == f'{nested}/记忆/migrated-decisions.md'
+    assert context['templates'][0]['name'] == 'reusable'
     assert Maintenance(v1).doctor()['healthy']
     assert Projects(v1).create('新项目')['project_id'] == 'PRJ-0006'
     assert Tasks(v1).create('PRJ-0002', '新任务')['task']['task_id'] == 'JOB-0009'

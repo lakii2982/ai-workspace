@@ -1,18 +1,12 @@
-"""Human-editable Markdown memories and templates for AIWS v2.
-
-Memories are plain Markdown files. Project memories live in
-``<project>/记忆/<name>.md``; workspace-level notes and templates live in
-``模板/<name>.md``. An optional ``---`` frontmatter block carries ``kind``,
-``summary``, ``updated`` and ``source``. The parser is deliberately tolerant:
-a note edited by hand (no frontmatter, free Markdown, stray lines) is always
-readable and never rejected.
-"""
+"""Human-editable Markdown memories and templates, with read-only v2 fallback."""
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
+import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 
 from .core import Error, atomic, now, sha256_bytes
 from .platform_runtime import invalid_windows_component, is_path_alias, open_shared_read, read_shared_bytes
@@ -29,6 +23,9 @@ RESERVED_FILES = frozenset({'timeline-archive.md', 'memory.md'})
 SLUG_RE = re.compile(r'[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,63}')
 SUMMARY_MAX = 160
 PREVIEW_BYTES = 1024
+BRIEF_BYTES = 1500
+PRIORITY = {'decision': 3, 'preference': 2, 'fact': 1}
+_FIELDS = {'kind', 'summary', 'updated', 'source', 'pinned', 'status', 'supersedes'}
 _FM_LINE = re.compile(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$')
 _CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
 
@@ -56,33 +53,120 @@ def _infer_summary(body: str) -> str:
     return ''
 
 
-def _unquote(value: str) -> str:
+def _value(key: str, value: str):
+    """Decode our JSON subset, tolerating older unquoted and hand-written values."""
     value = value.strip()
+    if value.startswith(('"', '[')):
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                decoded.encode('utf-8')
+                return decoded
+            if key == 'supersedes' and isinstance(decoded, list) and all(isinstance(x, str) for x in decoded):
+                for entry in decoded:
+                    entry.encode('utf-8')
+                return decoded
+        except (ValueError, RecursionError):
+            pass
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
         return value[1:-1]
     return value
 
 
-def parse_note(text: str) -> tuple[dict, str]:
-    """Split ``text`` into (metadata, body). Never raises.
-
-    Frontmatter is honoured only when the first non-empty line is ``---`` and a
-    closing ``---`` exists. Anything else is treated as plain Markdown body.
-    """
-    text = text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
-    lines = text.split('\n')
-    meta: dict = {}
-    body = text
-    first = next((i for i, line in enumerate(lines) if line.strip()), None)
-    if first is not None and lines[first].strip() == '---':
-        end = next((i for i in range(first + 1, len(lines)) if lines[i].strip() == '---'), None)
-        if end is not None:
-            for line in lines[first + 1:end]:
-                match = _FM_LINE.match(line.strip())
+def _split(text: str) -> tuple[dict, str, str]:
+    """Keep unmanaged lines verbatim, including indentation, comments and line endings."""
+    text = text.lstrip('\ufeff')
+    opening = re.match(r'\s*---[ \t]*(?:\r\n?|\n)', text)
+    if opening:
+        closing = re.compile(r'^---[ \t]*\r?$', re.M).search(text, opening.end())
+        if closing:
+            meta, extra = {}, []
+            # Split on LF only. JSON strings may contain Unicode line separators.
+            for line in text[opening.end():closing.start()].split('\n')[:-1]:
+                match = _FM_LINE.fullmatch(line.rstrip('\r'))
                 if match:
-                    meta[match.group(1).lower()] = _unquote(match.group(2))
-            body = '\n'.join(lines[end + 1:])
-    return meta, body.strip('\n')
+                    key = match[1].lower()
+                    meta[key] = _value(key, match[2])
+                    if key in _FIELDS:
+                        continue
+                extra.append(line + '\n')
+            return meta, text[closing.end():], ''.join(extra)
+    return {}, text, ''
+
+
+def parse_note(text: str) -> tuple[dict, str]:
+    """Tolerate plain Markdown, incomplete headers and older scalar syntax."""
+    meta, body, _ = _split(text)
+    return meta, body.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+
+
+def _preview(path: Path) -> bytes:
+    with open_shared_read(path) as stream:
+        raw = stream.read(PREVIEW_BYTES)
+        # A human may put status after a long source or custom field. Finish
+        # an open header, without hashing or reading the rest of the body.
+        if len(raw) < PREVIEW_BYTES:
+            return raw
+        lines = raw.removeprefix(b'\xef\xbb\xbf').lstrip().split(b'\n')
+        if lines[0].strip() != b'---' or any(line.rstrip() == b'---' for line in lines[1:-1]):
+            return raw
+        # Keep the common path bounded to 1 KiB even with a very long source.
+        fields = {line.partition(b':')[0] for line in lines[1:-1]}
+        if {b'kind', b'status', b'pinned', b'updated', b'summary'} <= fields:
+            return b'\n'.join(lines[:-1]) + b'\n---\n'
+        # Don't buffer an unbounded custom field or an unterminated header.
+        head = lines[:-1]
+        partial = lines[-1]
+        while True:
+            chunk = stream.readline(PREVIEW_BYTES)
+            if not chunk:
+                return raw
+            line = partial + chunk
+            partial = b''
+            while not chunk.endswith(b'\n'):
+                chunk = stream.readline(PREVIEW_BYTES)
+                if not chunk:
+                    break
+            if line.rstrip() == b'---':
+                return b'\n'.join(head) + b'\n---\n'
+            key = line.partition(b':')[0].strip().lower()
+            if key in (b'kind', b'status', b'pinned', b'updated', b'summary') and key not in fields:
+                head.append(line.rstrip())
+                fields.add(key)
+
+
+def _brief(notes: list[dict], counts: dict) -> dict:
+    """Budget the compact UTF-8 JSON including counts; never truncate a lookup ID."""
+    total = sum(sum(group.values()) for group in counts.values())
+    items = []
+    result = {'memory_index': items, 'memory_counts': counts, 'memory_omitted_count': total}
+
+    def size():
+        return len(json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode())
+
+    summaries = {}
+    for note in notes:
+        summaries[note['id']] = note['summary']
+        item = {key: note[key] for key in ('id', 'scope', 'kind', 'pinned')}
+        item['summary'] = ''
+        items.append(item)
+        if size() > BRIEF_BYTES:
+            items.pop()
+        else:
+            result['memory_omitted_count'] -= 1
+    remaining = BRIEF_BYTES - size()
+    for i, item in enumerate(items):
+        summary = summaries[item['id']]
+        allowance = remaining // (len(items) - i)
+        # Measure escaped text as transmitted, including JSON control escapes.
+        for char in _collapse(summary):
+            cost = len(json.dumps(char, ensure_ascii=False).encode()) - 2
+            if cost > allowance:
+                break
+            item['summary'] += char
+            allowance -= cost
+            remaining -= cost
+    return result
 
 
 class Memories:
@@ -94,14 +178,6 @@ class Memories:
         self.w = w
 
     # ------------------------------------------------------------------ paths
-    def _validate_name(self, name) -> str:
-        if not isinstance(name, str) or not SLUG_RE.fullmatch(name):
-            raise Error(
-                'INVALID_ARGUMENT',
-                'Memory name must be 1-64 chars of a-z, 0-9, Chinese, "_" or "-" and start with a letter, digit or Chinese',
-            )
-        return name
-
     def _validate_scope(self, scope) -> str:
         if scope not in SCOPES:
             raise Error('INVALID_ARGUMENT', f'scope must be one of {", ".join(SCOPES)}')
@@ -121,17 +197,35 @@ class Memories:
             raise Error('NOT_FOUND', 'Unknown project')
         return row['path']
 
-    def _folder(self, project_id, scope, kind=None) -> str:
-        """Workspace-relative POSIX folder that holds notes for this scope."""
+    def _folders(self, project_id, scope, kind=None) -> tuple[str, ...]:
         self._validate_scope(scope)
         if scope == 'workspace' or (project_id is None and kind == 'template'):
-            return TEMPLATE_DIR
+            return (MEMORY_DIR, TEMPLATE_DIR)
         if project_id is None:
             raise Error('INVALID_ARGUMENT', 'project_id is required for scope=project')
-        return f'{Path(self._project_path(project_id)).as_posix()}/{MEMORY_DIR}'
+        return (f'{Path(self._project_path(project_id)).as_posix()}/{MEMORY_DIR}',)
 
-    def _rel(self, folder: str, name: str) -> str:
-        return f'{folder}/{name}.md'
+    def _locate(self, name, folders, kind=None, *, saving=False) -> str:
+        """Exact workspace-relative IDs stay confined to the selected memory roots."""
+        if kind is not None:
+            self._validate_kind(kind)
+        if isinstance(name, str) and SLUG_RE.fullmatch(name):
+            current = f'{folders[0]}/{name}.md'
+            name = current
+            if len(folders) == 2:
+                legacy = f'{TEMPLATE_DIR}/{Path(current).name}'
+                if kind == 'template':
+                    name = legacy
+                elif not self._guard_path(current).exists():
+                    path = self._guard_path(legacy)
+                    if path.is_file() and (not saving or self._load(path, legacy, preview=True)['kind'] != 'template'):
+                        name = legacy
+        if (not isinstance(name, str) or '\\' in name or '\x00' in name
+                or not name.startswith(tuple(folder + '/' for folder in folders))
+                or any(not part or part.startswith(('.', '~$')) for part in name.split('/'))
+                or not self._is_note_file(Path(name))):
+            raise Error('INVALID_ARGUMENT', 'Use a memory slug or its exact listed id within this scope')
+        return name
 
     def _guard_path(self, relative: str) -> Path:
         rel = Path(relative)
@@ -159,24 +253,12 @@ class Memories:
     # ---------------------------------------------------------------- parsing
     def _load(self, path: Path, rel: str, *, preview=False) -> dict:
         """Only context previews are bounded. Full reads retain the exact byte hash."""
-        if preview:
-            with open_shared_read(path) as stream:
-                raw = stream.read(PREVIEW_BYTES)
-            text = raw.decode('utf-8-sig', errors='ignore')
-            # A long source line can push the closing marker beyond the preview.
-            # Keep completed fields without treating the partial line as a summary.
-            if len(raw) == PREVIEW_BYTES and text.lstrip().startswith('---'):
-                lines = text.lstrip().splitlines()
-                if lines[0].strip() == '---' and not any(line.strip() == '---' for line in lines[1:]):
-                    text = '\n'.join([*lines[:-1], '---'])
-        else:
-            raw = read_shared_bytes(path)
-            text = raw.decode('utf-8-sig', errors='replace')
-        meta, body = parse_note(text)
+        raw = _preview(path) if preview else read_shared_bytes(path)
+        meta, body = parse_note(raw.decode('utf-8-sig', errors='replace'))
         kind = meta.get('kind', '').strip().lower()
         if kind not in KINDS:
             kind = 'fact'
-        summary = _collapse(meta.get('summary', ''))[:SUMMARY_MAX] or _infer_summary(body)
+        summary = meta.get('summary', '') or _infer_summary(body)
         updated = meta.get('updated', '').strip()
         if not updated:
             try:
@@ -185,10 +267,15 @@ class Memories:
                 updated = ''
         note = {
             'name': path.stem,
+            'id': rel,
+            'scope': 'workspace' if rel.startswith((MEMORY_DIR + '/', TEMPLATE_DIR + '/')) else 'project',
+            'pinned': meta.get('pinned', '').lower() == 'true',
+            'status': 'archived' if meta.get('status', '').lower() == 'archived' else 'active',
+            'supersedes': meta['supersedes'] if isinstance(meta.get('supersedes'), list) else [],
             'kind': kind,
             'summary': summary,
             'updated': updated,
-            'source': _collapse(meta.get('source', '')),
+            'source': meta.get('source', ''),
             'content': body,
             'path': rel,
             'abs_path': str(path),
@@ -197,7 +284,54 @@ class Memories:
             note['sha256'] = sha256_bytes(raw)
         return note
 
-    # ------------------------------------------------------------------- API
+    def _walk(self, base: Path) -> Iterator[Path]:
+        if not base.is_dir():
+            return
+        for path in sorted(base.iterdir()):
+            if path.name.startswith(('.', '~$')) or '\\' in path.name or is_path_alias(path):
+                continue
+            if path.is_dir():
+                yield from self._walk(path)
+            elif self._is_note_file(path) and path.is_file():
+                yield path
+
+    def _scan(self, folder: str, *, preview=False) -> Iterator[dict]:
+        for path in self._walk(self._guard_path(folder)):
+            rel = path.relative_to(self.w.root).as_posix()
+            try:
+                yield self._load(path, rel, preview=preview)
+            except OSError:
+                continue
+
+    def _notes(self, folders, *, preview=False, migration=None) -> Iterator[dict]:
+        current = set()
+        for folder in folders:
+            for note in self._scan(folder, preview=preview):
+                if folder == MEMORY_DIR:
+                    current.add(note['id'].partition('/')[2])
+                elif folder == TEMPLATE_DIR and note['kind'] != 'template':
+                    if migration is not None:
+                        migration['migration_hint'] = '模板/ 中仍有旧记忆，兼容只读。新记忆写入记忆/。'
+                    if note['id'].partition('/')[2] in current:
+                        continue
+                yield note
+
+    def context(self, project_id=None) -> dict:
+        counts, selected, hints = {}, [], {}
+        for scope, limit in (('workspace', 3), ('project', 5)):
+            if scope == 'project' and project_id is None:
+                continue
+            counts[scope] = dict.fromkeys(PRIORITY, 0)
+            active = []
+            for note in self._notes(self._folders(project_id, scope), preview=True, migration=hints):
+                if note['status'] == 'archived' or note['kind'] == 'template':
+                    continue
+                counts[scope][note['kind']] += 1
+                active.append(note)
+            active.sort(key=lambda n: (n['pinned'], PRIORITY[n['kind']], n['updated']), reverse=True)
+            selected.extend(active[:limit])
+        return {**_brief(selected, counts), **hints}
+
     def list(
         self,
         project_id=None,
@@ -207,6 +341,7 @@ class Memories:
         query='',
         limit=50,
         offset=0,
+        include_archived=False,
         _preview=False,
     ) -> dict:
         self._validate_scope(scope)
@@ -216,38 +351,27 @@ class Memories:
         _check_int(offset, 'offset', 0)
         if not isinstance(query, str):
             raise Error('INVALID_ARGUMENT', 'query must be a string')
-        folder = self._folder(project_id, scope, kind)
-        base = self._guard_path(folder)
+        if type(include_archived) is not bool:
+            raise Error('INVALID_ARGUMENT', 'include_archived must be a boolean')
+        folders = self._folders(project_id, scope, kind)
         needle = query.strip().casefold()
-        notes: list[dict] = []
-        if base.is_dir():
-            for path in sorted(base.iterdir(), key=lambda p: p.name):
-                if not self._is_note_file(path) or is_path_alias(path) or not path.is_file():
-                    continue
-                if not SLUG_RE.fullmatch(path.stem):
-                    # A hand-made file whose name cannot be addressed by slug.
-                    continue
-                try:
-                    note = self._load(path, self._rel(folder, path.stem), preview=_preview and not needle)
-                except OSError:
-                    continue
-                if kind is not None and note['kind'] != kind:
-                    continue
-                if needle:
-                    hay = f"{note['name']}\n{note['summary']}\n{note['content']}".casefold()
-                    if needle not in hay:
-                        continue
-                notes.append(note)
-        notes.sort(key=lambda n: (n['updated'], n['name']), reverse=True)
+        notes = []
+        for note in self._notes(folders, preview=_preview and not needle):
+            if not include_archived and note['status'] == 'archived':
+                continue
+            if kind is not None and note['kind'] != kind:
+                continue
+            if needle and needle not in f"{note['id']}\n{note['summary']}\n{note['content']}".casefold():
+                continue
+            note.pop('content')
+            note.pop('sha256', None)
+            notes.append(note)
+        notes.sort(key=lambda n: (n['updated'], n['id']), reverse=True)
         total = len(notes)
         window = notes[offset:offset + limit]
         has_more = offset + len(window) < total
-        items = [
-            {key: note[key] for key in ('name', 'kind', 'summary', 'updated', 'source', 'path', 'abs_path')}
-            for note in window
-        ]
         return {
-            'items': items,
+            'items': window,
             'total': total,
             'has_more': has_more,
             'next_offset': offset + len(window) if has_more else None,
@@ -257,86 +381,131 @@ class Memories:
         """Compact summaries for workspace_context."""
         return self.list(project_id, scope=scope, limit=limit, _preview=True)['items']
 
-    def read(self, name, *, project_id=None, scope='project') -> dict:
-        self._validate_name(name)
-        folder = self._folder(project_id, scope)
-        rel = self._rel(folder, name)
+    def read(self, name, *, project_id=None, scope='project', kind=None, include_archived=False) -> dict:
+        if type(include_archived) is not bool:
+            raise Error('INVALID_ARGUMENT', 'include_archived must be a boolean')
+        rel = self._locate(name, self._folders(project_id, scope, kind), kind)
         path = self._guard_path(rel)
-        if not path.is_file():
-            raise Error('NOT_FOUND', f'Memory not found: {name}')
-        try:
-            return self._load(path, rel)
-        except OSError as exc:
-            raise Error('NOT_FOUND', f'Memory not readable: {name}') from exc
+        if path.is_file():
+            try:
+                note = self._load(path, rel)
+            except OSError as exc:
+                raise Error('NOT_FOUND', f'Memory not readable: {name}') from exc
+            if (kind is None or note['kind'] == kind) and (include_archived or note['status'] != 'archived'):
+                return note
+        raise Error('NOT_FOUND', f'Memory not found: {name}')
 
     def save(
-        self,
-        name,
-        content,
-        *,
-        kind='fact',
-        summary='',
-        source='',
-        project_id=None,
-        scope='project',
+        self, name, content, *, kind=None, summary=None, source=None, project_id=None,
+        scope='project', pinned=None, status=None, supersedes=None, expected_hash=None,
     ) -> dict:
-        self._validate_name(name)
-        self._validate_kind(kind)
         if not isinstance(content, str) or not content.strip():
             raise Error('INVALID_ARGUMENT', 'content must be non-empty text')
-        if not isinstance(summary, str) or not isinstance(source, str):
+        if any(value is not None and not isinstance(value, str) for value in (summary, source)):
             raise Error('INVALID_ARGUMENT', 'summary and source must be strings')
-        body = content.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
-        final_summary = _collapse(summary)[:SUMMARY_MAX] or _infer_summary(body)
-        folder = self._folder(project_id, scope, kind)
-        rel = self._rel(folder, name)
-        header = [
-            '---',
-            f'kind: {kind}',
-            f'summary: {final_summary}',
-            f'updated: {now()}',
-        ]
-        if _collapse(source):
-            header.append(f'source: {_collapse(source)}')
-        header.append('---')
-        data = ('\n'.join(header) + '\n\n' + body + '\n').encode('utf-8')
-        with self.w.lock(f'memory:{rel}'):
-            path = self._guard_path(rel)
-            atomic(path, data)
-            return self._load(self._guard_path(rel), rel)
+        if pinned is not None and type(pinned) is not bool:
+            raise Error('INVALID_ARGUMENT', 'pinned must be a boolean')
+        if status is not None and status not in ('active', 'archived'):
+            raise Error('INVALID_ARGUMENT', 'status must be active or archived')
+        if supersedes is not None and (not isinstance(supersedes, list)
+                                       or not all(isinstance(item, str) for item in supersedes)):
+            raise Error('INVALID_ARGUMENT', 'supersedes must be a list of strings')
+        with self.w.lock('workspace'):
+            folders = self._folders(project_id, scope, kind)
+            rel = self._locate(name, folders, kind, saving=True)
+            return self._write(rel, content, expected_hash, kind=kind, summary=summary, source=source,
+                               pinned=pinned, status=status, supersedes=supersedes)
 
-    def delete(self, name, *, project_id=None, scope='project') -> dict:
-        self._validate_name(name)
-        folder = self._folder(project_id, scope)
-        rel = self._rel(folder, name)
-        with self.w.lock(f'memory:{rel}'):
-            path = self._guard_path(rel)
-            if not path.is_file():
-                raise Error('NOT_FOUND', f'Memory not found: {name}')
-            path.unlink()
-        return {'deleted': True, 'name': name, 'path': rel}
+    def _write(self, rel, content, expected_hash, **changes) -> dict:
+        """Called under the workspace lock; content=None marks a soft deletion."""
+        path = self._guard_path(rel)
+        if path.exists() and not path.is_file():
+            raise Error('CONFLICT', 'Memory target is not a regular file')
+        old = read_shared_bytes(path) if path.is_file() else None
+        current = sha256_bytes(old) if old is not None else None
+        if expected_hash is not None and not isinstance(expected_hash, str):
+            raise Error('INVALID_ARGUMENT', 'expected_hash must be a string')
+        if expected_hash is not None and expected_hash != current:
+            raise Error('CONFLICT', f'Memory changed or missing; current_hash={current or "missing"}')
+        meta, body, extra = _split(old.decode('utf-8-sig', errors='replace') if old is not None else '')
+        old_kind = meta.get('kind', '').strip().lower()
+        if old_kind not in KINDS:
+            old_kind = 'fact'
+        kind = changes.get('kind') or old_kind
+        if content is None and (old is None or meta.get('status', '').lower() == 'archived'
+                                or kind != old_kind):
+            raise Error('NOT_FOUND', f'Memory not found: {rel}')
+
+        if rel.startswith(TEMPLATE_DIR + '/'):
+            if old is not None and old_kind != 'template':
+                if kind == 'template':
+                    raise Error('CONFLICT', 'A read-only legacy memory occupies this template ID')
+                rel = MEMORY_DIR + '/' + rel.partition('/')[2]
+                path = self._guard_path(rel)
+                if path.exists():
+                    raise Error('CONFLICT', 'Use the current memory ID in 记忆/')
+            elif kind != 'template':
+                raise Error('INVALID_ARGUMENT', 'Only templates can be written in 模板/')
+        elif rel.startswith(MEMORY_DIR + '/') and kind == 'template':
+            raise Error('INVALID_ARGUMENT', 'Save templates under 模板/')
+
+        if old is None and not SLUG_RE.fullmatch(path.stem):
+            raise Error('INVALID_ARGUMENT', 'New memory names must use a 1-64 character slug')
+        if content is not None:
+            if meta.get('summary') == _infer_summary(body):
+                meta.pop('summary')  # refresh auto-generated summaries on edit
+            body = content.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+        values = {
+            'kind': kind,
+            'status': 'archived' if meta.get('status', '').lower() == 'archived' else 'active',
+            'pinned': meta.get('pinned', '').lower() == 'true',
+            'updated': now(),
+            'summary': meta.get('summary', ''),
+            'source': meta.get('source', ''),
+            'supersedes': meta['supersedes'] if isinstance(meta.get('supersedes'), list) else [],
+        }
+        values.update({key: value for key, value in changes.items() if value is not None})
+        values['summary'] = values['summary'] or _infer_summary(body)
+        header = ''.join(f'{key}: {json.dumps(value, ensure_ascii=False)}\n' for key, value in values.items())
+        data = ('---\n' + header + extra + '---\n\n' + body.strip('\r\n') + '\n').encode('utf-8')
+        history = None
+        if old is not None:
+            archive = path.parent / '.history' / f'{path.stem[:40]}-{uuid.uuid4().hex}.md'
+            history = archive.relative_to(self.w.root).as_posix()
+            atomic(self._guard_path(history), old)
+        atomic(self._guard_path(rel), data)
+        result = self._load(self._guard_path(rel), rel)
+        if history:
+            result['history_path'] = history
+        return result
+
+    def delete(self, name, *, project_id=None, scope='project', kind=None, expected_hash=None) -> dict:
+        with self.w.lock('workspace'):
+            rel = self._locate(name, self._folders(project_id, scope, kind), kind)
+            note = self._write(rel, None, expected_hash, kind=kind, status='archived')
+        return {'deleted': True, **{key: note[key] for key in ('name', 'path', 'history_path', 'status', 'sha256')}}
 
     def match_templates(self, query='', limit=3) -> list[dict]:
         """Lightweight template lookup used to suggest reusable templates."""
         _check_int(limit, 'limit', 1, 100)
         if not isinstance(query, str):
             raise Error('INVALID_ARGUMENT', 'query must be a string')
-        base = self._guard_path(TEMPLATE_DIR)
-        if not base.is_dir():
-            return []
         needle = query.strip().casefold()
         words = [w for w in re.split(r'\s+', needle) if len(w) >= 2 and not _CJK_RUN.fullmatch(w)]
         grams: set[str] = set()
         for run in _CJK_RUN.findall(needle):
             grams.update([run] if len(run) == 1 else (run[i:i + 2] for i in range(len(run) - 1)))
         scored: list[tuple[float, str, dict]] = []
-        for path in sorted(base.iterdir(), key=lambda p: p.name):
-            if not self._is_note_file(path) or is_path_alias(path) or not path.is_file():
+        for note in self._scan(TEMPLATE_DIR, preview=True):
+            if note['kind'] != 'template' or note['status'] == 'archived':
                 continue
-            try:
-                note = self._load(path, self._rel(TEMPLATE_DIR, path.stem))
-            except OSError:
-                continue
+            if needle:
+                try:
+                    note = self._load(self._guard_path(note['id']), note['id'])
+                except OSError:
+                    continue
+                if note['kind'] != 'template' or note['status'] == 'archived':
+                    continue
             label = f"{note['name']}\n{note['summary']}".casefold()
             body = note['content'].casefold()
             score = 0.0
@@ -351,7 +520,7 @@ class Memories:
                 score += sum(0.25 for gram in grams if gram in body and gram not in label)
                 if score <= 0:
                     continue
-            scored.append((score, path.stem, note))
+            scored.append((score, note['id'], note))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [
             {

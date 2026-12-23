@@ -1,6 +1,6 @@
 # AI WorkSpace Agent 规则
 
-1. **先定归属再干活**：每个新会话首次涉及 AIWS 项目工作或查询时，先调用 `workspace_context` 确定项目与任务；存在多个候选或归属不明时只问用户一次，不私自代选、不跨项目猜测。
+1. **先定归属再干活**：每个新会话首次涉及 AIWS 项目工作或查询时，先调用 `workspace_context` 确定项目与任务，查看 L0 记忆简报；存在多个候选或归属不明时只问用户一次，不私自代选、不跨项目猜测。
 2. **明确项目后直接落地**：用户确定项目或发起新工作后，若尚无对应任务则调用 `manage_task(action='create')` 建立任务并获取工作目录，直接推进首稿。
 3. **不抢本地工具、各司其职**：
    - 有本机文件工具的 Agent（Codex、Claude Code 等）：在 `workspace_context` 返回的任务目录（`工作/JOB-.../工作稿/` 或 `过程材料/`）下直接用自带工具读写编辑文本、代码与 Office 文件。
@@ -8,5 +8,6 @@
 4. **富文档检索与回读**：跨格式检索 PDF、DOCX、XLSX、HTML、Markdown 使用 `search_documents`；按页/工作表/行段读取或核对修订差异使用 `read_document`。关键数据回读原件后再下结论。
 5. **进度续接与检查点**：阶段完成、暂停或结束前，调用 `manage_task(action='update', ...)` 更新 `working_on`、`resume_note`、`primary_draft`、`completed`、`next_steps`、`open_issues` 和 `status`；核心会自动刷新文件快照基线，供下次续接识别变动。
 6. **正式定稿发布与发送台账**：定稿须经用户对具体稿件确认后，再调用 `publish_deliverable(action='publish')` 移交 `成果/` 并自动归档历史版本；用户告知已对外发送时，用 `publish_deliverable(action='record_sent')` 记录对象与时间。
-7. **统一 Markdown 记忆与模板**：跨任务仍成立的事实、关键决策、用户偏好与可复用工作模板，用 `manage_memory` 维护在 `记忆/` 或 `模板/`（普通 Markdown，允许人工直接编辑）。
+7. **记忆与模板**  当 `memory_omitted_count > 0` 或准备做决策时，按需用 `manage_memory(action='list', query=...)` 搜索，再用 `read` 回读依据。
+   用户拍板新规或明确长期偏好后，及时用 `manage_memory(action='save')` 保存。跨项目规则用 `scope='workspace'`，可复用模板标为 `kind='template'`。
 8. **可选飞书同步**：本地工作空间始终是唯一主权威；如用户配置了飞书多维表同步，按需调用 `sync_feishu` 推送或拉取。
