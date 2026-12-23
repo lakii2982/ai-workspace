@@ -3,12 +3,20 @@ from __future__ import annotations
 
 import argparse
 from functools import wraps
+import hmac
+import ipaddress
 import json
 import os
+import queue
+import sys
+import threading
 from typing import Any, Literal
 
+import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, ToolAnnotations
+from starlette.responses import Response
 
 from .core import Error
 from .platform_runtime import configure_utf8_stdio
@@ -62,6 +70,79 @@ def _compact_result(operation: str, result: dict) -> None:
         note.pop('abs_path', None)
 
 
+def _loopback(host: str) -> bool:
+    if host.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _BearerAuth:
+    def __init__(self, app, token):
+        self.app = app
+        self.expected = b'Bearer ' + token.encode('ascii')
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http':
+            headers = [value for key, value in scope['headers'] if key.lower() == b'authorization']
+            if len(headers) != 1 or not hmac.compare_digest(headers[0], self.expected):
+                response = Response(status_code=401, headers={'WWW-Authenticate': 'Bearer'})
+                return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+class _WorkspaceServer(FastMCP):
+    auth_token = ''
+    active_tools = 0
+    last_finished = 0.0
+
+    def streamable_http_app(self):
+        if not self.auth_token and not _loopback(self.settings.host):
+            raise ValueError('Non-loopback HTTP requires an authentication token')
+        app = super().streamable_http_app()
+        if self.auth_token:
+            app.add_middleware(_BearerAuth, token=self.auth_token)
+        return app
+
+    async def _idle_input(self, seconds):
+        # The SDK's default stdin reader blocks in a worker until the host closes
+        # its pipe. A daemon on a duplicate descriptor can stay blocked at exit
+        # without holding Python's stdin lock. Bound read-ahead to one line.
+        lines = queue.Queue(maxsize=1)
+
+        def read_lines():
+            try:
+                with os.fdopen(os.dup(sys.stdin.fileno()), 'rb') as stream:
+                    for line in stream:
+                        lines.put(line)
+            finally:
+                lines.put(None)
+
+        threading.Thread(target=read_lines, daemon=True).start()
+        while True:
+            deadline = anyio.current_time() + seconds
+            while True:
+                try:
+                    remaining = max(0, deadline - anyio.current_time())
+                    line = await anyio.to_thread.run_sync(lines.get, True, remaining)
+                    break
+                except queue.Empty:
+                    deadline = (anyio.current_time() if self.active_tools else self.last_finished) + seconds
+                    if deadline <= anyio.current_time():
+                        return
+            if line is None:
+                return
+            yield line.decode('utf-8')
+
+    async def run_idle_stdio(self, seconds):
+        # End the input stream like a normal EOF so MCP drains and closes.
+        async with stdio_server(stdin=self._idle_input(seconds)) as (reader, writer):
+            server = self._mcp_server
+            await server.run(reader, writer, server.create_initialization_options())
+
+
 def build_server(
     *,
     with_fs: bool = False,
@@ -69,9 +150,10 @@ def build_server(
     port: int = 8000,
     streamable_http_path: str = '/mcp',
     stateless_http: bool = True,
-) -> FastMCP:
+    auth_token: str = '',
+) -> _WorkspaceServer:
     """Create the FastMCP server exposing 8 domain tools (plus 2 FS tools when with_fs=True)."""
-    app = FastMCP(
+    app = _WorkspaceServer(
         'AI WorkSpace',
         instructions=INSTRUCTIONS,
         host=host,
@@ -80,20 +162,30 @@ def build_server(
         stateless_http=stateless_http,
     )
 
-    def tool(*, annotations: ToolAnnotations):
-        if os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1':
-            return app.tool(annotations=annotations)
+    app.auth_token = auth_token
+    legacy = os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1'
 
+    def tool(*, annotations: ToolAnnotations):
         def register(fn):
-            @app.tool(annotations=annotations, structured_output=False)
-            @wraps(fn)
-            def compact(*args, **kwargs):
+            def dispatch(*args, **kwargs):
                 payload = fn(*args, **kwargs)
+                if legacy:
+                    return payload
                 if payload['ok']:
                     _compact_result(fn.__name__, payload['result'])
                 return TextContent(type='text', text=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 
-            return compact
+            @app.tool(annotations=annotations, structured_output=None if legacy else False)
+            @wraps(fn)
+            async def run(*args, **kwargs):
+                app.active_tools += 1
+                try:
+                    return await anyio.to_thread.run_sync(lambda: dispatch(*args, **kwargs))
+                finally:
+                    app.active_tools -= 1
+                    app.last_finished = anyio.current_time()
+
+            return run
 
         return register
 
@@ -413,7 +505,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get('AIWS_MCP_STATEFUL_HTTP') == '1',
         help='Use stateful HTTP sessions instead of stateless streamable-http (default: stateless)',
     )
+    parser.add_argument('--auth-token', default=os.environ.get('AIWS_MCP_AUTH_TOKEN', ''),
+                        help='HTTP bearer token (prefer AIWS_MCP_AUTH_TOKEN)')
     parsed = parser.parse_args(argv)
+    parsed.idle_seconds = 0
+    if parsed.transport == 'streamable-http':
+        if not _loopback(parsed.host) and not parsed.auth_token:
+            parser.error('Non-loopback HTTP requires --auth-token or AIWS_MCP_AUTH_TOKEN')
+        if any(not 33 <= ord(char) <= 126 for char in parsed.auth_token):
+            parser.error('HTTP bearer token must contain only visible ASCII characters')
+    else:
+        try:
+            parsed.idle_seconds = float(os.environ.get('AIWS_MCP_IDLE_EXIT_SECONDS') or 0)
+            if not 0 <= parsed.idle_seconds <= threading.TIMEOUT_MAX:
+                raise ValueError
+        except ValueError:
+            parser.error('AIWS_MCP_IDLE_EXIT_SECONDS must be a finite non-negative timeout')
     if not (1 <= parsed.port <= 65535):
         parser.error('--port must be between 1 and 65535')
     if not parsed.path.startswith('/'):
@@ -424,10 +531,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     configure_utf8_stdio()
     parsed = parse_args(argv)
-    build_server(
+    app = build_server(
         with_fs=parsed.with_fs,
         host=parsed.host,
         port=parsed.port,
         streamable_http_path=parsed.path,
         stateless_http=not parsed.stateful_http,
-    ).run(transport=parsed.transport)
+        auth_token=parsed.auth_token,
+    )
+    if parsed.idle_seconds:
+        anyio.run(app.run_idle_stdio, parsed.idle_seconds)
+    else:
+        app.run(transport=parsed.transport)

@@ -24,8 +24,10 @@ import time
 import unicodedata
 from pathlib import Path
 
-from .core import Error, load_json, name_key, normalize_project_name, now, put_json
+from .core import Error, _JID, _PID, load_json, name_key, normalize_project_name, now, put_json
+from .files import Files
 from .platform_runtime import directory_label, is_path_alias, read_utf8
+from .tasks import _title, create_task_directories, task_directory_name
 
 # Human-readable Feishu columns only. No 执行数据 / 数据指纹, no hidden state.
 PROJECT_COLUMNS = ['项目ID', '项目名称', '别名', '目标与边界', '状态', '状态说明', '项目目录', '负责人']
@@ -90,8 +92,11 @@ def _text(value):
     """Normalize any Feishu cell value to a plain string."""
     if value is None:
         return ''
+    if isinstance(value, dict):
+        return _text(value.get('text') or value.get('label'))
     if isinstance(value, list):
-        return '\n'.join(str(item) for item in value)
+        separator = '' if all(isinstance(item, dict) for item in value) else '\n'
+        return separator.join(_text(item) for item in value)
     return str(value)
 
 
@@ -140,7 +145,7 @@ def _normalize_time(value):
     if value in (None, ''):
         return ''
     if isinstance(value, bool):
-        return str(value)
+        return ''
     if isinstance(value, (int, float)):
         try:
             return _from_epoch(value)
@@ -158,15 +163,16 @@ def _normalize_time(value):
         try:
             parsed = dt.datetime.fromisoformat(raw.replace('Z', '+00:00'))
         except ValueError:
-            return raw
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.astimezone(dt.timezone.utc).isoformat(timespec='milliseconds')
+            return ''
+        return _normalize_time(parsed)
     if isinstance(value, dt.datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=dt.timezone.utc)
-        return value.astimezone(dt.timezone.utc).isoformat(timespec='milliseconds')
-    return str(value)
+        try:
+            return value.astimezone(dt.timezone.utc).isoformat(timespec='milliseconds')
+        except (ValueError, OverflowError):
+            return ''
+    return ''
 
 
 def _id_number(identity):
@@ -653,8 +659,10 @@ class FeishuSync:
         remote_hash = self._fields_hash(remote_fields)
         pid = remote_fields['项目ID']
         record_id = row.get('record_id')
-        if not pid:
-            return 'skip'
+        if not _PID.fullmatch(pid):
+            raise Error('INVALID_DATA', 'Invalid remote project ID')
+        if remote_fields['状态'][0] not in PROJECT_STATUS_REVERSE:
+            raise Error('INVALID_DATA', f'Project {pid}: unknown status {remote_fields["状态"][0]!r}')
         local = self._get_project(pid)
         if local is None:
             return 'created' if self._create_project_from_remote(remote_fields, record_id, remote_hash, deadline) else 'skip'
@@ -675,13 +683,19 @@ class FeishuSync:
     def _apply_remote_task(self, row, record_map, conflicts, deadline):
         self._check_deadline(deadline)
         remote_fields = self._remote_task_fields(row)
-        remote_hash = self._fields_hash(remote_fields)
         tid = remote_fields['任务ID']
         record_id = row.get('record_id')
-        if not tid:
-            return 'skip'
+        if not _JID.fullmatch(tid):
+            raise Error('INVALID_DATA', 'Invalid remote task ID')
+        if remote_fields['状态'][0] not in TASK_STATUS_REVERSE:
+            raise Error('INVALID_DATA', f'Task {tid}: unknown status {remote_fields["状态"][0]!r}')
+        remote_fields['标题'] = _title(remote_fields['标题'].strip() or tid)
+        remote_fields['执行者'] = remote_fields['执行者'] or 'agent'
         project_id = self._resolve_task_project(_link_ids(row.get('所属项目ID')), record_map)
         local = self._get_task(tid)
+        if not remote_fields['更新时间']:
+            remote_fields['更新时间'] = _normalize_time(local['updated_at'] if local else '') or _normalize_time(now())
+        remote_hash = self._fields_hash(remote_fields)
         if local is None:
             if project_id is None:
                 return 'skip'
@@ -759,7 +773,7 @@ class FeishuSync:
         name, key = self._project_name_and_key(pid, fields['项目名称'])
         aliases = self._project_aliases(fields['别名'])
         goal = fields['目标与边界']
-        status = PROJECT_STATUS_REVERSE.get(fields['状态'][0], 'active') if fields['状态'] else 'active'
+        status = PROJECT_STATUS_REVERSE[fields['状态'][0]]
         status_note = fields['状态说明']
         owner = fields.get('负责人', '')
         return name, key, aliases, goal, status, status_note, owner
@@ -769,7 +783,7 @@ class FeishuSync:
         pid = fields['项目ID']
         name, key, aliases, goal, status, status_note, owner = self._project_remote_values(pid, fields)
         rel_path = f'项目/{pid}_{directory_label(name)}'
-        base = self.w.path(rel_path)
+        base = Files(self.w)._guard_path(Path(rel_path))
         if is_path_alias(base) or is_path_alias(self.w.root / '项目'):
             raise Error('OUT_OF_ROOT', 'Project directory cannot be a symbolic link or junction')
         if base.exists():
@@ -835,51 +849,54 @@ class FeishuSync:
     def _create_task_from_remote(self, fields, project_id, record_id, remote_hash, deadline):
         self._check_deadline(deadline)
         tid = fields['任务ID']
-        title = (fields['标题'] or '').strip() or tid
+        title = fields['标题']
         goal = fields['目标']
-        status = TASK_STATUS_REVERSE.get(fields['状态'][0], 'in_progress') if fields['状态'] else 'in_progress'
+        status = TASK_STATUS_REVERSE[fields['状态'][0]]
         completed = [item for item in (fields['进度摘要'] or '').split('\n') if item.strip()]
         next_steps = [item for item in (fields['下一动作'] or '').split('\n') if item.strip()]
         open_issues = [item for item in (fields['等待原因'] or '').split('\n') if item.strip()]
-        last_agent = fields['执行者'] or 'agent'
+        last_agent = fields['执行者']
         updated_at = fields['更新时间'] or now()
         project = self._get_project(project_id)
         if project is None:
             return None
-        directory_name = f'{tid}_{directory_label(title)}'
-        project_path = project['path']
-        work_dir = self.w.path(f'{project_path}/工作/{directory_name}')
-        for sub in ('工作稿', '过程材料'):
-            (work_dir / sub).mkdir(parents=True, exist_ok=True)
-        self.w.path(f'{project_path}/成果/{directory_name}').mkdir(parents=True, exist_ok=True)
+        directory_name = task_directory_name(tid, title)
+        files = Files(self.w)
+        directories = files.task_directories(project, {'directory_name': directory_name})
+        created = []
         ts = now()
-        with self.w.db().connect(write=True) as conn:
-            self._check_deadline(deadline)
-            cursor = conn.execute(
-                'INSERT OR IGNORE INTO tasks(task_id, project_id, title, goal, status, directory_name, working_on, '
-                'resume_note, primary_draft, completed_json, next_steps_json, open_issues_json, decisions_json, '
-                'acceptance_json, metadata_json, last_agent, created_at, updated_at, feishu_record_id, '
-                'feishu_synced_hash, feishu_synced_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (tid, project_id, title, goal, status, directory_name, '', '', '',
-                 json.dumps(completed, ensure_ascii=False), json.dumps(next_steps, ensure_ascii=False),
-                 json.dumps(open_issues, ensure_ascii=False), '[]', '[]', '{}', last_agent, ts, updated_at,
-                 record_id, remote_hash, ts),
-            )
-            if cursor.rowcount == 0:
-                return None
-            self._advance_counter(conn, 'next_task_num', tid)
+        try:
+            with self.w.db().connect(write=True) as conn:
+                self._check_deadline(deadline)
+                create_task_directories(files, directories, created)
+                conn.execute(
+                    'INSERT INTO tasks(task_id, project_id, title, goal, status, directory_name, working_on, '
+                    'resume_note, primary_draft, completed_json, next_steps_json, open_issues_json, decisions_json, '
+                    'acceptance_json, metadata_json, last_agent, created_at, updated_at, feishu_record_id, '
+                    'feishu_synced_hash, feishu_synced_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (tid, project_id, title, goal, status, directory_name, '', '', '',
+                     json.dumps(completed, ensure_ascii=False), json.dumps(next_steps, ensure_ascii=False),
+                     json.dumps(open_issues, ensure_ascii=False), '[]', '[]', '{}', last_agent, ts, updated_at,
+                     record_id, remote_hash, ts),
+                )
+                self._advance_counter(conn, 'next_task_num', tid)
+        except BaseException:
+            for folder in reversed(created):
+                with contextlib.suppress(OSError):
+                    folder.rmdir()
+            raise
         return tid
 
     def _update_task_from_remote(self, tid, fields, project_id, record_id, remote_hash, conflicts, deadline):
         self._check_deadline(deadline)
-        title = (fields['标题'] or '').strip() or tid
+        title = fields['标题']
         goal = fields['目标']
-        status = TASK_STATUS_REVERSE.get(fields['状态'][0], 'in_progress') if fields['状态'] else 'in_progress'
+        status = TASK_STATUS_REVERSE[fields['状态'][0]]
         completed = [item for item in (fields['进度摘要'] or '').split('\n') if item.strip()]
         next_steps = [item for item in (fields['下一动作'] or '').split('\n') if item.strip()]
         open_issues = [item for item in (fields['等待原因'] or '').split('\n') if item.strip()]
-        last_agent = fields['执行者'] or 'agent'
+        last_agent = fields['执行者']
         updated_at = fields['更新时间'] or now()
         ts = now()
         with self.w.db().connect(write=True) as conn:
@@ -945,13 +962,18 @@ class FeishuSync:
                     report['completed']['projects'] = False
                     break
                 try:
-                    kind = self._apply_remote_project(row, report['conflicts'], deadline)
+                    with self.w.lock('workspace'):
+                        kind = self._apply_remote_project(row, report['conflicts'], deadline)
                     if kind == 'created':
                         report['created_projects'] += 1
                     elif kind == 'updated':
                         report['updated_projects'] += 1
-                except Error as exc:
-                    report['errors'].append(exc.message)
+                except _TimedOut:
+                    report['timed_out'] = True
+                    report['completed']['projects'] = False
+                    break
+                except (Error, OSError, ValueError) as exc:
+                    report['errors'].append(str(exc))
                     report['completed']['projects'] = False
                     report['rejected'].append({'entity': 'project', 'id': _text(row.get('项目ID'))})
             if report['timed_out'] or next_offset is None:
@@ -982,13 +1004,18 @@ class FeishuSync:
                     report['completed']['tasks'] = False
                     break
                 try:
-                    kind = self._apply_remote_task(row, record_map, report['conflicts'], deadline)
+                    with self.w.lock('workspace'):
+                        kind = self._apply_remote_task(row, record_map, report['conflicts'], deadline)
                     if kind == 'created':
                         report['created_tasks'] += 1
                     elif kind == 'updated':
                         report['updated_tasks'] += 1
-                except Error as exc:
-                    report['errors'].append(exc.message)
+                except _TimedOut:
+                    report['timed_out'] = True
+                    report['completed']['tasks'] = False
+                    break
+                except (Error, OSError, ValueError) as exc:
+                    report['errors'].append(str(exc))
                     report['completed']['tasks'] = False
                     report['rejected'].append({'entity': 'task', 'id': _text(row.get('任务ID'))})
             if report['timed_out'] or next_offset is None:

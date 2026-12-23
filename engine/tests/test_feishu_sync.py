@@ -1164,3 +1164,56 @@ def test_pull_rejects_alias_equal_to_own_name(tmp_path):
     assert report['created_projects'] == 0
     assert sync._get_project('PRJ-0001') is None
     assert any('differ' in err.lower() for err in report['errors'])
+
+
+def test_pull_guards_remote_ids_and_normalizes_rich_text_status_and_time(tmp_path):
+    import datetime as dt
+
+    w = Workspace(tmp_path)
+    w.init()
+    fake = FakeLark()
+    _seed_remote_project(fake, status='暂停', goal={'text': '项目目标'})
+    _seed_remote_project(fake, 'invalid', pid='PRJ-1/../../x')
+    remote = {'任务ID': [{'text': 'JOB-0001'}], '所属项目ID': [{'id': 'rec-proj'}],
+              '标题': [{'text': '设计/'}, {'label': '校验'}], '目标': {'label': '目标'},
+              '状态': [{'label': '等待'}], '更新时间': '昨天', '执行者': 'agent'}
+    fake.seed('jobs', 'task', remote)
+    fake.seed('jobs', 'invalid-task', {**remote, '任务ID': 'JOB-1/../../x'})
+    sync = make_sync(w, fake)
+    report = sync.pull()
+    assert {item['id'] for item in report['rejected']} == {'JOB-1/../../x', 'PRJ-1/../../x'}
+    project, task = sync._get_project('PRJ-0001'), sync._get_task('JOB-0001')
+    assert project['goal'] == '项目目标'
+    assert task['title'] == '设计/校验' and task['goal'] == '目标'
+    assert task['directory_name'] == 'JOB-0001_设计_校验'
+    assert w.path(project['path'] + '/工作/' + task['directory_name'] + '/工作稿').is_dir()
+    assert dt.datetime.fromisoformat(task['updated_at']).tzinfo
+    fake.tables['jobs']['task']['目标'] = {'text': '再次更新'}
+    assert sync.pull()['updated_tasks'] == 1
+    assert sync._get_task('JOB-0001')['updated_at'] == task['updated_at']
+    fake.tables['projects']['rec-proj']['状态'] = ['未识别']
+    fake.tables['jobs']['task']['状态'] = ['未知']
+    report = sync.pull()
+    assert {'JOB-0001', 'PRJ-0001'} <= {item['id'] for item in report['rejected']}
+    assert sync._get_project('PRJ-0001')['status'] == 'paused'
+    assert sync._get_task('JOB-0001')['status'] == 'blocked'
+
+
+def test_pull_rejects_alias_in_task_tree_and_cleans_up(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    fake = FakeLark()
+    _seed_remote_project(fake)
+    sync = make_sync(w, fake)
+    sync.pull()
+    base = w.path(sync._get_project('PRJ-0001')['path'])
+    (base / '成果').rmdir()
+    try:
+        (base / '成果').symlink_to(base / '资料', target_is_directory=True)
+    except OSError:
+        pytest.skip('directory symlinks unavailable')
+    fake.seed('jobs', 'task', {'任务ID': 'JOB-0001', '所属项目ID': [{'id': 'rec-proj'}],
+                               '标题': '任务', '状态': ['进行中']})
+    assert sync.pull()['rejected'] == [{'entity': 'task', 'id': 'JOB-0001'}]
+    assert not any((base / '资料').iterdir()) and not any((base / '工作').iterdir())
+    assert sync._get_task('JOB-0001') is None

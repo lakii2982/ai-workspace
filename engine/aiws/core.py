@@ -6,13 +6,14 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import unicodedata
 from pathlib import Path
 
 from .platform_runtime import (
     file_lock,
     invalid_windows_component,
-    read_shared_bytes,
+    open_shared_read,
     read_utf8,
     replace_file,
     resolve_path,
@@ -20,6 +21,8 @@ from .platform_runtime import (
 )
 
 SCHEMA_VERSION = 2
+_PID = re.compile(r'PRJ-[0-9]+\Z')
+_JID = re.compile(r'JOB-[0-9]+\Z')
 WORKSPACE_DIRS = (
     '项目',
     '公共资料',
@@ -52,7 +55,8 @@ def sha256_bytes(data: bytes) -> str:
 
 def digest(path: str | Path) -> str:
     """Return the lowercase hex SHA-256 digest of a file using shared reads."""
-    return sha256_bytes(read_shared_bytes(path))
+    with open_shared_read(path) as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def normalize_project_name(name: str) -> str:
@@ -83,8 +87,9 @@ def name_key(name: str) -> str:
     return unicodedata.normalize('NFC', name.strip()).casefold()
 
 
-def atomic(path: str | Path, data: bytes, *, sync: bool = False) -> None:
-    """Atomically write bytes to path via mkstemp + replace_file."""
+def atomic(path: str | Path, data: bytes | Path, *, sync: bool = False,
+           expected_hash: str | None = None) -> None:
+    """Atomically write bytes or stream a file, checking its version before replacement."""
     import tempfile
 
     target = Path(path)
@@ -92,7 +97,16 @@ def atomic(path: str | Path, data: bytes, *, sync: bool = False) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix='.aiws-', dir=target.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            stream.write(data)
+            if isinstance(data, Path):
+                sha = hashlib.sha256()
+                with open_shared_read(data) as source:
+                    while chunk := source.read(1024 * 1024):
+                        stream.write(chunk)
+                        sha.update(chunk)
+                if expected_hash is not None and sha.hexdigest() != expected_hash:
+                    raise Error('CONFLICT', 'Source changed while copying')
+            else:
+                stream.write(data)
             if sync:
                 stream.flush()
                 os.fsync(stream.fileno())

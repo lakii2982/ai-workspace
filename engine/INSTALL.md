@@ -21,7 +21,23 @@
 - **Claude Desktop / WorkBuddy**：无宿主机文件系统访问权限，安装器自动为 MCP 入口附加 `--with-fs`，额外提供 `workspace_write_file` 与 `workspace_file_op`。
 - 路径守卫仅允许将配置文件写入用户目录、系统临时目录、当前工作空间或默认布局的安装根目录内，拒绝将配置写入符号链接或 junction。
 
-- **多智能体常驻共享（如 OpenClaw）**：避免每个会话拉起独立 stdio 进程，可通过 `./aiws_core/aiws --mcp --transport streamable-http --host 127.0.0.1 --port <port>` 启动单个常驻无状态 HTTP MCP 服务，在客户端配置 `streamable-http` URL（`http://127.0.0.1:<port>/mcp`）。通过 `./aiws_core/aiws upgrade` 升级后重启常驻进程即可无缝切换到最新 `stable` 版本。
+## OpenClaw 多 Agent 接入
+
+多个 Agent 共用同一工作区和权限时，可启动一个常驻进程，在各客户端配置 Streamable HTTP 地址 `http://127.0.0.1:18761/mcp`。升级后重启常驻进程。不同工作区或权限边界请分开运行，分配不同端口和令牌。
+
+```sh
+./aiws_core/aiws --mcp --transport streamable-http --host 127.0.0.1 --port 18761
+```
+
+默认回环地址无需令牌。监听非回环地址（包括 `0.0.0.0` 和 `::`）时，启动前必须设置 `AIWS_MCP_AUTH_TOKEN`，也支持 `--auth-token`。优先通过宿主注入环境变量，避免令牌出现在命令行。设置后所有请求都须携带 `Authorization: Bearer <token>`。跨机器访问请限制访问来源并通过 HTTPS 反向代理或安全隧道连接，服务本身仅提供 HTTP。持有同一令牌的客户端共享该服务的全部工具权限。
+
+如果保留 stdio，建议按以下顺序控制进程数量。
+
+1. 在支持该选项的 OpenClaw 版本中，将 `mcp.sessionIdleTtlMs` 设为 `1800000`（30 分钟），合并到已有配置并保留其他字段。在 [#75 的 OpenClaw 2026.10.10 环境](https://github.com/lakii2982/ai-workspace/issues/75) 中，未设置或设为 `0` 时不会按闲置时间回收。只给需要的 Agent 注册专用工作区，避免在全局 `mcp.servers` 中重复加载多套 stdio 服务。
+2. 核对各工作区启动路径与版本。旧版 58 工具实现会额外调用子进程，当前默认 8 个领域工具在进程内执行。先备份，再逐个升级旧工作区，验证连接后移除重复注册。
+3. 仅在宿主能自动重连且仍有遗留进程时，可给 AIWS 的 stdio 子进程设置 `AIWS_MCP_IDLE_EXIT_SECONDS=2100`（35 分钟，晚于上述宿主回收时间）。默认未设置或 `0` 时关闭。收到新请求或工具运行结束后重新计时，运行中的工具不会因闲置超时被中断。该设置不影响 HTTP 服务。
+
+验证时可用临时会话调用 `tools/list`，等过回收时间后检查相关进程是否退出，再发起请求确认能重连。
 
 ## 启用 Claude Code 插件（可选）
 
