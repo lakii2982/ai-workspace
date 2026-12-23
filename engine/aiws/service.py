@@ -45,7 +45,8 @@ def _maybe_push_feishu(workspace: Workspace, entity: str, identity: str) -> str 
 class Service:
     """Stateless per-request service dispatcher for AIWS v2."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, legacy_output=False):
+        self.legacy_output = legacy_output
         self.w = Workspace(root)
 
     def call(self, operation: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -86,6 +87,7 @@ class Service:
             from .tasks import Tasks
 
             return Tasks(w).workspace_context(
+                legacy_output=self.legacy_output,
                 project=params.get('project'),
                 task_id=params.get('task_id'),
                 session_id=params.get('session_id'),
@@ -286,6 +288,7 @@ class Service:
             return memories.list(
                 project_id=project_id,
                 scope=scope,
+                include_archived=_opt_bool(params, 'include_archived', False),
                 kind=kind,
                 query=_opt_str(params, 'query', ''),
                 limit=_opt_int(params, 'limit', 50),
@@ -293,21 +296,27 @@ class Service:
             )
         if action == 'read':
             _require(params, 'name')
-            return memories.read(params['name'], project_id=project_id, scope=scope)
+            return memories.read(params['name'], project_id=project_id, scope=scope, kind=kind,
+                                 include_archived=_opt_bool(params, 'include_archived', False))
         if action == 'save':
             _require(params, 'name', 'content')
             return memories.save(
                 params['name'],
                 params['content'],
-                kind='fact' if kind is None else kind,
-                summary=_opt_str(params, 'summary', ''),
-                source=_opt_str(params, 'source', ''),
+                kind=kind,
+                summary=params.get('summary'),
+                source=params.get('source'),
+                pinned=params.get('pinned'),
+                status=params.get('status'),
+                supersedes=params.get('supersedes'),
+                expected_hash=params.get('expected_hash'),
                 project_id=project_id,
                 scope=scope,
             )
         if action == 'delete':
             _require(params, 'name')
-            return memories.delete(params['name'], project_id=project_id, scope=scope)
+            return memories.delete(params['name'], project_id=project_id, scope=scope, kind=kind,
+                                   expected_hash=params.get('expected_hash'))
         raise Error('INVALID_ARGUMENT', 'manage_memory action must be list, read, save, or delete')
 
     @staticmethod

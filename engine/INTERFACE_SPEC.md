@@ -5,8 +5,8 @@
 ### MCP 回包与兼容模式
 
 - stdio 和 Streamable HTTP 默认在唯一的 `content[0].text` 中返回紧凑 JSON，沿用上述成功与错误结构，不再重复发送 `structuredContent` 或声明 `outputSchema`。兼容两种版本的客户端可先取 `structuredContent`，缺失时解析首个文本块的 JSON。
-- 默认 MCP 项目、任务对象省略内部 `name_key` 和空的 `feishu_record_id`、`feishu_synced_hash`、`feishu_synced_at`，保留已有同步值、告警和自定义 `metadata`。`directories` 仅保留 `abs` 下的绝对路径。`memory_index` 仅保留工作区相对路径 `path`，可与 `workspace` 拼接得到绝对路径。
-- 依赖旧字段或结构化输出的客户端可在启动 MCP 服务时设置 `AIWS_MCP_LEGACY_OUTPUT=1` 恢复原有字段和双份输出。CLI 与 Service 保留原有字段。
+- 默认 MCP 项目、任务对象省略内部 `name_key` 和空的 `feishu_record_id`、`feishu_synced_hash`、`feishu_synced_at`，保留已有同步值、告警和自定义 `metadata`。`directories` 仅保留 `abs` 下的绝对路径。
+- 依赖旧字段或结构化输出的客户端可在启动 MCP 服务时设置 `AIWS_MCP_LEGACY_OUTPUT=1` 恢复原有字段和双份输出，包括按更新时间列出最多 50 条项目记忆的旧版 `memory_index`。CLI 与 Service 默认使用 L0 简报，其余项目、任务和目录字段保持原样。
 
 ### MCP 启动参数
 - 默认：`aiws --mcp`（等价 `stdio` 传输，8 个核心领域工具；附加 `--with-fs` 启用 2 个沙箱文件工具）。
@@ -19,7 +19,9 @@
 - `task_id` 显式命中（或 `session_id` 已绑定任务，或明确 `project` + `query` 唯一命中活跃任务）：返回 `status="opened"`，包含 `project`、`task`、`changed_since_checkpoint`（自上次检查点后的文件增删改）、`directories`（含绝对路径 `directories.abs`）、`files`（磁盘实时扫描的 `drafts`/`process`/`deliverables`）、`publications`、`memory_index` 与 `templates`。
 - 明确 `project` 但未定位唯一任务：返回 `status="project_overview"`，列出活跃任务、记忆索引、模板和最近发布；**不会**在无 `query` 时盲目把新意图挂到唯一存量任务上。
 - 未定位项目或存在歧义：返回 `status="candidates"` 与可读候选（零写入）。
-- `memory_index` 每份笔记仅读取前 1 KiB 生成预览。超长 frontmatter 或靠后的摘要可能不完整，需用 `manage_memory` 的 `read` 读取全文，`list` 的正文查询仍覆盖整份笔记。
+- 默认 `memory_index` 为 L0 简报。所有状态都展示最多 3 条全局记忆，已定位项目时再展示最多 5 条项目记忆。各范围内按置顶优先、`decision > preference > fact`、`updated` 降序排列。模板和归档记忆不参与排名及计数。
+- 各项含 `id`（原 `path` 对应的工作区相对路径）、`scope`、`kind`、`summary`、`pinned`。`memory_counts[scope][kind]` 是可用总数，`memory_omitted_count` 是未展示条数。三字段合计按紧凑 UTF-8 JSON 限制在 1500 字节内，摘要可缩短，无法容纳的完整 ID 计入未展示条数。预览通常读取前 1 KiB，必要时继续读取未结束的文件头。
+- 有遗漏或准备决策时，用 `manage_memory(action='list', query=...)` 在相应范围检索全文，再将 `id` 作为 `name` 传给 `read`。项目记忆同时传 `project_id`，全局记忆传 `scope='workspace'`。
 
 ### `manage_project(action, project_id?, name?, aliases?, goal?, status?, status_note?, owner?, query='', limit=20, offset=0)`
 - `action`: `create` | `update` | `get` | `list`
@@ -31,10 +33,13 @@
 - `status` 支持 `new` | `in_progress` | `review` | `blocked` | `completed` | `cancelled`（`list` 另支持 `active` 与 `all`）。
 - `update` 采用字段级增量合并，自动刷新文件快照基线，不强制 revision CAS 或阻塞 `completed` 的硬门禁。`metadata` 为自由 JSON 扩展对象（可用于上层客户端保留编排图等扩展数据）。`get`/`update` 同时传 `project_id` 时会校验任务归属，拒绝跨项目操作。
 
-### `manage_memory(action, project_id?, name?, content?, kind?, summary?, source?, scope?, query='', limit=50, offset=0)`
-- `action`: `list` | `read` | `save` | `delete`
-- `kind`: `fact` | `decision` | `preference` | `template`；`scope`: `project`（`项目/.../记忆/<name>.md`）或 `workspace`（`模板/<name>.md`；当 `project_id` 为空且 `kind='template'` 时自动归入 `workspace`）。
-- 解析器容忍人类直接用编辑器修改或省略 frontmatter，不报异常。
+### `manage_memory(action, project_id?, name?, content?, kind?, summary?, source?, scope?, query='', limit=50, offset=0, pinned?, status?, supersedes?, expected_hash?, include_archived=false)`
+- `action` 仍为 `list`、`read`、`save` 或 `delete`。新建默认 `kind='fact'`、`status='active'`、`pinned=false`。另支持 `decision`、`preference`、`template`。默认范围为 `project`（`项目/.../记忆/`）。无项目且指定模板时使用 `workspace`。
+- 全局记忆写入顶层 `记忆/`，全局模板写入 `模板/`。只有标明 `kind: template` 的活跃模板才会被推荐。旧版 `模板/` 中其余 Markdown 只读聚合，默认上下文返回 `migration_hint`。无需迁移，编辑或归档旧记忆会在 `记忆/` 写入新版，保留旧文件。相同子路径以新版为准，仍可用旧 ID 查原件。模板与记忆同名时用完整 ID 区分。
+- 新建推荐 1–64 位小写字母、数字、汉字、下划线和连字符组成的 slug，首字符为字母、数字或汉字。读取、更新和删除可用原 slug 或列表给出的 `id`（含扩展名，以 `/` 分隔）。递归扫描 Markdown，包括大写、空格与子目录。忽略隐藏项、`~$*`、`MEMORY.md`、`TIMELINE-archive.md` 和符号链接或联接点。
+- 文件头允许省略，写入使用 JSON 字符串、布尔值及字符串数组，保留自定义字段原文。未指定的已有元数据沿用旧值。旧摘要与正文首行推导结果相同时随正文更新，`updated` 自动刷新。`supersedes` 仅保存字符串数组，不改变检索可见性。
+- `save` 和 `delete` 可传 `read` 返回的 `sha256` 作为 `expected_hash`。不一致时返回 `CONFLICT`，消息中 `current_hash` 给出当前 SHA-256 或 `missing`。覆盖前将原文件原子保存到同级 `.history/`，返回 `history_path`。元数据备份包含全局及项目记忆和模板，历史版本仅随完整备份保存。
+- `delete` 返回 `deleted=true` 和 `status='archived'`，默认列表及读取隐藏归档项。可用 `include_archived=true` 找回，再以原正文、最新哈希和 `status='active'` 保存恢复。工具标注 `destructiveHint=true`。
 
 ### `publish_deliverable(action, project_id, task_id?, source?, name?, note='', sent_to='', pub_id?, limit=20, offset=0)`
 - `action`: `publish` | `record_sent` | `list`

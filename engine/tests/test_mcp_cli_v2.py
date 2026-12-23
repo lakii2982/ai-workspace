@@ -77,7 +77,13 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
         async with stdio_client(_mcp_params(workspace, with_fs=False)) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
-                tools = {tool.name for tool in (await session.list_tools()).tools}
+                catalog = {tool.name: tool for tool in (await session.list_tools()).tools}
+                memory = catalog['manage_memory']
+                assert memory.annotations.destructiveHint is True
+                assert memory.inputSchema['required'] == ['action']
+                assert {'status', 'pinned', 'expected_hash', 'supersedes', 'include_archived'} <= set(
+                    memory.inputSchema['properties'])
+                tools = set(catalog)
                 assert tools == EXPECTED_AGENT_TOOLS
                 assert tools.isdisjoint(CONFLICTING_GENERIC_NAMES)
 
@@ -142,15 +148,31 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
                 mem = _payload(await session.call_tool(
                     'manage_memory',
                     {'action': 'save', 'project_id': pid, 'name': 'client-pref', 'kind': 'preference',
-                     'content': '金额保留两位小数'},
+                     'content': '金额保留两位小数', 'pinned': True, 'supersedes': ['previous']},
                 ))
                 assert mem['ok'] is True
                 context = _payload(await session.call_tool('workspace_context', {'task_id': tid}))['result']
                 assert set(context['directories']) == {'abs'}
                 assert context['directories']['abs']['drafts_dir'] == str(drafts_dir)
                 note, = context['memory_index']
-                assert 'abs_path' not in note and note['path'] == mem['result']['path']
+                assert 'abs_path' not in note and note['id'] == mem['result']['path']
+                assert note['pinned'] and mem['result']['supersedes'] == ['previous']
                 assert 'feishu_synced_at' not in context['task']
+                request = {'project_id': pid, 'name': note['id']}
+                conflict = _payload(await session.call_tool('manage_memory', {
+                    **request, 'action': 'save', 'content': 'stale', 'expected_hash': '0' * 64}))
+                assert conflict['error']['code'] == 'CONFLICT'
+                assert mem['result']['sha256'] in conflict['error']['message']
+                archived = _payload(await session.call_tool('manage_memory', {
+                    **request, 'action': 'delete', 'expected_hash': mem['result']['sha256']}))
+                assert archived['result']['status'] == 'archived'
+                previous = _payload(await session.call_tool('manage_memory', {
+                    **request, 'action': 'read', 'include_archived': True}))
+                assert previous['result']['content'] == '金额保留两位小数'
+                restored = _payload(await session.call_tool('manage_memory', {
+                    **request, 'action': 'save', 'content': '金额保留两位小数', 'status': 'active',
+                    'expected_hash': previous['result']['sha256']}))
+                assert restored['result']['status'] == 'active'
                 error = _payload(await session.call_tool('manage_task', {'action': 'get', 'task_id': 'missing'}))
                 assert error['ok'] is False and error['error']['code'] == 'NOT_FOUND'
                 tpl = _payload(await session.call_tool(
@@ -182,7 +204,13 @@ def test_mcp_legacy_output_matches_cli_context(tmp_path, monkeypatch):
     args = {'task_id': task['task_id']}
     cli = _run_cli(workspace, 'call', 'workspace_context', '--params', json.dumps(args))
     assert 'name_key' in cli['result']['project'] and 'feishu_record_id' in cli['result']['task']
-    assert 'drafts_dir' in cli['result']['directories'] and 'abs_path' in cli['result']['memory_index'][0]
+    assert 'drafts_dir' in cli['result']['directories']
+    assert cli['result']['memory_index'][0]['scope'] == 'project'
+    from aiws.memories import Memories
+    cli['result']['memory_index'] = Memories(svc.w).list_index(pid)
+    assert 'abs_path' in cli['result']['memory_index'][0]
+    cli['result'].pop('memory_counts')
+    cli['result'].pop('memory_omitted_count')
     monkeypatch.setenv('AIWS_MCP_LEGACY_OUTPUT', '1')
 
     async def exercise():

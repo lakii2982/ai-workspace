@@ -1,5 +1,6 @@
 """v2 memories: slug rules, storage locations, tolerant parsing, listing and templates."""
 import io
+import json
 import os
 import subprocess
 
@@ -7,6 +8,7 @@ import pytest
 
 import aiws.memories as memories
 from aiws.core import Error, Workspace
+from aiws.tasks import Tasks
 from aiws.memories import KINDS, Memories, parse_note
 
 
@@ -65,7 +67,7 @@ def test_save_read_roundtrip_in_project_folder(env):
     assert saved['abs_path'] == str(w.root / saved['path'])
     assert len(saved['sha256']) == 64
     on_disk = (w.root / saved['path']).read_text(encoding='utf-8')
-    assert on_disk.startswith('---\nkind: decision\nsummary: 含税口径\n')
+    assert on_disk.startswith('---\nkind: "decision"\n')
     read = m.read('报价规则', project_id='P-0001')
     assert read['kind'] == 'decision'
     assert read['summary'] == '含税口径'
@@ -84,8 +86,11 @@ def test_save_overwrites_and_leaves_no_temp_files(env):
     m.save('note', 'first', project_id='P-0001')
     m.save('note', 'second', project_id='P-0001')
     assert m.read('note', project_id='P-0001')['content'] == 'second'
+    assert m.context('P-0001')['memory_index'][0]['summary'] == 'second'
     folder = w.root / '项目/P-0001 客户A/记忆'
-    assert [p.name for p in folder.iterdir()] == ['note.md']
+    assert {p.name for p in folder.iterdir()} == {'.history', 'note.md'}
+    previous, = (folder / '.history').iterdir()
+    assert previous.read_text(encoding='utf-8').endswith('first\n')
 
 
 def test_save_infers_summary_from_first_heading(env):
@@ -136,24 +141,28 @@ def test_project_scope_requires_project_unless_template(env):
     assert m.list(kind='template')['total'] == 1
 
 
-def test_workspace_scope_uses_template_folder(env):
+def test_workspace_scope_uses_memory_folder(env):
     w, m = env
     saved = m.save('team-rule', '全员规则', scope='workspace')
-    assert saved['path'] == '模板/team-rule.md'
+    assert saved['path'] == '记忆/team-rule.md'
     assert m.read('team-rule', scope='workspace')['kind'] == 'fact'
     assert [i['name'] for i in m.list(scope='workspace')['items']] == ['team-rule']
     # project_id is ignored in workspace scope
-    assert m.read('team-rule', scope='workspace', project_id='P-0001')['path'] == '模板/team-rule.md'
-    assert m.delete('team-rule', scope='workspace') == {'deleted': True, 'name': 'team-rule', 'path': '模板/team-rule.md'}
-    assert not (w.root / '模板/team-rule.md').exists()
+    assert m.read('team-rule', scope='workspace', project_id='P-0001')['path'] == '记忆/team-rule.md'
+    deleted = m.delete('team-rule', scope='workspace')
+    assert deleted['deleted'] and deleted['status'] == 'archived'
+    assert m.list(scope='workspace')['total'] == 0
+    assert (w.root / deleted['history_path']).read_bytes().endswith('全员规则\n'.encode())
 
 
 def test_delete_and_missing(env):
     w, m = env
     m.save('gone', 'x', project_id='P-0001')
     result = m.delete('gone', project_id='P-0001')
-    assert result == {'deleted': True, 'name': 'gone', 'path': '项目/P-0001 客户A/记忆/gone.md'}
-    assert not (w.root / result['path']).exists()
+    assert result['deleted'] and result['name'] == 'gone' and result['status'] == 'archived'
+    assert result['path'] == '项目/P-0001 客户A/记忆/gone.md'
+    assert (w.root / result['history_path']).is_file()
+    assert m.read('gone', project_id='P-0001', include_archived=True)['content'] == 'x'
     with pytest.raises(Error) as exc:
         m.delete('gone', project_id='P-0001')
     assert code_of(exc) == 'NOT_FOUND'
@@ -322,12 +331,12 @@ def test_list_skips_v1_archive_index_and_hidden_files(env):
     put(w, f'{FOLDER}/.hidden.md', 'x')
     put(w, f'{FOLDER}/~$lock.md', 'x')
     put(w, f'{FOLDER}/notes.txt', 'not markdown')
-    put(w, f'{FOLDER}/Has Space.md', 'cannot be addressed by slug')
+    put(w, f'{FOLDER}/Has Space.md', 'addressable by id')
     (w.root / f'{FOLDER}/条目').mkdir()
     put(w, f'{FOLDER}/real.md', '# 真正的记忆')
     result = m.list('P-0001')
-    assert [i['name'] for i in result['items']] == ['real']
-    assert result['total'] == 1
+    assert {i['name'] for i in result['items']} == {'real', 'Has Space'}
+    assert result['total'] == 2
 
 
 def test_list_empty_when_folder_missing(env):
@@ -342,7 +351,10 @@ def test_list_item_shape_and_filters(env):
     m.save('c-pref', 'Prefers email', kind='preference', project_id='P-0001')
     result = m.list('P-0001')
     assert result['total'] == 3
-    assert set(result['items'][0]) == {'name', 'kind', 'summary', 'updated', 'source', 'path', 'abs_path'}
+    assert set(result['items'][0]) == {
+        'name', 'kind', 'summary', 'updated', 'source', 'path', 'abs_path',
+        'id', 'scope', 'pinned', 'status', 'supersedes',
+    }
     assert [i['name'] for i in m.list('P-0001', kind='decision')['items']] == ['b-decision']
     assert [i['name'] for i in m.list('P-0001', query='供应商')['items']] == ['b-decision']
     assert [i['name'] for i in m.list('P-0001', query='EMAIL')['items']] == ['c-pref']
@@ -391,6 +403,9 @@ def test_context_index_reads_only_prefix_but_queries_search_full_body(env, monke
     data = (w.root / saved['path']).read_bytes()
 
     class Preview(io.BytesIO):
+        def readline(self, *args):
+            pytest.fail('read past generated L0 fields')
+
         def read(self, size=-1):
             assert size == 1024
             return super().read(size)
@@ -401,6 +416,7 @@ def test_context_index_reads_only_prefix_but_queries_search_full_body(env, monke
         patch.setattr(memories, 'sha256_bytes', lambda raw: pytest.fail('hash'))
         item, = m.list_index('P-0001')
         assert item['kind'] == 'decision' and item['summary'] == '摘要'
+        assert m.context('P-0001')['memory_index'][0]['summary'] == '摘要'
     assert m.list('P-0001', query='末尾关键词')['total'] == 1
     assert m.read('long', project_id='P-0001')['sha256'] == saved['sha256']
 
@@ -424,6 +440,8 @@ def test_match_templates(env):
     assert [t['name'] for t in m.match_templates('客户报价')][:1] == ['报价单模板']
     assert m.match_templates('weekly')[0]['name'] == 'weekly-report'
     assert m.match_templates('WEEKLY REPORT')[0]['name'] == 'weekly-report'
+    assert not m.match_templates('合同')
+    put(w, '模板/手写模板.md', '---\nkind: template\n---\n# 合同审阅清单\n逐条核对')
     assert m.match_templates('合同')[0]['name'] == '手写模板'
     first = m.match_templates('报价')[0]
     assert set(first) == {'name', 'summary', 'path', 'abs_path'}
@@ -450,3 +468,168 @@ def test_match_templates_without_folder_is_empty(tmp_path):
     w = Workspace(tmp_path / 'fresh')
     w.init()
     assert Memories(w).match_templates('anything') == []
+
+
+def test_workspace_dual_read_single_write_and_shadowing(env):
+    w, m = env
+    (w.root / '记忆').rmdir()  # existing v2 workspace
+    old = put(w, '模板/policy.md', '---\nkind: decision\nowner: Ada\n---\n旧口径')
+    raw = old.read_bytes()
+    m.save('tpl', '旧口径', kind='template')
+    assert [item['name'] for item in m.match_templates('旧口径')] == ['tpl']
+    assert {n['id'] for n in m.list(scope='workspace')['items']} == {'模板/policy.md', '模板/tpl.md'}
+    old_note = m.read('policy', scope='workspace')
+    assert old_note['id'] == '模板/policy.md'
+    context = Tasks(w).workspace_context()
+    assert context['migration_hint'] and context['memory_index'][0]['id'] == old_note['id']
+    assert not (w.root / '记忆').exists() and old.read_bytes() == raw
+    with pytest.raises(Error, match='read-only'):
+        m.save('policy', 'conflicting template', kind='template')
+    new = m.save('policy', '新口径', scope='workspace', kind='decision', expected_hash=old_note['sha256'])
+    assert new['path'] == '记忆/policy.md'
+    assert b'owner: Ada' in (w.root / new['path']).read_bytes()
+    assert m.read('policy', scope='workspace')['content'] == '新口径'
+    assert m.list(scope='workspace', kind='decision')['total'] == 1
+    m.delete('policy', scope='workspace')
+    assert not m.list(scope='workspace', kind='decision')['items']
+    assert old.read_bytes() == raw
+    assert not m.context()['memory_index']
+    assert m.read(old_note['id'], scope='workspace')['content'] == '旧口径'
+
+
+def test_same_slug_template_and_memory_are_independent(env):
+    _, m = env
+    template = m.save('shared', 'original', kind='template')
+    current = m.save('shared', 'new', scope='workspace')
+    assert current['kind'] == 'fact' and current['path'] == '记忆/shared.md'
+    assert m.read('shared', kind='template') == template
+    assert m.read(template['id'], scope='workspace')['content'] == 'original'
+    assert 'migration_hint' not in m.context()
+
+
+def test_recursive_manual_ids_are_scoped_and_round_trip(env):
+    w, m = env
+    path = f'{FOLDER}/My Notes/README Draft.MD'
+    put(w, path, '# original')
+    for ignored in ('.history/old.md', 'My Notes/.hidden/file.md', '~$busy/file.md', 'My Notes/MEMORY.md'):
+        put(w, f'{FOLDER}/{ignored}', 'ignore')
+    item, = m.list('P-0001')['items']
+    assert item['id'] == path
+    assert m.read(item['id'], project_id='P-0001')['content'] == '# original'
+    saved = m.save(item['id'], 'edit', project_id='P-0001')
+    assert saved['id'] == path
+    assert m.read(saved['id'], project_id='P-0001')['content'] == 'edit'
+    for unsafe in (path, '/absolute.md', f'{FOLDER}/../other.md', f'{FOLDER}/.history/old.md',
+                   f'{FOLDER}/my\\file.md', f'{FOLDER}/MEMORY.md', f'{FOLDER}//file.md'):
+        pid = 'P-0002' if unsafe == path else 'P-0001'
+        with pytest.raises(Error):
+            m.read(unsafe, project_id=pid)
+        with pytest.raises(Error):
+            m.save(unsafe, 'bad', project_id=pid)
+        with pytest.raises(Error):
+            m.delete(unsafe, project_id=pid)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='symlink creation needs privileges on Windows')
+def test_nested_alias_and_history_alias_are_never_followed(env):
+    w, m = env
+    other = put(w, '记忆/other.md', 'private')
+    saved = m.save('note', 'before', project_id='P-0001')
+    for name in ('link', '.history'):
+        (w.root / FOLDER / name).symlink_to(other.parent, target_is_directory=True)
+    with pytest.raises(Error, match='symbolic'):
+        m.read(f'{FOLDER}/link/other.md', project_id='P-0001')
+    for operation in (lambda: m.save('note', 'after', project_id='P-0001'),
+                      lambda: m.delete('note', project_id='P-0001')):
+        with pytest.raises(Error, match='symbolic'):
+            operation()
+    assert m.read('note', project_id='P-0001') == saved
+    assert m.list('P-0001')['total'] == 1 and list(other.parent.iterdir()) == [other]
+
+
+def test_json_frontmatter_preserves_unknown_lines_and_optional_fields(env):
+    w, m = env
+    custom = '# comment\r\nOwner: "A: B"  # editor\r\n自定义:\r\n  kind: template\r\n  labels: [X, Y]\r\n'
+    path = put(w, '记忆/policy.md', '', binary=('---\r\nkind: decision\r\n' + custom + '---\r\nbefore').encode())
+    special = '  "# 标题: 中文"\\路径\n\t第二行  '
+    refs = ['旧 规则.md', 'a"b\\c']
+    saved = m.save('policy', 'after', scope='workspace', summary=special, source=special,
+                   pinned=True, supersedes=refs)
+    assert saved['summary'] == saved['source'] == special
+    assert saved['supersedes'] == refs and saved['kind'] == 'decision'
+    assert custom.encode() in path.read_bytes()
+    assert ('summary: ' + json.dumps(special, ensure_ascii=False)).encode() in path.read_bytes()
+    assert b'pinned: true' in path.read_bytes() and b'status: "active"' in path.read_bytes()
+    updated = m.save(saved['id'], 'next', scope='workspace')
+    assert updated['pinned'] and updated['supersedes'] == refs and updated['source'] == special
+    assert custom.encode() in path.read_bytes()
+    cleared = m.save('policy', 'end', scope='workspace', pinned=False, supersedes=[])
+    assert not cleared['pinned'] and cleared['supersedes'] == []
+
+
+def test_cas_history_archive_and_restore(env):
+    w, m = env
+    opts = {'scope': 'workspace'}
+    before = m.save('note', 'old', **opts)
+    path = w.root / before['path']
+    old = path.read_bytes()
+    after = m.save('note', 'new', expected_hash=before['sha256'], **opts)
+    assert (w.root / after['history_path']).read_bytes() == old
+    for operation in (lambda: m.save('note', 'stale', expected_hash=before['sha256'], **opts),
+                      lambda: m.delete('note', expected_hash=before['sha256'], **opts)):
+        with pytest.raises(Error, match=after['sha256']) as exc:
+            operation()
+        assert exc.value.code == 'CONFLICT'
+    assert len(list((path.parent / '.history').iterdir())) == 1
+    raw = path.read_bytes()
+    deleted = m.delete('note', expected_hash=after['sha256'], **opts)
+    assert (w.root / deleted['history_path']).read_bytes() == raw
+    assert m.list(**opts)['total'] == 0
+    archived, = m.list(include_archived=True, **opts)['items']
+    assert archived['status'] == 'archived'
+    restored = m.save(archived['id'], 'new', expected_hash=deleted['sha256'], status='active', **opts)
+    assert restored['status'] == 'active' and m.list(**opts)['total'] == 1
+    path.unlink()
+    with pytest.raises(Error, match='missing'):
+        m.save('note', 'gone', expected_hash=restored['sha256'], **opts)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize('opts', [{'pinned': 1}, {'status': 'retired'}, {'supersedes': [42]},
+                                  {'supersedes': 'note'}, {'expected_hash': 123}])
+def test_optional_field_validation(env, opts):
+    _, m = env
+    with pytest.raises(Error) as exc:
+        m.save('note', 'bad', scope='workspace', **opts)
+    assert exc.value.code == 'INVALID_ARGUMENT'
+
+
+def test_l0_priority_counts_and_json_budget(env):
+    w, m = env
+    for folder in ('记忆', FOLDER):
+        for index in range(55):
+            put(w, f'{folder}/fact-{index}.md', '---\nupdated: 2030\n---\n新事实')
+        for name, kind, updated, pinned in (
+            ('star', 'fact', '1995', True), ('early', 'decision', '2000', False),
+            ('late', 'decision', '2001', False), ('pref', 'preference', '2025', False),
+        ):
+            put(w, f'{folder}/{name}.md', f'---\nkind: {kind}\nupdated: {updated}\n'
+                f'pinned: {str(pinned).lower()}\nsummary: ' + '中文"\\' * 100 + '\n---\n正文')
+        put(w, f'{folder}/hidden.md', '---\nsource: ' + 'x' * 1500 + '\nstatus: archived\npinned: true\n---\n正文')
+    m.save('form', 'template', kind='template')
+    m.save('retired', 'old template', kind='template', status='archived')
+    result = Tasks(w).workspace_context(project='P-0001')
+    brief = {key: value for key, value in result.items() if key.startswith('memory_')}
+    assert len(json.dumps(brief, ensure_ascii=False, separators=(',', ':')).encode()) <= 1500
+    rows = result['memory_index']
+    assert all(set(row) == {'scope', 'kind', 'id', 'pinned', 'summary'} for row in rows)
+    assert [row['scope'] for row in rows] == ['workspace'] * 3 + ['project'] * 5
+    assert [row['id'].split('/')[-1] for row in rows[:7]] == [
+        'star.md', 'late.md', 'early.md', 'star.md', 'late.md', 'early.md', 'pref.md']
+    assert all(row['summary'] for row in rows)
+    assert result['memory_counts'] == {scope: {'decision': 2, 'preference': 1, 'fact': 56}
+                                       for scope in ('project', 'workspace')}
+    assert result['memory_omitted_count'] == 110
+    assert [row['name'] for row in result['templates']] == ['form']
+    assert [item['name'] for item in m.match_templates('old template')] == ['form']
+    assert not m.match_templates('retired')

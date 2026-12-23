@@ -171,6 +171,7 @@ class Maintenance:
         def exclude(path: Path) -> bool:
             rel = path.relative_to(self.w.root)
             return (rel.as_posix() in exclusions
+                    or (metadata_only and path.name == '.history')
                     or (not metadata_only
                         and bool({'.venv', '__pycache__', '.pytest_cache'}.intersection(rel.parts))))
 
@@ -180,6 +181,7 @@ class Maintenance:
             return
         yield from _tree(self.w.state, exclude=exclude)
         yield from _tree(self.w.root / '模板', exclude=exclude)
+        yield from _tree(self.w.root / '记忆', exclude=exclude)
 
         def memories(folder: Path):
             if is_path_alias(folder):

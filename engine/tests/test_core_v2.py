@@ -412,6 +412,11 @@ def test_full_and_metadata_backup_restore(workspace, work, tmp_path):
     workspace.path(dirs['drafts_dir'] + '/work.md').write_bytes(b'draft')
     workspace.path(dirs['memory_dir'] + '/note.md').write_bytes(b'memory')
     workspace.path('模板/template.md').write_bytes(b'template')
+    workspace.path('记忆/global.md').write_bytes(b'global')
+    for folder in ('模板', '记忆', dirs['memory_dir']):
+        history = workspace.path(folder + '/.history')
+        history.mkdir()
+        (history / 'old.md').write_bytes(b'previous')
     excluded = workspace.path('.venv')
     excluded.mkdir()
     (excluded / 'skip').write_bytes(b'skipped')
@@ -424,7 +429,9 @@ def test_full_and_metadata_backup_restore(workspace, work, tmp_path):
         assert manifest['metadata_only'] is meta
         assert not any(name.startswith(('.venv', '.workspace/locks', '.workspace/backups')) for name in names)
         assert dirs['memory_dir'] + '/note.md' in names
-        assert '模板/template.md' in names
+        assert '模板/template.md' in names and '记忆/global.md' in names
+        for folder in ('模板', '记忆', dirs['memory_dir']):
+            assert (folder + '/.history/old.md' in names) is not meta
         assert (dirs['drafts_dir'] + '/work.md' in names) is not meta
         reloaded = maintenance.restore(backup['path'], tmp_path / ('restored-meta' if meta else 'restored'))
         restored = Workspace(reloaded['workspace'])
@@ -432,6 +439,7 @@ def test_full_and_metadata_backup_restore(workspace, work, tmp_path):
         assert Projects(restored).get(project['project_id'])['path'] == project['path']
         assert Tasks(restored).get(task['task_id']) == task
         assert restored.path(dirs['memory_dir'] + '/note.md').read_bytes() == b'memory'
+        assert restored.path('记忆/global.md').read_bytes() == b'global'
         assert restored.path(dirs['drafts_dir'] + '/work.md').is_file() is not meta
         expect('CONFLICT', maintenance.restore, backup['path'], reloaded['workspace'])
 

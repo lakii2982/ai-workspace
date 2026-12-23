@@ -32,7 +32,8 @@ def invoke(operation: str, args: dict[str, Any]) -> dict[str, Any]:
     if not workspace:
         return {'ok': False, 'error': {'code': 'ENTRY_UNAVAILABLE', 'message': 'AIWS_WORKSPACE is not set'}}
     try:
-        return {'ok': True, 'result': Service(workspace).call(operation, args)}
+        service = Service(workspace, legacy_output=os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1')
+        return {'ok': True, 'result': service.call(operation, args)}
     except Error as exc:
         return {'ok': False, 'error': {'code': exc.code, 'message': exc.message}}
     except (TypeError, ValueError) as exc:
@@ -58,8 +59,6 @@ def _compact_result(operation: str, result: dict) -> None:
                 row.pop(field, None)
     if 'directories' in result:
         result['directories'] = {'abs': result['directories']['abs']}
-    for note in result.get('memory_index', ()):
-        note.pop('abs_path', None)
 
 
 def build_server(
@@ -194,7 +193,7 @@ def build_server(
             args['status'] = status
         return invoke('manage_task', args)
 
-    @tool(annotations=ToolAnnotations(destructiveHint=False))
+    @tool(annotations=ToolAnnotations(destructiveHint=True))
     def manage_memory(
         action: Literal['list', 'read', 'save', 'delete'],
         project_id: str | None = None,
@@ -207,8 +206,13 @@ def build_server(
         query: str = '',
         limit: int = 50,
         offset: int = 0,
+        pinned: bool | None = None,
+        status: Literal['active', 'archived'] | None = None,
+        supersedes: list[str] | None = None,
+        expected_hash: str | None = None,
+        include_archived: bool = False,
     ) -> dict[str, Any]:
-        """List, read, save, or delete human-editable Markdown project memories and workspace templates."""
+        """List/search (query), read, save or archive memories/templates. Use a slug or listed id as name."""
         return invoke(
             'manage_memory',
             {
@@ -220,6 +224,11 @@ def build_server(
                 'summary': summary,
                 'source': source,
                 'scope': scope,
+                'pinned': pinned,
+                'status': status,
+                'supersedes': supersedes,
+                'expected_hash': expected_hash,
+                'include_archived': include_archived,
                 'query': query,
                 'limit': limit,
                 'offset': offset,

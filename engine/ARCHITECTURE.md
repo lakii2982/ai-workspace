@@ -6,7 +6,7 @@ AI WorkSpace 的核心定位是 **Agent 友好的本地项目文件管理与跨�
 
 - **磁盘目录即文件唯一权威**：项目目录布局为 `项目/PRJ-XXXX_<名称>/{资料,工作,成果,记忆}`；任务目录位于 `工作/JOB-XXXX_<标题>/{工作稿,过程材料}` 与 `成果/JOB-XXXX_<标题>/`。Agent 直接读写任务目录文件，不再维护易撕裂的 `job.artifacts` 镜像清单、事件日志与恢复目录。覆盖或软删前旧文件自动归档至 `.history/`，正式定稿覆盖前归档至 `历史版本/`。
 - **单一本地 SQLite（`.workspace/aiws.sqlite`，WAL 模式）**：统一管理项目注册表（`NFC + casefold` 唯一键）、任务状态与扩展 `metadata`、会话绑定、文件快照与任务基线（`file_snapshots` / `task_file_baselines`）、发布与发送台账（`publications`），以及跨格式文档全文索引（`doc_files` / `doc_chunks` / `doc_fts`）。所有连接在 `finally:` 中显式关闭，兼容 Windows。
-- **人类可自由编辑的统一 Markdown 记忆**：`项目/.../记忆/<slug>.md` 与全局 `模板/<slug>.md` 使用轻量 frontmatter + Markdown 正文，容忍人类直接用文本编辑器改动或省略 frontmatter。
+- **Markdown 记忆**  项目与工作区分别使用 `项目/.../记忆/` 和 `记忆/`。全局模板使用 `模板/`，其中旧版非模板笔记只读兼容。工作区上下文按置顶、类别和更新时间生成简报，全文按需读取。
 
 ## 2. 入口与工具职责分离
 
