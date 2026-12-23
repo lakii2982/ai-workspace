@@ -1,7 +1,9 @@
 import hashlib
 import io
 import json
+import os
 import re
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -217,6 +219,32 @@ def test_disk_snapshots_are_cached_and_task_scoped(workspace, work, monkeypatch)
     assert files.diff_task_baseline(tid, pid) == []
 
 
+def test_update_and_resume_use_the_refresh_snapshot_once(workspace, work, monkeypatch):
+    project, task, dirs = work
+    tasks = Tasks(workspace)
+    drafts = Path(dirs['abs']['drafts_dir'])
+    (drafts / 'nested').mkdir()
+    (drafts / 'nested/z.txt').write_bytes(b'one')
+    (drafts / 'a.txt').write_bytes(b'two')
+    (drafts / '.hidden').write_bytes(b'skip')
+    (drafts / 'nested/历史版本').mkdir()
+    (drafts / 'nested/历史版本/archive').write_bytes(b'old')
+    expected = Files(workspace).list_task_files(project, task)
+    assert [item['name'] for item in expected['drafts']] == ['a.txt', 'z.txt']
+    walks = []
+    original = Files._walk_files
+
+    def tracked(self, relative, **kwargs):
+        walks.append(relative)
+        return original(self, relative, **kwargs)
+
+    monkeypatch.setattr(Files, '_walk_files', tracked)
+    assert tasks.update(task['task_id'])['files'] == expected
+    opened = tasks.workspace_context(task_id=task['task_id'])
+    assert opened['files'] == expected and opened['changed_since_checkpoint'] == []
+    assert walks == [project['path'] + '/' + area for area in ('资料', '工作', '成果')] * 2
+
+
 def test_publish_archives_and_records_sent(workspace, work):
     project, task, dirs = work
     pid, tid = project['project_id'], task['task_id']
@@ -295,6 +323,17 @@ def test_sandbox_write_move_archive_and_delete(workspace, work):
         expect('INVALID_SCOPE', files.delete_file, pid, relative)
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='junctions are specific to Windows')
+def test_scan_excludes_windows_junctions(workspace, work, tmp_path):
+    _, _, dirs = work
+    other = tmp_path / 'outside'
+    other.mkdir()
+    (other / 'external.txt').write_bytes(b'outside')
+    junction = Path(dirs['abs']['drafts_dir']) / 'junction'
+    subprocess.run(['cmd.exe', '/c', 'mklink', '/J', str(junction), str(other)], check=True)
+    assert list(Files(workspace)._walk_files(dirs['drafts_dir'])) == []
+
+
 def test_sandbox_and_backup_reject_aliases(workspace, work, tmp_path):
     project, _, _ = work
     outside = tmp_path / 'outside'
@@ -304,6 +343,9 @@ def test_sandbox_and_backup_reject_aliases(workspace, work, tmp_path):
         link.symlink_to(outside, target_is_directory=True)
     except OSError:
         pytest.skip('Directory symlinks are unavailable')
+    (outside / 'ignored').write_bytes(b'skip')
+    assert list(Files(workspace)._walk_files(project['path'] + '/资料')) == []
+    (outside / 'ignored').unlink()
     expect('OUT_OF_ROOT', Files(workspace).write_file, project['project_id'], '资料/linked/a.txt', b'invalid')
     expect('OUT_OF_ROOT', Maintenance(workspace).backup)
     assert list(outside.iterdir()) == []

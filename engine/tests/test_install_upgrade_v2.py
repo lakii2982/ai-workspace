@@ -61,6 +61,9 @@ def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
     rules = (ws / 'AGENTS.md').read_text(encoding='utf-8')
     assert 'AIWS 项目' in rules
     assert 'workspace_context' in rules
+    code_skill = (ws / 'plugins/aiws/skills/aiws/SKILL.md').read_text(encoding='utf-8')
+    assert 'workspace_context' in code_skill and 'AGENTS.md' in code_skill
+    assert 'publish_deliverable' in code_skill and rules not in code_skill
     assert (ws / 'CLAUDE.md').read_text(encoding='utf-8').strip() == '@AGENTS.md'
 
     # Codex config & skills updated without checkout_draft/commit_draft.
@@ -104,6 +107,7 @@ def test_install_workspace_and_desktop_client_layering(tmp_path, monkeypatch):
     doubao = desktop_install.configure('doubao', ws, launcher, activate=False, source=ROOT)
     with zipfile.ZipFile(doubao['package']) as zf:
         assert 'aiws/SKILL.md' in zf.namelist()
+        assert rules in zf.read('aiws/SKILL.md').decode('utf-8')
 
 
 def test_claude_default_layout_binds_both_directories_and_preserves_user_files(tmp_path):
@@ -571,6 +575,39 @@ def test_v1_activation_faults_restore_data_and_selected_runtime(tmp_path, monkey
     assert not (project / '记忆/TIMELINE-archive.md').exists()
     if fault != 'trial':
         assert [action for path, action in operations if path != workspace] == ['init', 'doctor', 'task']
+
+
+def test_launcher_reuses_local_runtime_and_releases_mcp_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from aiws import cli, mcp_server
+
+    root = tmp_path / 'core'
+    (root / 'engine').mkdir(parents=True)
+    ws = tmp_path / 'workspace'
+    monkeypatch.setattr(upgrader, '__file__', str(root / 'engine/upgrade.py'))
+    monkeypatch.setattr(sys, 'prefix', str(root / 'engine/.venv'))
+    monkeypatch.delenv('AIWS_BOOTSTRAP_ROOT', raising=False)
+    monkeypatch.setenv('AIWS_WORKSPACE', str(ws))
+    monkeypatch.setenv('AIWS_LAUNCHER', '')
+    locks = []
+    calls = []
+
+    @contextmanager
+    def tracked(path, *, exclusive=True):
+        locks.append(exclusive)
+        try:
+            yield
+        finally:
+            locks.pop()
+
+    monkeypatch.setattr(upgrader, 'file_lock', tracked)
+    monkeypatch.setattr(cli, 'main', lambda args: calls.append(('cli', args, list(locks))))
+    monkeypatch.setattr(mcp_server, 'main', lambda args: calls.append(('mcp', args, list(locks))))
+    monkeypatch.setattr(sys, 'argv', ['aiws', 'project', 'list'])
+    upgrader.main()
+    monkeypatch.setattr(sys, 'argv', ['aiws', '--workspace', str(ws), '--mcp', '--with-fs'])
+    upgrader.main()
+    assert calls == [('cli', ['project', 'list'], [False]), ('mcp', ['--with-fs'], [])]
 
 
 def test_upgrade_migrates_v1_workspace_and_forwards_with_fs(tmp_path, monkeypatch):

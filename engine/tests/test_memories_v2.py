@@ -1,9 +1,11 @@
 """v2 memories: slug rules, storage locations, tolerant parsing, listing and templates."""
+import io
 import os
 import subprocess
 
 import pytest
 
+import aiws.memories as memories
 from aiws.core import Error, Workspace
 from aiws.memories import KINDS, Memories, parse_note
 
@@ -380,6 +382,27 @@ def test_list_validation(env, kwargs):
     with pytest.raises(Error) as exc:
         m.list('P-0001', **kwargs)
     assert code_of(exc) == 'INVALID_ARGUMENT'
+
+
+def test_context_index_reads_only_prefix_but_queries_search_full_body(env, monkeypatch):
+    w, m = env
+    saved = m.save('long', '正文' * 10000 + '末尾关键词', kind='decision', summary='摘要',
+                   source='长来源' * 300, project_id='P-0001')
+    data = (w.root / saved['path']).read_bytes()
+
+    class Preview(io.BytesIO):
+        def read(self, size=-1):
+            assert size == 1024
+            return super().read(size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memories, 'open_shared_read', lambda path: Preview(data))
+        patch.setattr(memories, 'read_shared_bytes', lambda path: pytest.fail('full read'))
+        patch.setattr(memories, 'sha256_bytes', lambda raw: pytest.fail('hash'))
+        item, = m.list_index('P-0001')
+        assert item['kind'] == 'decision' and item['summary'] == '摘要'
+    assert m.list('P-0001', query='末尾关键词')['total'] == 1
+    assert m.read('long', project_id='P-0001')['sha256'] == saved['sha256']
 
 
 def test_list_index_is_compact_items(env):

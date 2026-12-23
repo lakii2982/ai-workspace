@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .core import Error, atomic, now, sha256_bytes
-from .platform_runtime import invalid_windows_component, is_path_alias, read_shared_bytes
+from .platform_runtime import invalid_windows_component, is_path_alias, open_shared_read, read_shared_bytes
 
 if TYPE_CHECKING:
     from .core import Workspace
@@ -28,6 +28,7 @@ TEMPLATE_DIR = '模板'
 RESERVED_FILES = frozenset({'timeline-archive.md', 'memory.md'})
 SLUG_RE = re.compile(r'[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,63}')
 SUMMARY_MAX = 160
+PREVIEW_BYTES = 1024
 _FM_LINE = re.compile(r'^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$')
 _CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
 
@@ -156,13 +157,21 @@ class Memories:
         return name.lower() not in RESERVED_FILES
 
     # ---------------------------------------------------------------- parsing
-    def _load(self, path: Path, rel: str) -> dict:
-        """Read one note tolerantly. Raises OSError only if the file is unreadable."""
-        raw = read_shared_bytes(path)
-        try:
-            text = raw.decode('utf-8-sig')
-        except UnicodeDecodeError:
-            text = raw.decode('utf-8', errors='replace')
+    def _load(self, path: Path, rel: str, *, preview=False) -> dict:
+        """Only context previews are bounded. Full reads retain the exact byte hash."""
+        if preview:
+            with open_shared_read(path) as stream:
+                raw = stream.read(PREVIEW_BYTES)
+            text = raw.decode('utf-8-sig', errors='ignore')
+            # A long source line can push the closing marker beyond the preview.
+            # Keep completed fields without treating the partial line as a summary.
+            if len(raw) == PREVIEW_BYTES and text.lstrip().startswith('---'):
+                lines = text.lstrip().splitlines()
+                if lines[0].strip() == '---' and not any(line.strip() == '---' for line in lines[1:]):
+                    text = '\n'.join([*lines[:-1], '---'])
+        else:
+            raw = read_shared_bytes(path)
+            text = raw.decode('utf-8-sig', errors='replace')
         meta, body = parse_note(text)
         kind = meta.get('kind', '').strip().lower()
         if kind not in KINDS:
@@ -174,7 +183,7 @@ class Memories:
                 updated = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat()
             except OSError:
                 updated = ''
-        return {
+        note = {
             'name': path.stem,
             'kind': kind,
             'summary': summary,
@@ -183,8 +192,10 @@ class Memories:
             'content': body,
             'path': rel,
             'abs_path': str(path),
-            'sha256': sha256_bytes(raw),
         }
+        if not preview:
+            note['sha256'] = sha256_bytes(raw)
+        return note
 
     # ------------------------------------------------------------------- API
     def list(
@@ -196,6 +207,7 @@ class Memories:
         query='',
         limit=50,
         offset=0,
+        _preview=False,
     ) -> dict:
         self._validate_scope(scope)
         if kind is not None:
@@ -216,7 +228,7 @@ class Memories:
                     # A hand-made file whose name cannot be addressed by slug.
                     continue
                 try:
-                    note = self._load(path, self._rel(folder, path.stem))
+                    note = self._load(path, self._rel(folder, path.stem), preview=_preview and not needle)
                 except OSError:
                     continue
                 if kind is not None and note['kind'] != kind:
@@ -243,7 +255,7 @@ class Memories:
 
     def list_index(self, project_id=None, *, scope='project', limit=50) -> list[dict]:
         """Compact summaries for workspace_context."""
-        return self.list(project_id, scope=scope, limit=limit)['items']
+        return self.list(project_id, scope=scope, limit=limit, _preview=True)['items']
 
     def read(self, name, *, project_id=None, scope='project') -> dict:
         self._validate_name(name)

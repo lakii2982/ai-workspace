@@ -197,6 +197,10 @@ def is_path_alias(path):
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return False
+    return is_alias_stat(info)
+
+
+def is_alias_stat(info):
     if stat.S_ISLNK(info.st_mode):
         return True
     return os.name == 'nt' and bool(info.st_reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE)

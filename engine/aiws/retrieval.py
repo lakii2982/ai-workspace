@@ -10,13 +10,13 @@ import difflib
 import io
 import os
 import re
-import stat
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from .core import Error, now, sha256_bytes
+from .files import walk_visible_files
 from .platform_runtime import is_path_alias, read_shared_bytes, resolve_path
 
 if TYPE_CHECKING:
@@ -615,31 +615,14 @@ class Retrieval:
         found: dict[str, tuple[Path, os.stat_result]] = {}
         if not base.is_dir() or is_path_alias(base):
             return found
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            here = Path(dirpath)
-            top = here == base
-            dirnames[:] = sorted(
-                name
-                for name in dirnames
-                if not name.startswith(('.', '~$'))
-                and name not in PRUNED_DIRS
-                and not (prune_drafts and top and name == DRAFTS_DIR)
-                and not is_path_alias(here / name)
-            )
-            for name in sorted(filenames):
-                if name.startswith(('.', '~$')) or Path(name).suffix.lower() not in SUPPORTED_SUFFIXES:
-                    continue
-                path = here / name
-                try:
-                    if is_path_alias(path):
-                        continue
-                    info = path.stat()
-                except OSError:
-                    continue
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                rel = f'{rel_base}/{path.relative_to(base).as_posix()}'
-                found[rel] = (path, info)
+        # scandir returns paths prefixed by exactly the directory string it received.
+        prefix = str(base) + os.sep
+        for path, info in walk_visible_files(
+            base, exclude_dirs=PRUNED_DIRS, exclude_top=(DRAFTS_DIR,) if prune_drafts else (), skip_errors=True,
+        ):
+            if os.path.splitext(path)[1].lower() in SUPPORTED_SUFFIXES:
+                relative = path.removeprefix(prefix).replace(os.sep, '/')
+                found[f'{rel_base}/{relative}'] = (Path(path), info)
         return found
 
     # ------------------------------------------------------------------ index
@@ -652,7 +635,7 @@ class Retrieval:
         conn.execute('DELETE FROM doc_chunks WHERE root_key = ? AND rel_path = ?', (root_key, rel))
         conn.execute('DELETE FROM doc_files WHERE root_key = ? AND rel_path = ?', (root_key, rel))
 
-    def _index_file(self, root_key: str, rel: str, path: Path, info: os.stat_result) -> str:
+    def _index_file(self, conn, root_key: str, rel: str, path: Path, info: os.stat_result) -> str:
         """Parse one file and replace its index rows. Returns its warning text."""
         status, warning, sha, chunks = 'indexed', '', '', []
         try:
@@ -671,87 +654,75 @@ class Retrieval:
             return f'Cannot read file: {type(exc).__name__}'
         title = Path(rel).name
         title_fts = cjk_index_text(title)
-        with self.w.db().connect(write=True) as conn:
-            self._delete_path(conn, root_key, rel)
-            conn.execute(
-                'INSERT INTO doc_files(root_key, rel_path, mtime_ns, size, sha256, status, warning, indexed_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                (root_key, rel, info.st_mtime_ns, info.st_size, sha, status, warning, now()),
-            )
-            for locator, text in chunks:
-                for k, piece in enumerate(_split_text(text), 1):
-                    cur = conn.execute(
-                        'INSERT INTO doc_chunks(root_key, rel_path, title, locator, text, sha256) VALUES (?, ?, ?, ?, ?, ?)',
-                        (root_key, rel, title, locator if k == 1 else f'{locator}#{k}', piece, sha),
-                    )
-                    cid = cur.lastrowid
-                    conn.execute(
-                        'INSERT INTO doc_fts(rowid, chunk_id, root_key, title, text) VALUES (?, ?, ?, ?, ?)',
-                        (cid, cid, root_key, title_fts, cjk_index_text(piece)),
-                    )
+        self._delete_path(conn, root_key, rel)
+        conn.execute(
+            'INSERT INTO doc_files(root_key, rel_path, mtime_ns, size, sha256, status, warning, indexed_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (root_key, rel, info.st_mtime_ns, info.st_size, sha, status, warning, now()),
+        )
+        for locator, text in chunks:
+            for k, piece in enumerate(_split_text(text), 1):
+                cur = conn.execute(
+                    'INSERT INTO doc_chunks(root_key, rel_path, title, locator, text, sha256) VALUES (?, ?, ?, ?, ?, ?)',
+                    (root_key, rel, title, locator if k == 1 else f'{locator}#{k}', piece, sha),
+                )
+                cid = cur.lastrowid
+                conn.execute(
+                    'INSERT INTO doc_fts(rowid, chunk_id, root_key, title, text) VALUES (?, ?, ?, ?, ?)',
+                    (cid, cid, root_key, title_fts, cjk_index_text(piece)),
+                )
         return warning
 
     def update_index(self, project_id=None, *, include_public=False, include_drafts=False) -> dict:
         scopes = self._scopes(project_id, include_public, include_drafts)
-        indexed = updated = removed = 0
-        warnings: list[str] = []
+        indexed = 0
+        stale = []
+        pending = []
+        warnings = {}
         with self.w.lock('retrieval-index'):
+            # Discover changes before taking SQLite's writer lock. A hot search needs no writes.
             with self.w.db().connect() as conn:
-                known = {}
-                for root_key, _, _ in scopes:
-                    known[root_key] = {
-                        row['rel_path']: (row['mtime_ns'], row['size'], row['warning'])
-                        for row in conn.execute(
+                for root_key, rel_base, prune in scopes:
+                    existing = {
+                        row['rel_path']: row for row in conn.execute(
                             'SELECT rel_path, mtime_ns, size, warning FROM doc_files WHERE root_key = ?', (root_key,)
                         )
                     }
-            for root_key, rel_base, prune in scopes:
-                seen = self._walk(rel_base, prune)
-                existing = known[root_key]
-                stale = [rel for rel in existing if rel not in seen]
-                if stale:
-                    with self.w.db().connect(write=True) as conn:
-                        for rel in stale:
-                            self._delete_path(conn, root_key, rel)
-                    removed += len(stale)
-                for rel in sorted(seen):
-                    path, info = seen[rel]
-                    indexed += 1
-                    cached = existing.get(rel)
-                    if cached is not None and cached[0] == info.st_mtime_ns and cached[1] == info.st_size:
-                        warning = cached[2]
-                    else:
-                        warning = self._index_file(root_key, rel, path, info)
-                        updated += 1
-                    if warning:
-                        warnings.append(f'{rel}: {warning}')
-            if project_id is None:
-                removed += self._drop_orphans({pid for pid, _ in self._projects()})
-        if len(warnings) > MAX_WARNINGS:
-            extra = len(warnings) - MAX_WARNINGS
-            warnings = warnings[:MAX_WARNINGS] + [f'... and {extra} more warnings']
-        return {'indexed_files': indexed, 'updated_files': updated, 'removed_files': removed, 'warnings': warnings}
+                    seen = self._walk(rel_base, prune)
+                    stale.extend((root_key, rel) for rel in existing.keys() - seen.keys())
+                    indexed += len(seen)
+                    for rel in sorted(seen):
+                        path, info = seen[rel]
+                        cached = existing.get(rel)
+                        if cached and (cached['mtime_ns'], cached['size']) == (info.st_mtime_ns, info.st_size):
+                            if cached['warning']:
+                                warnings[root_key, rel] = cached['warning']
+                        else:
+                            pending.append((root_key, rel, path, info))
+                            warnings[root_key, rel] = ''  # preserve scan order alongside cached warnings
+                if project_id is None:
+                    stale.extend(self._orphan_paths(conn))
+            if stale or pending:
+                with self.w.db().connect(write=True) as conn:
+                    for root_key, rel in stale:
+                        self._delete_path(conn, root_key, rel)
+                    for root_key, rel, path, info in pending:
+                        warnings[root_key, rel] = self._index_file(conn, root_key, rel, path, info)
+        messages = [f'{rel}: {warning}' for (_, rel), warning in warnings.items() if warning]
+        if len(messages) > MAX_WARNINGS:
+            extra = len(messages) - MAX_WARNINGS
+            messages = messages[:MAX_WARNINGS] + [f'... and {extra} more warnings']
+        return {'indexed_files': indexed, 'updated_files': len(pending), 'removed_files': len(stale), 'warnings': messages}
 
-    def _drop_orphans(self, project_ids: set[str]) -> int:
-        """Remove index rows of projects that no longer exist."""
-        with self.w.db().connect() as conn:
-            keys = [row['root_key'] for row in conn.execute("SELECT DISTINCT root_key FROM doc_files WHERE root_key LIKE 'project:%'")]
-        orphans = []
-        for key in keys:
-            pid = key[len('project:'):]
-            if pid.endswith(':drafts'):
-                pid = pid[: -len(':drafts')]
-            if pid not in project_ids:
-                orphans.append(key)
-        count = 0
-        if orphans:
-            with self.w.db().connect(write=True) as conn:
-                for key in orphans:
-                    rels = [r['rel_path'] for r in conn.execute('SELECT rel_path FROM doc_files WHERE root_key = ?', (key,))]
-                    for rel in rels:
-                        self._delete_path(conn, key, rel)
-                    count += len(rels)
-        return count
+    @staticmethod
+    def _orphan_paths(conn):
+        """Find indexed scopes belonging to removed projects, including unrequested drafts."""
+        projects = {row['project_id'] for row in conn.execute('SELECT project_id FROM projects')}
+        for row in conn.execute("SELECT DISTINCT root_key FROM doc_files WHERE root_key LIKE 'project:%'"):
+            key = row['root_key']
+            if key[len('project:'):].removesuffix(':drafts') not in projects:
+                for item in conn.execute('SELECT rel_path FROM doc_files WHERE root_key = ?', (key,)):
+                    yield key, item['rel_path']
 
     # ----------------------------------------------------------------- search
     def search(
@@ -774,48 +745,51 @@ class Retrieval:
         matches: list[dict] = []
         total = 0
         if root_keys:
-            where = [f'c.root_key IN ({",".join("?" * len(root_keys))})']
-            params: list = list(root_keys)
-            fts_tokens: list[str] = []
-            for term in terms:
-                tokens = _query_tokens(term)
-                if tokens:
-                    fts_tokens.extend(tokens)
-                else:
-                    where.append("instr(pyfold(c.title || char(10) || c.text), ?) > 0")
-                    params.append(term)
-            if fts_tokens:
-                where.append('c.chunk_id IN (SELECT rowid FROM doc_fts WHERE doc_fts MATCH ?)')
-                params.append(' AND '.join(fts_tokens))
-            sql = (
-                'SELECT c.chunk_id, c.root_key, c.rel_path, c.title, c.locator, c.text, c.sha256 FROM doc_chunks c '
-                f'WHERE {" AND ".join(where)} ORDER BY c.rel_path, c.chunk_id'
-            )
+            tokens = [token for term in terms for token in _query_tokens(term)]
+            params = list(root_keys)
+            source = 'doc_chunks c'
+            where = f'c.root_key IN ({",".join("?" * len(root_keys))})'
+            if tokens:
+                source = 'doc_fts JOIN doc_chunks c ON c.chunk_id = doc_fts.rowid'
+                where += ' AND doc_fts MATCH ?'
+                params.append(' AND '.join(tokens))
+
+            def exact_match(title, text):
+                haystack = f'{title}\n{text}'.casefold()
+                return all(term in haystack for term in terms)
+
+            # FTS is only a candidate filter. Verify substrings before counting or paging.
+            # Keep just IDs and sort keys for hits, and return a count even for an empty page.
+            sql = f"""
+                WITH hits AS (
+                    SELECT c.chunk_id, c.rel_path FROM {source}
+                    WHERE {where} AND exact_match(c.title, c.text)
+                ), page AS (
+                    SELECT chunk_id FROM hits ORDER BY rel_path, chunk_id LIMIT ? OFFSET ?
+                )
+                SELECT counts.total, c.* FROM (SELECT COUNT(*) AS total FROM hits) counts
+                LEFT JOIN page ON true LEFT JOIN doc_chunks c ON c.chunk_id = page.chunk_id
+                ORDER BY c.rel_path, c.chunk_id
+            """
             with self.w.db().connect() as conn:
-                conn.create_function('pyfold', 1, lambda s: (s or '').casefold(), deterministic=True)
-                for row in conn.execute(sql, params):
-                    haystack = f"{row['title']}\n{row['text']}".casefold()
-                    if not all(term in haystack for term in terms):
+                conn.create_function('exact_match', 2, exact_match, deterministic=True)
+                for row in conn.execute(sql, (*params, limit, min(offset, 2**63 - 1))):
+                    total = row['total']
+                    if row['chunk_id'] is None:
                         continue
-                    total += 1
-                    if offset < total <= offset + limit:
-                        key = row['root_key']
-                        pid = None
-                        if key.startswith('project:'):
-                            pid = key[len('project:'):]
-                            if pid.endswith(':drafts'):
-                                pid = pid[: -len(':drafts')]
-                        matches.append(
-                            {
-                                'rel_path': row['rel_path'],
-                                'abs_path': str(self.w.root / row['rel_path']),
-                                'project_id': pid,
-                                'title': row['title'],
-                                'locator': row['locator'],
-                                'snippet': _snippet(row['text'], terms),
-                                'sha256': row['sha256'],
-                            }
-                        )
+                    key = row['root_key']
+                    pid = key[len('project:'):].removesuffix(':drafts') if key.startswith('project:') else None
+                    matches.append(
+                        {
+                            'rel_path': row['rel_path'],
+                            'abs_path': str(self.w.root / row['rel_path']),
+                            'project_id': pid,
+                            'title': row['title'],
+                            'locator': row['locator'],
+                            'snippet': _snippet(row['text'], terms),
+                            'sha256': row['sha256'],
+                        }
+                    )
         has_more = total > offset + len(matches)
         return {
             'matches': matches,

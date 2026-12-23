@@ -6,7 +6,6 @@ import datetime as dt
 import hashlib
 import json
 import os
-import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -86,6 +85,8 @@ def name_key(name: str) -> str:
 
 def atomic(path: str | Path, data: bytes, *, sync: bool = False) -> None:
     """Atomically write bytes to path via mkstemp + replace_file."""
+    import tempfile
+
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix='.aiws-', dir=target.parent)

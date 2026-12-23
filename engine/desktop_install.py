@@ -285,11 +285,16 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
     entry = launcher_entry(launcher, workspace, with_fs=with_fs)
     directory = workspace / '.workspace' / 'desktop' / client
     core = source or launcher.parent
-    rules = (core / 'engine/workspace_rules.md').read_text(encoding='utf-8')
-    skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、发布成果和复用工作模板。\n---\n\n' + rules
+    skill = '---\nname: aiws\ndescription: 管理本机项目、接续任务、发布成果和复用工作模板。\n---\n\n'
     office = office_skills(core)
     result = dict(client=client, status='awaiting_host_verification')
     if client in ('codex', 'claude'):
+        skill += (
+            '先调用 workspace_context 定位项目和任务，归属不清时向用户确认。'
+            '遵循返回的 workspace 根目录下的 AGENTS.md，若尚未加载请先读取。\n'
+            '新任务用 manage_task 创建，在返回的工作稿或过程材料目录内编辑，阶段结束时更新任务检查点。'
+            '关键数据回读原件，具体稿件经用户确认后才用 publish_deliverable 发布。\n'
+        )
         catalog, name = code_plugin(workspace, client, skill, office)
         if client == 'claude':
             add = shell_command(['claude', 'plugin', 'marketplace', 'add', workspace])
@@ -345,6 +350,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
                 # The extension remains available for import in the app.
                 pass
     elif client == 'doubao':
+        skill += (core / 'engine/workspace_rules.md').read_text(encoding='utf-8')
         path = directory / 'AIWS-skill.zip'
         command = shell_command([*launcher_command(launcher), '--workspace', workspace])
         shell = 'PowerShell 执行前缀' if WINDOWS else '本机执行前缀'

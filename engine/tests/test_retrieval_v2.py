@@ -421,6 +421,32 @@ def test_update_index_incremental_and_removal(env, monkeypatch):
         assert chunks == fts == 1
 
 
+def test_index_batches_changes_across_scopes_and_skips_hot_writes(env, monkeypatch):
+    w, r, a, b = env
+    old = put(a / 'old.md', 'obsolete')
+    r.update_index()
+    old.unlink()
+    put(a / 'broken.docx', data=b'invalid')
+    put(a / 'first.md', 'active')
+    put(b / 'second.md', 'active')
+    db = type(w.db())
+    original = db.connect
+    writes = []
+
+    def tracked(self, *, write=False):
+        if write:
+            writes.append(True)
+        return original(self, write=write)
+
+    monkeypatch.setattr(db, 'connect', tracked)
+    report = r.update_index()
+    assert (report['removed_files'], report['updated_files']) == (1, 3)
+    with w.db().connect() as conn:
+        assert sorted(row[0] for row in conn.execute('SELECT status FROM doc_files')) == ['error', 'indexed', 'indexed']
+    assert r.search('active')['total'] == 2
+    assert len(writes) == 1
+
+
 def test_update_index_exclusions(env):
     _, r, a, _ = env
     put(a / '资料/keep.md', 'keepword')
@@ -559,6 +585,20 @@ def test_search_has_no_bigram_false_positives(env):
     put(a / 'whole.md', '请给我报价单')
     result = r.search('报价单', 'P-0001')
     assert [m['title'] for m in result['matches']] == ['whole.md']
+
+
+def test_search_verifies_candidates_before_sql_pagination(env):
+    _, r, a, _ = env
+    put(a / 'a.md', '报价和价单 §')
+    put(a / 'b.md', '报价单')
+    put(a / 'c.md', '报价单 §')
+    put(a / 'd.md', '报价单 §')
+    first = r.search('报价单 §', limit=1)
+    assert (first['total'], first['next_offset'], first['matches'][0]['title']) == (2, 1, 'c.md')
+    second = r.search('报价单 §', limit=1, offset=first['next_offset'])
+    assert second['matches'][0]['title'] == 'd.md' and not second['has_more']
+    beyond = r.search('报价单 §', offset=10**100)
+    assert beyond['total'] == 2 and beyond['matches'] == []
 
 
 def test_search_ascii_case_prefix_and_multiterm(env):

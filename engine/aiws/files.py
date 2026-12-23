@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from .core import Error, Workspace, atomic, digest, now, sha256_bytes
 from .platform_runtime import (
     _invalid_windows_component,
+    is_alias_stat,
     is_path_alias,
     move_file_no_replace,
     read_shared_bytes,
@@ -23,6 +24,42 @@ _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
 
 def _hidden(name: str) -> bool:
     return name.startswith(('.', '~$'))
+
+
+def walk_visible_files(root: Path, *, exclude_dirs=(), exclude_top=(), skip_errors=False):
+    """Scan regular files without following symlinks or Windows name surrogates."""
+    base = str(root)
+    pending = [base]
+    while pending:
+        directory = pending.pop()
+        try:
+            # Recheck queued directories in case an entry was replaced after discovery.
+            if directory != base and is_path_alias(Path(directory)):
+                continue
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if _hidden(entry.name):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        if skip_errors:
+                            continue
+                        raise
+                    if is_alias_stat(info):
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        if entry.name not in exclude_dirs and not (directory == base and entry.name in exclude_top):
+                            pending.append(entry.path)
+                    elif stat.S_ISREG(info.st_mode):
+                        yield entry.path, info
+        except OSError:
+            if not skip_errors:
+                raise
 
 
 def _input_path(value: str) -> PurePosixPath:
@@ -39,10 +76,6 @@ def _filename(value: str) -> str:
             or _invalid_windows_component(value)):
         raise Error('INVALID_ARGUMENT', 'Use one valid, visible filename')
     return value
-
-
-def _raise_walk_error(error: OSError) -> None:
-    raise error
 
 
 def _same_directory_entry(source: Path, target: Path) -> bool:
@@ -91,24 +124,25 @@ class Files:
         root = self._guard_path(Path(relative))
         if not root.is_dir():
             return
-        for directory, folders, names in os.walk(root, onerror=_raise_walk_error):
-            parent = Path(directory)
-            folders[:] = sorted(folder for folder in folders
-                                if not _hidden(folder) and not is_path_alias(parent / folder)
-                                and not (exclude_versions and folder == '历史版本'))
-            for name in sorted(names):
-                path = parent / name
-                if _hidden(name) or is_path_alias(path):
-                    continue
-                try:
-                    info = path.stat()
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISREG(info.st_mode):
-                    yield path, info
+        for path, info in walk_visible_files(root, exclude_dirs=('历史版本',) if exclude_versions else ()):
+            yield Path(path), info
 
-    def list_task_files(self, project: dict, task: dict) -> dict:
+    def list_task_files(self, project: dict, task: dict, *, snapshot=None) -> dict:
         dirs = self.task_directories(project, task)
+        if snapshot is not None:
+            # Reuse the rows from this same refresh, including unchanged files.
+            result = {}
+            for key in ('drafts', 'process', 'deliverables'):
+                directory = dirs[key + '_dir']
+                self._guard_path(Path(directory))
+                prefix = directory + '/'
+                result[key] = sorted((
+                    {'path': rel, 'abs_path': str(self.w.root / rel), 'name': rel.rsplit('/', 1)[-1],
+                     'size': row['size'], 'mtime_ns': row['mtime_ns']}
+                    for rel, row in snapshot.items()
+                    if rel.startswith(prefix) and '/历史版本/' not in rel[len(directory):]
+                ), key=lambda item: item['path'])
+            return result
         return {key: sorted(
                     (self._record(path, info) for path, info in self._walk_files(
                         dirs[key + '_dir'], exclude_versions=True,
@@ -165,11 +199,11 @@ class Files:
         dirs = self.task_directories(project, task)
         prefixes = tuple(dirs[key] + '/' for key in ('sources_dir', 'work_dir', 'deliverables_dir'))
         return {row['rel_path']: row for row in conn.execute(
-            'SELECT rel_path, sha256, mtime_ns FROM file_snapshots WHERE project_id = ?',
+            'SELECT rel_path, sha256, mtime_ns, size FROM file_snapshots WHERE project_id = ?',
             (project['project_id'],),
         ) if row['rel_path'].startswith(prefixes)}
 
-    def _save_baseline(self, conn, project: dict, task: dict) -> None:
+    def _save_baseline(self, conn, project: dict, task: dict) -> dict:
         current = self._current(conn, project, task)
         tid = task['task_id']
         conn.execute('DELETE FROM task_file_baselines WHERE task_id = ?', (tid,))
@@ -177,10 +211,11 @@ class Files:
             'INSERT INTO task_file_baselines(task_id, rel_path, sha256, mtime_ns) VALUES (?, ?, ?, ?)',
             ((tid, relative, row['sha256'], row['mtime_ns']) for relative, row in current.items()),
         )
+        return current
 
-    def _checkpoint(self, conn, project: dict, task: dict) -> None:
+    def _checkpoint(self, conn, project: dict, task: dict) -> dict:
         self._refresh(conn, project)
-        self._save_baseline(conn, project, task)
+        return self._save_baseline(conn, project, task)
 
     def save_task_baseline(self, task_id: str, project_id: str) -> None:
         with self.w.db().connect(write=True) as conn:
@@ -189,6 +224,9 @@ class Files:
             self._checkpoint(conn, project, task)
 
     def diff_task_baseline(self, task_id: str, project_id: str) -> list[dict]:
+        return self.diff_with_snapshot(task_id, project_id)[0]
+
+    def diff_with_snapshot(self, task_id: str, project_id: str) -> tuple[list[dict], dict]:
         with self.w.db().connect(write=True) as conn:
             project = Projects(self.w)._get(conn, project_id)
             task = self._task(conn, project_id, task_id)
@@ -208,7 +246,7 @@ class Files:
             else:
                 continue
             changes.append({'path': path, 'change': change})
-        return changes
+        return changes, current
 
     def _history_target(self, project_path: str, target: Path, data: bytes) -> Path:
         rel = target.relative_to(self.w.root / project_path)
