@@ -30,6 +30,7 @@ from .platform_runtime import directory_label, is_path_alias, read_utf8
 # Human-readable Feishu columns only. No 执行数据 / 数据指纹, no hidden state.
 PROJECT_COLUMNS = ['项目ID', '项目名称', '别名', '目标与边界', '状态', '状态说明', '项目目录', '负责人']
 TASK_COLUMNS = ['任务ID', '所属项目ID', '标题', '目标', '状态', '进度摘要', '下一动作', '等待原因', '更新时间', '执行者']
+COLUMN_TYPES = {'状态': 'select', '所属项目ID': 'link', '更新时间': 'datetime'}
 
 PROJECT_STATUS = {'new': '待启动', 'active': '进行中', 'paused': '暂停',
                   'completed': '已完成', 'archived': '已归档'}
@@ -79,6 +80,10 @@ class _RemoteError(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(message)
+
+
+class _SchemaError(_RemoteError):
+    """A table cannot be synced safely. Don't retry for every row."""
 
 
 def _text(value):
@@ -176,6 +181,7 @@ class FeishuSync:
         self.w = w
         self.runner = runner or _default_runner
         self.config = {}
+        self._columns = {}
 
     # -- configuration ----------------------------------------------------
     def is_configured(self) -> bool:
@@ -223,6 +229,7 @@ class FeishuSync:
             return {}
 
     def _require_config(self) -> dict:
+        self._columns.clear()
         if not self.is_configured():
             raise Error('NOT_FOUND', 'Feishu is not configured')
         return load_json(self.w.path(CONFIG_PATH))
@@ -234,7 +241,8 @@ class FeishuSync:
         project_by_id = {p['project_id']: p for p in projects}
         projects_pending = 0
         for project in projects:
-            if self._fields_hash(self._project_fields(project)) != project['feishu_synced_hash']:
+            # Offline status accepts either projection used by the last sync.
+            if not self._matches_project_baseline(project, self._project_fields(project, include_owner=False)):
                 projects_pending += 1
         tasks_pending = 0
         for task in tasks:
@@ -256,7 +264,7 @@ class FeishuSync:
         }
 
     # -- deterministic fields --------------------------------------------
-    def _project_fields(self, project):
+    def _project_fields(self, project, *, include_owner=True):
         status = project.get('status', 'active')
         return {
             '项目ID': project['project_id'],
@@ -266,8 +274,16 @@ class FeishuSync:
             '状态': [PROJECT_STATUS.get(status, status)],
             '状态说明': project.get('status_note', ''),
             '项目目录': project.get('path', ''),
-            '负责人': project.get('owner', ''),
+            **({'负责人': project.get('owner', '')} if include_owner else {}),
         }
+
+    def _matches_project_baseline(self, project, fields):
+        baseline = project['feishu_synced_hash']
+        if self._fields_hash(fields) == baseline:
+            return True
+        # A former text column may have been removed or converted to a user
+        # field. Keep the old baseline valid until the next successful sync.
+        return '负责人' not in fields and self._fields_hash({**fields, '负责人': project['owner']}) == baseline
 
     def _task_fields(self, task, proj_feishu_id=None):
         status = task.get('status', 'in_progress')
@@ -291,6 +307,7 @@ class FeishuSync:
 
     def _remote_project_fields(self, row):
         label = _first_label(row.get('状态'))
+        include_owner = '负责人' in self._columns.get('projects', PROJECT_COLUMNS)
         return {
             '项目ID': _text(row.get('项目ID')),
             '项目名称': _text(row.get('项目名称')),
@@ -299,7 +316,7 @@ class FeishuSync:
             '状态': [label],
             '状态说明': _text(row.get('状态说明')),
             '项目目录': _text(row.get('项目目录')),
-            '负责人': _text(row.get('负责人')),
+            **({'负责人': _text(row.get('负责人'))} if include_owner else {}),
         }
 
     def _remote_task_fields(self, row):
@@ -469,9 +486,49 @@ class FeishuSync:
             return offset + row_count
         raise _RemoteError('Feishu pagination failed to advance')
 
+    def _columns_for(self, entity, deadline):
+        """Validate once per table and phase. The CLI silently drops unknown read columns."""
+        if entity in self._columns:
+            return self._columns[entity]
+        table = self._table_for(entity)
+        context = f'{entity} ({table})'
+        try:
+            result = self._command('+field-list', table, [], deadline)
+        except _RemoteError as exc:
+            raise _SchemaError(f'{context} +field-list: {exc.message}') from exc
+        data = result.get('data')
+        fields = data.get('fields') if isinstance(data, dict) else None
+        if not isinstance(fields, list) or not fields or data.get('total', len(fields)) != len(fields):
+            raise _SchemaError(f'{context}: invalid or incomplete +field-list response')
+        by_name = {f['name']: f for f in fields if isinstance(f, dict) and isinstance(f.get('name'), str)}
+        if len(by_name) != len(fields):
+            raise _SchemaError(f'{context}: invalid or ambiguous field names')
+        columns = []
+        problems = []
+        for name in PROJECT_COLUMNS if entity == 'projects' else TASK_COLUMNS:
+            field = by_name.get(name, {})
+            kind = field.get('type')
+            # Local owner is free text. Never infer a user ID, clear a people
+            # field, or match a renamed column by prefix.
+            if name == '负责人' and kind != 'text':
+                continue
+            expected = COLUMN_TYPES.get(name, 'text')
+            if kind != expected:
+                problems.append(f'{name} expected {expected}, got {kind or "missing"}')
+            columns.append(name)
+        if entity == 'tasks':
+            target = by_name.get('所属项目ID', {}).get('link_table')
+            projects = self._table_for('projects')
+            if target and projects.startswith('tbl') and target != projects:
+                problems.append(f'所属项目ID links to {target}, expected {projects}')
+        if problems:
+            raise _SchemaError(f'{context}: ' + ', '.join(problems))
+        self._columns[entity] = columns
+        return columns
+
     def _record_list(self, entity, offset, limit, deadline):
         table = self._table_for(entity)
-        fields = PROJECT_COLUMNS if entity == 'projects' else TASK_COLUMNS
+        fields = self._columns_for(entity, deadline)
         with self._rows_file() as dest:
             args = ['--limit', str(limit), '--offset', str(offset), '--format', 'ndjson',
                     '--output', dest.relative_to(self.w.root).as_posix()]
@@ -500,7 +557,7 @@ class FeishuSync:
     def _result_record_id(result):
         data = result.get('data') or {}
         record = data.get('record') or {}
-        ids = record.get('record_id_list') or []
+        ids = record.get('record_id_list') or data.get('record_id_list') or []
         if ids:
             return str(ids[0])
         rid = data.get('record_id') or result.get('record_id')
@@ -517,14 +574,18 @@ class FeishuSync:
         if skip and (entity, identity) in skip:
             return 'skipped'
         self._check_deadline(deadline)
+        columns = self._columns_for(entity, deadline)
         if entity == 'projects':
-            fields = self._project_fields(item)
+            fields = self._project_fields(item, include_owner='负责人' in columns)
+            unchanged = self._matches_project_baseline(item, fields)
         else:
+            if not proj_feishu_id:
+                raise _RemoteError(f"Parent project {item['project_id']} has no Feishu record ID")
             fields = self._task_fields(item, proj_feishu_id)
-        digest = self._fields_hash(fields)
-        if digest == item['feishu_synced_hash']:
-            return 'skipped'
+            unchanged = self._fields_hash(fields) == item['feishu_synced_hash']
         record_id = item['feishu_record_id']
+        if unchanged and record_id:
+            return 'skipped'
         if not record_id:
             record_id = self._find_remote_record_id(entity, key, identity, deadline)
         args = ['--json', json.dumps(fields, ensure_ascii=False)]
@@ -532,8 +593,10 @@ class FeishuSync:
             args += ['--record-id', str(record_id)]
         result = self._command('+record-upsert', self._table_for(entity), args, deadline)
         new_record_id = record_id or self._result_record_id(result)
+        if not new_record_id:
+            raise _RemoteError(f'{entity} {identity}: +record-upsert returned no record ID')
         self._check_deadline(deadline)
-        self._set_sync(entity, identity, new_record_id, digest, now())
+        self._set_sync(entity, identity, new_record_id, self._fields_hash(fields), now())
         return 'pushed'
 
     def push(self, *, timeout=60.0, skip=None, skip_projects=False, skip_tasks=False):
@@ -557,6 +620,8 @@ class FeishuSync:
                     break
                 except (_RemoteError, Error) as exc:
                     report['errors'].append(f"project {project['project_id']}: {getattr(exc, 'message', str(exc))}")
+                    if isinstance(exc, _SchemaError):
+                        break
 
         projects = self._fetch_projects()
         project_by_id = {p['project_id']: p for p in projects}
@@ -577,6 +642,8 @@ class FeishuSync:
                     break
                 except (_RemoteError, Error) as exc:
                     report['errors'].append(f"task {task['task_id']}: {getattr(exc, 'message', str(exc))}")
+                    if isinstance(exc, _SchemaError):
+                        break
         return report
 
     # -- pull -------------------------------------------------------------
@@ -591,16 +658,16 @@ class FeishuSync:
         local = self._get_project(pid)
         if local is None:
             return 'created' if self._create_project_from_remote(remote_fields, record_id, remote_hash, deadline) else 'skip'
-        local_fields = self._project_fields(local)
+        local_fields = self._project_fields(local, include_owner='负责人' in remote_fields)
         local_hash = self._fields_hash(local_fields)
         if remote_hash == local_hash:
             if not local['feishu_record_id'] or local['feishu_synced_hash'] != remote_hash:
                 self._set_sync('projects', pid, record_id or local['feishu_record_id'], remote_hash, now())
             return 'in_sync'
-        if local_hash == local['feishu_synced_hash']:
+        if self._matches_project_baseline(local, local_fields):
             status = self._update_project_from_remote(pid, remote_fields, record_id, remote_hash, conflicts, deadline)
             return 'conflict' if status == 'conflict' else 'updated'
-        if remote_hash == local['feishu_synced_hash']:
+        if self._matches_project_baseline(local, remote_fields):
             return 'local_only'
         conflicts.append({'entity': 'project', 'id': pid, 'local': local_fields, 'remote': remote_fields})
         return 'conflict'
@@ -694,7 +761,7 @@ class FeishuSync:
         goal = fields['目标与边界']
         status = PROJECT_STATUS_REVERSE.get(fields['状态'][0], 'active') if fields['状态'] else 'active'
         status_note = fields['状态说明']
-        owner = fields['负责人']
+        owner = fields.get('负责人', '')
         return name, key, aliases, goal, status, status_note, owner
 
     def _create_project_from_remote(self, fields, record_id, remote_hash, deadline):
@@ -748,10 +815,13 @@ class FeishuSync:
             if row is None:
                 return 'conflict'
             local = self.w.db().row_to_project(row)
-            if self._fields_hash(self._project_fields(local)) != local['feishu_synced_hash']:
+            local_fields = self._project_fields(local, include_owner='负责人' in fields)
+            if not self._matches_project_baseline(local, local_fields):
                 conflicts.append({'entity': 'project', 'id': pid,
-                                  'local': self._project_fields(local), 'remote': fields})
+                                  'local': local_fields, 'remote': fields})
                 return 'conflict'
+            if '负责人' not in fields:
+                owner = local['owner']
             self._check_project_values_available(conn, pid, name, key, aliases)
             conn.execute(
                 'UPDATE projects SET name=?, name_key=?, aliases_json=?, goal=?, status=?, status_note=?, '

@@ -1,7 +1,7 @@
 """Tests for the decoupled, optional Feishu Bitable sync adapter.
 
 These tests never invoke a real ``lark-cli`` binary: a ``FakeLark`` backend
-implements the tiny subset of the ``+record-list`` / ``+record-upsert`` surface
+implements the subset of the ``+field-list``, ``+record-list`` and ``+record-upsert`` surface
 that :mod:`aiws.feishu_sync` relies on, and local projects/tasks are seeded
 directly into SQLite.
 """
@@ -21,6 +21,7 @@ from aiws.feishu_sync import (
     _normalize_time,
     lark_executable,
 )
+from aiws.service import Service
 
 
 def insert_project(w, pid='PRJ-0001', name='建设', status='active', goal='', status_note='',
@@ -56,6 +57,13 @@ class FakeLark:
 
     def __init__(self, projects=None, tasks=None):
         self.tables = {'projects': dict(projects or {}), 'jobs': dict(tasks or {})}
+        self.schema = {
+            'projects': {'项目ID': 'text', '项目名称': 'text', '别名': 'text', '目标与边界': 'text',
+                         '状态': 'select', '状态说明': 'text', '项目目录': 'text', '负责人': 'text'},
+            'jobs': {'任务ID': 'text', '所属项目ID': 'link', '标题': 'text', '目标': 'text',
+                     '状态': 'select', '进度摘要': 'text', '下一动作': 'text', '等待原因': 'text',
+                     '更新时间': 'datetime', '执行者': 'text'},
+        }
         self.calls = []
         self.next_record = 100
         self.timeout_error = None
@@ -70,13 +78,19 @@ class FakeLark:
         action = argv[2]
         table = argv[argv.index('--table-id') + 1]
         rest = argv[argv.index('--as') + 2:]
+        if action == '+field-list':
+            fields = [{'name': k, 'type': v} for k, v in self.schema[table].items()]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                {'ok': True, 'data': {'fields': fields, 'total': len(fields)}}), stderr='')
         if action == '+record-upsert':
             fields = json.loads(rest[rest.index('--json') + 1])
+            if fields.keys() - self.schema[table].keys():
+                return SimpleNamespace(returncode=1, stdout='', stderr='800030201 not_found')
             record_id = rest[rest.index('--record-id') + 1] if '--record-id' in rest else None
             if record_id is None:
                 record_id = f'rec{self.next_record}'
                 self.next_record += 1
-            self.tables[table][record_id] = {'record_id': record_id, **fields}
+            self.tables[table].setdefault(record_id, {'record_id': record_id}).update(fields)
             return SimpleNamespace(returncode=0, stdout=json.dumps(
                 {'ok': True, 'data': {'record': {'record_id_list': [record_id]}}}), stderr='')
         if action == '+record-list':
@@ -88,6 +102,8 @@ class FakeLark:
                 for key, _op, value in json.loads(rest[rest.index('--filter-json') + 1])['conditions']:
                     rows = [r for r in rows if r.get(key) == value]
             page = rows[offset:offset + limit]
+            projected = {'record_id', *(rest[i+1] for i, arg in enumerate(rest) if arg == '--field-id')}
+            page = [{k: v for k, v in row.items() if k in projected} for row in page]
             dest = Path(cwd) / output
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in page) + ('\n' if page else ''),
@@ -173,6 +189,183 @@ def test_status_counts_and_pending(tmp_path):
 
 
 # -- push --------------------------------------------------------------------
+
+def test_auto_push_with_people_column_retries_parent_then_links_task(tmp_path, monkeypatch):
+    fake = FakeLark()
+    del fake.schema['projects']['负责人']
+    fake.schema['projects']['负责人 (人员 )'] = 'user'
+    monkeypatch.setattr('aiws.feishu_sync._default_runner', fake.runner)
+    svc = Service(tmp_path)
+    svc.call('init')
+    svc.call('sync_feishu', {'action': 'configure', 'base_token': 'tok', 'projects_table': 'projects',
+                             'jobs_table': 'jobs', 'auto_push': True})
+    project = svc.call('manage_project', {'action': 'create', 'name': '建设', 'owner': '本地负责人'})
+    assert 'feishu_warning' not in project
+    assert '负责人' not in fake.tables['projects']['rec100']
+    assert '负责人 (人员 )' not in fake.tables['projects']['rec100']
+    # Simulate a parent created locally while the old adapter was failing.
+    with svc.w.db().connect(write=True) as conn:
+        conn.execute('UPDATE projects SET feishu_record_id=NULL, feishu_synced_hash=NULL')
+    task = svc.call('manage_task', {'action': 'create', 'project_id': project['project_id'], 'title': '实施'})
+    assert 'feishu_warning' not in task
+    assert fake.tables['jobs']['rec101']['所属项目ID'] == [{'id': 'rec100'}]
+    writes = [call[call.index('--table-id') + 1] for call in fake.calls if '+record-upsert' in call]
+    assert writes == ['projects', 'projects', 'jobs']
+
+
+@pytest.mark.parametrize('people_column', ['负责人 (人员 )', '负责人', None])
+def test_owner_conversion_preserves_both_sides_and_incremental_sync(tmp_path, people_column):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, owner='本地')
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    assert sync.push()['pushed_projects'] == 1
+    row = fake.tables['projects']['rec100']
+    assert row.pop('负责人') == '本地'
+    del fake.schema['projects']['负责人']
+    if people_column:
+        fake.schema['projects'][people_column] = 'user'
+        row[people_column] = [{'id': 'ou_person'}]
+    row['目标与边界'] = '远程修改'
+    report = sync.sync('both')
+    assert report['pull']['updated_projects'] == 1
+    assert report['pull']['conflicts'] == []
+    assert report['push']['pushed_projects'] == 0
+    assert sync._get_project('PRJ-0001')['owner'] == '本地'
+    assert sync._get_project('PRJ-0001')['goal'] == '远程修改'
+    assert all('负责人' not in call for call in fake.calls if '+record-list' in call)
+    with w.db().connect(write=True) as conn:
+        conn.execute("UPDATE projects SET owner='新负责人'")
+    assert FeishuSync(w).status()['projects_pending_push'] == 0
+    assert sync.push()['skipped'] == 1
+    with w.db().connect(write=True) as conn:
+        conn.execute("UPDATE projects SET goal='本地修改'")
+    assert sync.push()['pushed_projects'] == 1
+    assert row['目标与边界'] == '本地修改'
+    if people_column:
+        assert row[people_column] == [{'id': 'ou_person'}]
+    assert sync.pull()['conflicts'] == []
+    assert sync._get_project('PRJ-0001')['owner'] == '新负责人'
+
+
+def test_owner_conversion_preserves_local_only_edit_against_old_hash(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, owner='甲')
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    sync.push()
+    del fake.schema['projects']['负责人']
+    with w.db().connect(write=True) as conn:
+        conn.execute("UPDATE projects SET goal='新目标'")
+    report = sync.sync('both')
+    assert report['pull']['conflicts'] == []
+    assert report['push']['pushed_projects'] == 1
+    assert fake.tables['projects']['rec100']['目标与边界'] == '新目标'
+    assert sync.status()['projects_pending_push'] == 0
+
+
+def test_text_owner_remains_bidirectional(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, owner='甲')
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    sync.push()
+    assert fake.tables['projects']['rec100']['负责人'] == '甲'
+    fake.tables['projects']['rec100']['负责人'] = '乙'
+    assert sync.pull()['updated_projects'] == 1
+    assert sync._get_project('PRJ-0001')['owner'] == '乙'
+    with w.db().connect(write=True) as conn:
+        conn.execute("UPDATE projects SET owner='丙'")
+    assert sync.status()['projects_pending_push'] == 1
+    assert sync.push()['pushed_projects'] == 1
+    assert fake.tables['projects']['rec100']['负责人'] == '丙'
+
+
+def test_missing_required_field_blocks_parent_and_unlinked_tasks(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w)
+    insert_project(w, 'PRJ-0002', '乙')
+    insert_task(w)
+    fake = FakeLark()
+    del fake.schema['projects']['目标与边界']
+    sync = make_sync(w, fake)
+    warning = sync.best_effort_push_entity('task', 'JOB-0001')
+    assert 'projects' in warning and '目标与边界' in warning and 'missing' in warning
+    assert len(fake.calls) == 1
+    report = sync.push()
+    assert report['pushed_projects'] == report['pushed_tasks'] == 0
+    assert any('PRJ-0001' in error and 'no Feishu record' in error for error in report['errors'])
+    assert sync.pull()['completed']['projects'] is False
+    assert not any('+record-upsert' in call for call in fake.calls)
+
+
+def test_wrong_table_or_task_link_type_reported_before_write(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, feishu_record_id='rec1')
+    insert_task(w)
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    fake.schema['jobs']['所属项目ID'] = 'text'
+    warning = sync.best_effort_push_entity('task', 'JOB-0001')
+    assert 'jobs' in warning and '所属项目ID' in warning and 'expected link' in warning
+    sync.configure('tok', 'projects', 'projects')
+    warning = sync.best_effort_push_entity('task', 'JOB-0001')
+    assert 'tasks (projects)' in warning and '任务ID' in warning
+    assert not any('+record-upsert' in call for call in fake.calls)
+
+
+def test_task_link_must_target_configured_project_table(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, feishu_record_id='rec1')
+    insert_task(w)
+    fake = FakeLark()
+
+    def runner(argv, cwd, timeout):
+        result = fake.runner(argv, cwd, timeout)
+        if '+field-list' in argv:
+            payload = json.loads(result.stdout)
+            for field in payload['data']['fields']:
+                if field['name'] == '所属项目ID':
+                    field['link_table'] = 'tblElsewhere'
+            result.stdout = json.dumps(payload)
+        return result
+
+    sync = FeishuSync(w, runner=runner)
+    sync.configure('tok', 'tblProjects', 'jobs')
+    warning = sync.best_effort_push_entity('task', 'JOB-0001')
+    assert '所属项目ID links to tblElsewhere, expected tblProjects' in warning
+    assert not fake.tables['jobs']
+
+
+def test_missing_parent_record_id_does_not_mark_synced_or_write_task(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w)
+    insert_task(w)
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+
+    def runner(argv, cwd, timeout):
+        result = fake.runner(argv, cwd, timeout)
+        if '+record-upsert' in argv:
+            result.stdout = '{"ok": true, "data": {}}'
+        return result
+
+    sync.runner = runner
+    assert 'no record ID' in sync.best_effort_push_entity('task', 'JOB-0001')
+    assert not sync._get_project('PRJ-0001')['feishu_synced_hash']
+    assert not fake.tables['jobs']
+    sync.runner = fake.runner
+    assert sync.best_effort_push_entity('task', 'JOB-0001') is None
+    assert len(fake.tables['projects']) == 1
+    assert fake.tables['jobs']['rec101']['所属项目ID'] == [{'id': 'rec100'}]
+
 
 def test_push_incremental_skips_unchanged(tmp_path):
     w = Workspace(tmp_path)
@@ -734,6 +927,7 @@ def test_pull_errors_on_invalid_ndjson_output(tmp_path):
 def test_pull_terminates_on_no_progress_listing(tmp_path):
     w = Workspace(tmp_path)
     w.init()
+    fake = FakeLark()
 
     def runner(argv, cwd, timeout):
         if '+record-list' in argv:
@@ -743,7 +937,7 @@ def test_pull_terminates_on_no_progress_listing(tmp_path):
             dest.write_text('', encoding='utf-8')
             # Server keeps claiming more rows but returns none and no cursor.
             return SimpleNamespace(returncode=0, stdout='{"ok": true, "has_more": true}', stderr='')
-        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr='')
+        return fake.runner(argv, cwd, timeout)
 
     sync = FeishuSync(w, runner=runner)
     sync.configure('tok', 'projects', 'jobs')
