@@ -46,6 +46,7 @@
 - `action`: `status` | `configure` | `push` | `pull` | `both`
 - 配置文件 `.workspace/feishu.json`（`schema_version: 2`），不保存密钥，调用 `lark-cli --as user`。
 - 仅同步人类可读字段，按内容哈希增量收发；双端同时改动时返回 `conflicts` 而不破坏任何一端；受统一 `timeout` 截止时间约束。
+- 推送和拉取通过 `base +field-list` 校验目标表。项目 `owner` 仅映射名为 `负责人` 的文本列，缺少该文本列时从双向同步和增量哈希中排除，保留本地值。必需字段缺失或类型不兼容时停止该表同步，通过 `errors` 或自动推送的 `feishu_warning` 返回表和字段信息。任务仅在取得父项目飞书记录 ID 后推送。
 
 ### 沙箱客户端扩展工具（仅 `--with-fs` 模式暴露）
 - `workspace_write_file(project_id, path, content?, content_base64?, task_id?, expected_hash?)`：写入 `资料/` 或 `工作/`，覆盖前归档旧版至 `.history/`。提供 `expected_hash` 时目标必须仍存在且内容一致，过期写入不会重建已删除文件。
