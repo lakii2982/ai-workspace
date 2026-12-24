@@ -23,7 +23,7 @@ def git(*args):
 
 
 def latest():
-    tags = [tag for tag in git("tag", "--list", "v*").splitlines() if TAG.match(tag)]
+    tags = [tag for tag in git("tag", "--merged", "HEAD", "--list", "v*").splitlines() if TAG.match(tag)]
     if not tags:
         return None, (0, 0, 0)
     tag = max(tags, key=lambda item: tuple(int(part) for part in TAG.match(item).groups()))
@@ -55,12 +55,24 @@ def parse_version(value):
 
 def write(version):
     text = PYPROJECT.read_text(encoding="utf-8")
-    updated, count = re.subn(
-        r'^version = ".*"$', f'version = "{".".join(map(str, version))}"',
-        text, count=1, flags=re.M,
-    )
-    if count != 1:
-        raise SystemExit("engine/pyproject.toml has no version line")
+    target = ".".join(map(str, version))
+    expected = tomllib.loads(text)
+    if "version" not in expected.get("project", {}):
+        raise SystemExit("engine/pyproject.toml has no project version")
+    expected["project"]["version"] = target
+    lines = text.splitlines(keepends=True)
+    in_project = False
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            in_project = line.strip() == "[project]"
+        elif in_project and re.fullmatch(r'version = "[^"]*"', line.rstrip()):
+            lines[index] = line.replace(line.rstrip(), f'version = "{target}"')
+            break
+    else:
+        raise SystemExit("Missing version line in [project]")
+    updated = "".join(lines)
+    if tomllib.loads(updated) != expected:
+        raise SystemExit("Cannot safely update [project].version")
     PYPROJECT.write_text(updated, encoding="utf-8")
 
 

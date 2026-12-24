@@ -1,0 +1,48 @@
+name: Scheduled audit
+
+on:
+  schedule:
+    - cron: '23 20 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: Verify Apple Silicon and install locked dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          uv venv --python 3.12 engine/.venv
+          uv pip install --python engine/.venv/bin/python -r engine/requirements.lock -e engine
+      - run: make test
+      - run: make verify-install
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Compare the full dependency closure with active lock pins
+        shell: bash
+        run: |
+          for platform in linux macos windows; do
+            for version in 3.11 3.12; do
+              opts=(--quiet --python-platform "$platform" --python-version "$version" --no-header --no-annotate)
+              uv pip compile "${opts[@]}" -c engine/requirements.lock --extra test engine/pyproject.toml -o "$RUNNER_TEMP/resolved"
+              uv pip compile "${opts[@]}" --no-deps engine/requirements.lock -o "$RUNNER_TEMP/locked"
+              diff -u "$RUNNER_TEMP/locked" "$RUNNER_TEMP/resolved"
+              cat "$RUNNER_TEMP/locked" >> "$RUNNER_TEMP/all-pins"
+            done
+          done
+          sort -u "$RUNNER_TEMP/all-pins" > "$RUNNER_TEMP/audit.txt"
+      - name: Audit locked packages including Windows-only dependencies
+        run: uvx pip-audit@2.10.1 --no-deps --disable-pip -r "$RUNNER_TEMP/audit.txt"

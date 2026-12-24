@@ -4,6 +4,8 @@
 
 ## 本地准备
 
+开发检查需要 Node.js（CI 使用 22）。`make check-adapters` 可单独检查三个桌面脚本，并用临时绑定验证 Claude 和 DSH。macOS 的 JXA 选择器只检查语法。
+
 ```sh
 ./install.sh "$HOME/AI WorkSpace Dev/Workspace" --agent cli
 make bootstrap
@@ -40,6 +42,12 @@ make check
 ## 数据兼容
 
 `engine/upgrade-schema.txt` 是升级器认可的工作区数据契约，只允许加法变更。需要破坏性变更时，另开 PR：更新 token、在 `engine/aiws/migration.py` 写迁移、补兼容测试，并说明旧版本如何处理。
+
+修改 `engine/upgrade-schema.txt`、`engine/aiws/db.py` 的建表定义、DDL 或 SQLite 版本号时，同一 PR 须同时更新 `engine/aiws/migration.py` 和 `engine/tests/test_migration.py`（或 `test_migration_*.py`）。
+
+## 定时审计
+
+每周日北京时间 04:23 或手动运行 Scheduled audit，独立执行 Apple Silicon 测试与安装冒烟、依赖锁定一致性检查和漏洞审计。它不参与 PR 门禁。依赖检查覆盖 Linux、macOS、Windows 的 Python 3.11 和 3.12，包含测试依赖。
 
 ## 不要提交
 

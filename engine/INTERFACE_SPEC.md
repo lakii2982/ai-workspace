@@ -78,3 +78,13 @@
 ## 3. 错误码
 
 `INVALID_ARGUMENT`、`INVALID_NAME`、`INVALID_SCOPE`、`NOT_FOUND`、`CONFLICT`、`OUT_OF_ROOT`、`INVALID_DATA`、`SCHEMA_UNSUPPORTED`、`PARSE_UNSUPPORTED`、`PARSE_LIMITED`、`PARSE_ERROR`、`ENTRY_UNAVAILABLE`、`INTERNAL_ERROR`。
+
+迁移与升级还可能返回以下错误码。
+
+| 错误码 | 含义 |
+| --- | --- |
+| `REMOTE_UNCERTAIN` | v1 仍有结果未确认的飞书写入。先在 v1 执行 `aiws call reconcile_remote` 并处理待确认记录，再迁移。 |
+| `REMOTE_TIMEOUT` | 迁移读取飞书数据超时。 |
+| `REMOTE_ERROR` | 无法读取飞书表，或远端记录、分页、清单校验失败。 |
+| `UPGRADE_INTERRUPTED` | 启动器已结束本次工作区激活，迁移中止。 |
+| `UPGRADE_BOOTSTRAP_REQUIRED` | 旧版引导程序无法验证 v2 数据，需用 v2 安装器指向原工作区。 |
