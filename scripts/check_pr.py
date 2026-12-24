@@ -3,6 +3,7 @@
 import argparse
 import re
 import subprocess
+import tomllib
 
 TYPES = "feat|fix|refactor|perf|test|docs|chore|build|ci|release"
 TITLE = re.compile(rf"^({TYPES})(\([a-z0-9./-]+\))?!?: .+")
@@ -10,11 +11,22 @@ BRANCH = re.compile(
     rf"^({TYPES}|hotfix|agent)/[a-z0-9._-]+(/[a-z0-9._-]+)*$"
     r"|^(dependabot|renovate)/[a-z0-9._/-]+$"
 )
-VERSION_LINE = re.compile(r"^[+-]version = ")
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
+    return subprocess.check_output(["git", *args], encoding="utf-8").strip()
+
+
+def check_version(branch, base):
+    ancestor = git("merge-base", base, "HEAD")
+
+    def version(ref):
+        return tomllib.loads(git("show", f"{ref}:engine/pyproject.toml"))["project"]["version"]
+
+    old, new = version(ancestor), version("HEAD")
+    if new != old and (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", new)
+                       or branch != f"release/v{new}"):
+        return f"版本号只能由对应的 release/v{new} 版本准备 PR 修改。"
 
 
 def main():
@@ -36,9 +48,8 @@ def main():
     ):
         errors.append("修改了 engine/upgrade-schema.txt，但没有同步 migration.py 或迁移测试。")
     if "engine/pyproject.toml" in files:
-        diff = git("diff", f"{args.base}...HEAD", "--", "engine/pyproject.toml")
-        if any(VERSION_LINE.match(line) for line in diff.splitlines()) and not args.branch.startswith("release/"):
-            errors.append("版本号只由发布工作流修改，普通 PR 不要改 engine/pyproject.toml 的 version。")
+        if error := check_version(args.branch, args.base):
+            errors.append(error)
     forbidden = [
         path for path in files
         if path.startswith(("Workspace/", ".aiws-releases/"))

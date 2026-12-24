@@ -23,7 +23,7 @@ make check
 
 1. 推送分支，`gh pr create --fill`。
 2. 等 CI 全绿：`gh pr checks <编号> --watch`。
-3. `gh pr merge <编号> --squash --delete-branch`。
+3. 版本准备 PR 还需主人在 Orca 同意。由 Agent 执行 `gh pr merge <编号> --squash --delete-branch`。
 
 改动涉及安装、升级或桌面打包时，合并前额外跑 `make verify-install`。
 
@@ -35,7 +35,7 @@ make check
 | preview | `main` | 用 `make verify-install` 在临时目录验收 |
 | stable | 已发布 tag | 用户 `aiws upgrade` 的默认来源 |
 
-发布由 `.github/workflows/release.yml` 每周一自动执行：从 Conventional Commits 推导版本号（`!:` 表示破坏性变更），在 `main` 上创建 `chore(release): vX.Y.Z` 提交和 tag，生成 release notes，并把 `stable` 快进到该提交。紧急发布可手动触发该工作流。
+版本变更走 `release/vX.Y.Z` PR。全绿并取得主人在 Orca 的同意后，由 Agent squash 合入。等 main 的 `ci-gate` 通过后从 main 手动触发 `release.yml`。工作流完成双包干净安装验证和 Draft 资产核验后公开 Release，最后快进 stable。详见 [发布流程](AGENTS.md#发布)。
 
 ## 数据兼容
 
