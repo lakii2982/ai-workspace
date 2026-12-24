@@ -182,9 +182,10 @@ def resolve_channel(channel=None):
             with urlopen(req, timeout=20) as response:
                 sha = json.load(response)['sha']
         except HTTPError as error:
-            if error.code == 404:
+            # A commit lookup alone cannot establish that stable is absent.
+            if error.code == 404 and ref == 'main':
                 continue
-            if error.code == 422 and branch_missing(ref):
+            if error.code in (404, 422) and branch_missing(ref):
                 continue
             raise
         if not re.fullmatch(r'[0-9a-f]{40}', sha):

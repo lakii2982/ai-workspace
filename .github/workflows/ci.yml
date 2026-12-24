@@ -76,7 +76,7 @@ jobs:
           uv venv --python "${{ matrix.python }}" engine/.venv
           uv pip install --python "${{ env.VENV_PYTHON }}" -r engine/requirements.lock -e engine
       - name: Test
-        run: ./${{ env.VENV_PYTHON }} -m pytest engine/tests -q
+        run: ./${{ env.VENV_PYTHON }} -m pytest engine/tests -q -ra
 
   install-smoke:
     runs-on: ${{ matrix.os }}

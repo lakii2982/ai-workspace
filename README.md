@@ -67,6 +67,7 @@ git clone --branch stable https://github.com/lakii2982/ai-workspace.git aiws_cor
 - 在 core 目录中，Windows 双击 `engine\setup-desktop.cmd`，macOS 双击 `engine/setup-desktop.command` 选择工作空间和桌面客户端。
 - 内置办公技能 `aiws-docx` / `aiws-xlsx` 指导 Agent 直接在任务工作稿目录运行本机 `python-docx` / `openpyxl` 编辑真实 Office 文件。
 - 运行 `aiws upgrade` 可从 `stable` 通道升级（设置 `AIWS_CHANNEL=preview` 跟踪 `main`，设置 `AIWS_UPGRADE_SHA=<40位SHA>` 钉住版本）。v2 升级仅备份元数据与记忆（秒级完成），升级后重开桌面会话刷新工具清单。
+  默认通道仅在提交查询返回 404 或 422 且分支查询确认 `stable` 不存在时回退到 `main`。网络故障、服务异常或无法确认分支缺失时会停止升级。
 
 ## 参与开发
 

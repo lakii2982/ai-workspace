@@ -13,6 +13,7 @@ import sys
 import sysconfig
 import tarfile
 import tomllib
+from urllib.error import HTTPError, URLError
 import zipfile
 
 import pytest
@@ -689,3 +690,78 @@ def test_refresh_desktop_regenerates_claude_desktop_bundle_with_fs(tmp_path):
         else:
             launch = archive.read('server/launch').decode('utf-8')
             assert '--with-fs' in launch
+
+
+@pytest.fixture
+def channel_api(monkeypatch):
+    """Replay GitHub responses and fail immediately on any unexpected ref lookup."""
+    monkeypatch.delenv('AIWS_UPGRADE_SHA', raising=False)
+    monkeypatch.delenv('AIWS_CHANNEL', raising=False)
+    responses = []
+
+    def open_ref(request, timeout):
+        assert responses, f'Unexpected request: {request.full_url}'
+        path, response = responses.pop(0)
+        assert request.full_url == f'https://api.github.com/repos/{upgrader.REPOSITORY}/{path}'
+        if isinstance(response, int):
+            raise HTTPError(request.full_url, response, 'test error', {}, None)
+        if isinstance(response, Exception):
+            raise response
+        return io.BytesIO(json.dumps(response).encode())
+
+    monkeypatch.setattr(upgrader, 'urlopen', open_ref)
+    yield responses
+    assert not responses, f'Missing requests: {responses}'
+
+
+def test_upgrade_default_and_preview_channels(channel_api):
+    channel_api.extend([('commits/stable', {'sha': 'a' * 40}), ('commits/main', {'sha': 'b' * 40})])
+    assert upgrader.resolve_channel() == ('a' * 40, 'stable')
+    assert upgrader.resolve_channel('preview') == ('b' * 40, 'main')
+
+
+@pytest.mark.parametrize('code', [404, 422])
+def test_stable_falls_back_only_after_confirmed_absence(channel_api, code):
+    channel_api.extend([('commits/stable', code), ('branches/stable', 404),
+                        ('commits/main', {'sha': 'a' * 40})])
+    assert upgrader.resolve_channel() == ('a' * 40, 'main')
+
+
+@pytest.mark.parametrize('code', [404, 422])
+def test_stable_commit_error_with_existing_branch_never_uses_main(channel_api, code):
+    channel_api.extend([('commits/stable', code), ('branches/stable', {'name': 'stable'})])
+    with pytest.raises(HTTPError) as error:
+        upgrader.resolve_channel()
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize('confirmation', [None, 404, 422])
+@pytest.mark.parametrize('failure', [403, 429, 500, 503, URLError('offline'), TimeoutError('timeout')])
+def test_stable_lookup_failure_never_uses_main(channel_api, confirmation, failure):
+    if confirmation is None:
+        channel_api.append(('commits/stable', failure))
+    else:
+        channel_api.extend([('commits/stable', confirmation), ('branches/stable', failure)])
+    with pytest.raises(HTTPError if isinstance(failure, int) else type(failure)) as error:
+        upgrader.resolve_channel()
+    if isinstance(failure, int):
+        assert error.value.code == failure
+    else:
+        assert error.value is failure
+
+
+def test_stable_invalid_sha_never_uses_main(channel_api):
+    channel_api.append(('commits/stable', {'sha': 'truncated'}))
+    with pytest.raises(ValueError, match='Invalid release SHA'):
+        upgrader.resolve_channel()
+
+
+def test_upgrade_sha_overrides_channel_without_network(channel_api, monkeypatch):
+    monkeypatch.setenv('AIWS_CHANNEL', 'preview')
+    monkeypatch.setenv('AIWS_UPGRADE_SHA', 'b' * 40)
+    assert upgrader.resolve_channel() == ('b' * 40, 'pinned')
+    assert upgrader.resolve_channel('stable') == ('b' * 40, 'pinned')
+    for invalid in ('b' * 39, 'g' * 40, 'b' * 41):
+        monkeypatch.setenv('AIWS_UPGRADE_SHA', invalid)
+        with pytest.raises(ValueError, match='AIWS_UPGRADE_SHA'):
+            upgrader.resolve_channel()
