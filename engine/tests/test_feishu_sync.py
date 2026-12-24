@@ -1217,3 +1217,110 @@ def test_pull_rejects_alias_in_task_tree_and_cleans_up(tmp_path):
     assert sync.pull()['rejected'] == [{'entity': 'task', 'id': 'JOB-0001'}]
     assert not any((base / '资料').iterdir()) and not any((base / '工作').iterdir())
     assert sync._get_task('JOB-0001') is None
+
+
+def test_pull_replays_sparse_overlapping_pages_and_stops_at_terminal_cursor(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    fake = FakeLark()
+    _seed_remote_project(fake, 'rec-a', name='甲')
+    _seed_remote_project(fake, 'rec-b', pid='PRJ-0002', name='乙')
+    first, second = fake.tables['projects'].values()
+    pages = {0: ([first], True, 7), 7: ([], True, 19),
+             19: ([first, second], True, 30), 30: ([], False, 99)}
+    seen = []
+
+    def runner(argv, cwd, timeout):
+        if '+record-list' not in argv or argv[argv.index('--table-id') + 1] != 'projects':
+            return fake.runner(argv, cwd, timeout)
+        offset = int(argv[argv.index('--offset') + 1])
+        assert offset not in seen
+        seen.append(offset)
+        rows, more, cursor = pages[offset]
+        dest = Path(cwd) / argv[argv.index('--output') + 1]
+        dest.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        data = {'has_more': more, 'next_offset': cursor, 'records_count': len(rows)}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'ok': True, 'data': data}), stderr='')
+
+    sync = FeishuSync(w, runner=runner)
+    sync.configure('tok', 'projects', 'jobs')
+    report = sync.pull()
+    assert seen == [0, 7, 19, 30]
+    assert report['completed'] == {'projects': True, 'tasks': True}
+    assert not report['errors'] and not report['conflicts']
+    assert report['created_projects'] == 2 and report['updated_projects'] == 0
+    assert sync._project_id_by_record() == {'rec-a': 'PRJ-0001', 'rec-b': 'PRJ-0002'}
+
+
+def test_pull_skips_missing_and_malformed_links_without_guessing_parent(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    fake = FakeLark()
+    _seed_remote_project(fake)
+    links = [{}, {'所属项目ID': None}, {'所属项目ID': []},
+             {'所属项目ID': [{'name': '建设'}, None, {'id': 'rec-unknown'}]},
+             {'所属项目ID': [{'id': 'rec-proj'}]}]
+    for i, link in enumerate(links, 1):
+        fake.seed('jobs', f'rec-{i}', {'任务ID': f'JOB-{i:04d}', '标题': '任务',
+                                      '状态': [{'label': '进行中'}], **link})
+    sync = make_sync(w, fake)
+    report = sync.pull()
+    assert not report['errors'] and report['created_tasks'] == 1
+    assert [(t['task_id'], t['project_id']) for t in sync._fetch_tasks()] == [('JOB-0005', 'PRJ-0001')]
+
+
+@pytest.mark.parametrize('fields', [None, {'name': '负责人'}, [None], [{'name': ['负责人']}],
+                                    [{'name': '负责人', 'type': 'text'}, {'name': '负责人', 'type': 'user'}]])
+def test_malformed_project_schema_blocks_both_directions(tmp_path, fields):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, owner='本地')
+    fake = FakeLark()
+
+    def runner(argv, cwd, timeout):
+        if '+field-list' in argv and argv[argv.index('--table-id') + 1] == 'projects':
+            payload = {'ok': True, 'data': {'fields': fields}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr='')
+        return fake.runner(argv, cwd, timeout)
+
+    sync = FeishuSync(w, runner=runner)
+    sync.configure('tok', 'projects', 'jobs')
+    report = sync.sync('both')
+    assert report['pull']['completed']['projects'] is False
+    assert report['pull']['errors'] and report['push']['pushed_projects'] == 0
+    assert not any('+record-upsert' in call for call in fake.calls)
+    assert sync._get_project('PRJ-0001')['owner'] == '本地'
+
+
+def test_people_owner_survives_unrequested_user_payload_after_write(tmp_path):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w, owner='本地')
+    fake = FakeLark()
+    fake.schema['projects']['负责人'] = 'user'
+    people = [{'id': 'ou_example', 'name': '甲'}, {'id': 'ou_other', 'name': '乙'}]
+    _seed_remote_project(fake, owner=people)
+
+    def runner(argv, cwd, timeout):
+        response = fake.runner(argv, cwd, timeout)
+        if '+record-list' in argv and '--filter-json' not in argv and 'projects' in argv:
+            # Replay a CLI that also echoes an unrequested people column.
+            dest = Path(cwd) / argv[argv.index('--output') + 1]
+            row = json.loads(dest.read_text(encoding='utf-8'))
+            dest.write_text(json.dumps({**row, '负责人': people}), encoding='utf-8')
+        return response
+
+    sync = FeishuSync(w, runner=runner)
+    sync.configure('tok', 'projects', 'jobs')
+    assert sync.push()['pushed_projects'] == 1
+    remote = fake.tables['projects']['rec-proj']
+    assert remote['负责人'] == people
+    remote['目标与边界'] = '已复核'
+    report = sync.sync('both')
+    assert report['pull']['updated_projects'] == 1 and not report['pull']['errors']
+    assert report['push']['pushed_projects'] == 0
+    local = sync._get_project('PRJ-0001')
+    assert (local['owner'], local['goal']) == ('本地', '已复核')
+    writes = [json.loads(c[c.index('--json') + 1]) for c in fake.calls if '+record-upsert' in c]
+    assert len(writes) == 1 and '负责人' not in writes[0]
+    assert remote['负责人'] == people

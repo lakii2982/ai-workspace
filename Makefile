@@ -15,7 +15,7 @@ check-adapters:
 	@node scripts/check_adapters.mjs
 
 test:
-	@$(PY) -m pytest engine/tests -q
+	@$(PY) -m pytest engine/tests -q -ra
 
 verify-install:
 	@./scripts/verify-install.sh
