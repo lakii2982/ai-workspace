@@ -28,6 +28,16 @@ ENGINE_VERSION = tomllib.loads((ROOT / 'engine/pyproject.toml').read_text(encodi
 V1_BOOTSTRAP_COMMIT = '3275ee0027c61090928d0848a9c048a51ea83609'
 
 
+def test_install_instructions_default_to_stable():
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    guide = (ROOT / 'engine/INSTALL.md').read_text(encoding='utf-8')
+    repo = 'https://github.com/lakii2982/ai-workspace'
+    clone = f'git clone --branch stable {repo}.git aiws_core'
+    assert f'{repo}/archive/refs/heads/stable.zip' in readme
+    assert [line for line in readme.splitlines() if line.startswith('git clone ')] == [clone, clone]
+    assert clone in guide
+
+
 def _make_release_tar(sha: str, *, schema: str = upgrader.SCHEMA, include_runtime=False) -> bytes:
     buf = io.BytesIO()
     prefix = f'ai-workspace-{sha}'

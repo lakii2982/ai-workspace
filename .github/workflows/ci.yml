@@ -94,3 +94,28 @@ jobs:
         env:
           AIWS_UPGRADE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python scripts/verify-install-windows.py
+
+  ci-gate:
+    name: ci-gate
+    needs: [policy, lint, test, install-smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check upstream results
+        env:
+          POLICY: ${{ needs.policy.result }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          INSTALL_SMOKE: ${{ needs.install-smoke.result }}
+        shell: bash
+        run: |
+          echo "event=$GITHUB_EVENT_NAME policy=$POLICY lint=$LINT test=$TEST install-smoke=$INSTALL_SMOKE"
+          if [[ "$LINT" != success || "$TEST" != success || "$INSTALL_SMOKE" != success ]]; then
+            echo "::error::lint, test and install-smoke must all succeed"
+            exit 1
+          fi
+          if [[ "$POLICY" != success && ! ( "$GITHUB_EVENT_NAME" == push && "$POLICY" == skipped ) ]]; then
+            echo "::error::policy must succeed and may only be skipped on push"
+            exit 1
+          fi
