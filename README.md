@@ -2,13 +2,15 @@
 
 让任何 AI 在接入后都能高效管理本地项目资料与任务进度，并在跨会话间可靠续接。项目文件保存在你的本地工作空间，目录本身就是唯一的文件事实来源。
 
-AI WorkSpace **原生支持 Windows**、macOS 和 Linux。Windows 用户无需安装 WSL，解压后双击 `engine\setup-desktop.cmd` 即可选择工作空间和桌面客户端。[下载主分支 ZIP](https://github.com/lakii2982/ai-workspace/archive/refs/heads/main.zip)
+推荐从稳定发布通道 `stable` 安装。想试用尚未发布的改动，可选择开发预览通道 `main`。
+
+AI WorkSpace **原生支持 Windows**、macOS 和 Linux。Windows 用户无需安装 WSL，[下载稳定版 ZIP](https://github.com/lakii2982/ai-workspace/archive/refs/heads/stable.zip) 并解压后，双击 `engine\setup-desktop.cmd` 即可选择工作空间和桌面客户端。
 
 ## 把链接交给你的 Agent
 
 在能操作本机终端的 Agent 中，发送这一句话：
 
-> https://github.com/lakii2982/ai-workspace 帮我安装 AI WorkSpace。请读取仓库的初始化指南，直接在本机执行并验证，完成后带我开始第一个项目。
+> https://github.com/lakii2982/ai-workspace 帮我安装 AI WorkSpace。请读取仓库的初始化指南，克隆 `stable` 分支，在本机安装并验证，完成后带我开始第一个项目。
 
 Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证 CLI 和 MCP。默认安装在 `~/AI WorkSpace/`，也可指定其他数据目录。本地模式无需飞书账号。
 
@@ -37,7 +39,7 @@ Agent 会下载程序、准备 Python 环境、初始化资料目录，并验证
 ```powershell
 New-Item -ItemType Directory -Force "$HOME/AI WorkSpace" | Out-Null
 Set-Location "$HOME/AI WorkSpace"
-git clone https://github.com/lakii2982/ai-workspace.git aiws_core
+git clone --branch stable https://github.com/lakii2982/ai-workspace.git aiws_core
 .\aiws_core\install.cmd -Agent codex
 .\aiws_core\aiws.cmd doctor
 ```
@@ -47,7 +49,7 @@ git clone https://github.com/lakii2982/ai-workspace.git aiws_core
 ```sh
 mkdir -p "$HOME/AI WorkSpace"
 cd "$HOME/AI WorkSpace"
-git clone https://github.com/lakii2982/ai-workspace.git aiws_core
+git clone --branch stable https://github.com/lakii2982/ai-workspace.git aiws_core
 ./aiws_core/install.sh --agent codex
 ./aiws_core/aiws doctor
 ```

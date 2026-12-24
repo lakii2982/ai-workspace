@@ -5,7 +5,7 @@
 用户把仓库链接交给你并要求安装时，在本机终端按以下顺序执行：
 
 1. 检查 `git --version` 和 `uv --version`。缺 uv 时参考 [uv 官方安装说明](https://docs.astral.sh/uv/getting-started/installation/)。
-2. 选定安装根目录（默认 `$HOME/AI WorkSpace`），克隆 `https://github.com/lakii2982/ai-workspace.git` 到 `aiws_core/`。
+2. 选定安装根目录（默认 `$HOME/AI WorkSpace`），在该目录执行 `git clone --branch stable https://github.com/lakii2982/ai-workspace.git aiws_core` 克隆稳定版。
 3. 在安装根目录执行安装命令（安装器自动配置 Python 3.12 依赖、`init`、`doctor` 与 MCP 探针）：
    - Windows PowerShell：`.\aiws_core\install.cmd -Agent codex`
    - macOS / Linux：`./aiws_core/install.sh --agent codex`
