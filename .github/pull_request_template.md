@@ -11,4 +11,4 @@
 - [ ] `make check` 通过
 - [ ] 涉及安装 / 升级 / 桌面打包：`make verify-install` 通过
 - [ ] 新行为有测试，文档已同步
-- [ ] 未修改 `engine/pyproject.toml` 的版本号（发布工作流负责）
+- [ ] 仅 `release/vX.Y.Z` 版本准备 PR 可修改 `engine/pyproject.toml` 的版本号

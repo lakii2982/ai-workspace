@@ -1,126 +1,123 @@
 name: Release
 
 on:
-  schedule:
-    # Monday 09:17 Asia/Shanghai. GitHub cron is UTC.
-    - cron: '17 1 * * 1'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify without publishing
+        type: boolean
+        default: false
+      target_sha:
+        description: Full commit SHA on main (defaults to main at dispatch)
+        type: string
+        default: ''
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  build-and-verify:
     runs-on: ubuntu-latest
-    environment: production
     timeout-minutes: 25
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      sha: ${{ steps.ready.outputs.sha }}
+      version: ${{ steps.ready.outputs.version }}
+    steps:
+      - name: Require dispatch from main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+      - name: Check ancestry, ci-gate, version, changelog and remote refs
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: python scripts/release.py --verify-ready >> "$GITHUB_OUTPUT"
+      - name: Build selected commit with the verifier from main
+        env:
+          TARGET_SHA: ${{ steps.ready.outputs.sha }}
+          VERSION: ${{ steps.ready.outputs.version }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/source" "$TARGET_SHA"
+          uv build "$RUNNER_TEMP/source/engine" --out-dir "$PWD/dist"
+          python scripts/verify_dist.py build "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-dist
+          if-no-files-found: error
+          path: |
+            dist/aiws-${{ steps.ready.outputs.version }}-py3-none-any.whl
+            dist/aiws-${{ steps.ready.outputs.version }}.tar.gz
+            dist/SHA256SUMS.txt
+
+  publish:
+    needs: [build-and-verify]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: write
+      issues: write
+    env:
+      VERSION: ${{ needs.build-and-verify.outputs.version }}
+      TARGET_SHA: ${{ needs.build-and-verify.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
-        id: checkout
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v6
-        id: setup_uv
-      - name: Install locked runtime
-        id: install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-dist
+          path: dist
+      - name: Verify transferred files and remote refs
         run: |
-          uv venv --python 3.12 engine/.venv
-          uv pip install --python engine/.venv/bin/python -r engine/requirements.lock -e engine
-      - name: Test main before releasing
-        id: test
-        run: engine/.venv/bin/python -m pytest engine/tests -q
-      - name: Compute next version
-        id: next
-        run: |
-          version=$(engine/.venv/bin/python scripts/release.py --next)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Publish
-        id: publish
-        if: steps.next.outputs.version != ''
+          python scripts/verify_dist.py check "$VERSION"
+          python scripts/release.py --check-refs "$TARGET_SHA" "$VERSION"
+      - name: Create draft and upload only verified files
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.next.outputs.version }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          engine/.venv/bin/python scripts/release.py --apply "$VERSION"
-          engine/.venv/bin/python scripts/release.py --changelog "$VERSION"
-          git add engine/pyproject.toml engine/CHANGELOG.md
-          git commit -m "chore(release): v$VERSION"
-          git tag "v$VERSION"
-          git push origin HEAD:main
-          git push origin "v$VERSION"
-          git push origin HEAD:stable
-          gh release create "v$VERSION" --generate-notes --title "v$VERSION"
-          (cd engine && uv build)
-          gh release upload "v$VERSION" engine/dist/* --clobber
-      - name: Verify release assets
-        id: assets
-        if: steps.next.outputs.version != ''
+          gh release create "v${VERSION}" --draft --target "${TARGET_SHA}" --generate-notes --title "v${VERSION}" \
+            "dist/aiws-${VERSION}-py3-none-any.whl" "dist/aiws-${VERSION}.tar.gz" dist/SHA256SUMS.txt
+      - name: Verify remote draft target, names and SHA-256 digests
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.next.outputs.version }}
         run: |
-          names=$(gh release view "v$VERSION" --json assets --jq '.assets[].name')
-          printf '%s\n' "$names"
-          has_wheel=false
-          has_sdist=false
-          while IFS= read -r name; do
-            case "$name" in
-              *.whl) has_wheel=true ;;
-              *.tar.gz) has_sdist=true ;;
-            esac
-          done <<< "$names"
-          if [ "$has_wheel" != true ] || [ "$has_sdist" != true ]; then
-            echo "Release v$VERSION is missing a wheel or sdist asset" >&2
-            exit 1
-          fi
-      # failure() keeps this to real failures and leaves the job's original
-      # failed conclusion intact; continue-on-error ensures a reporting error
-      # never masks (or replaces) the step that actually failed.
+          url=$(gh release view "v${VERSION}" --json apiUrl --jq .apiUrl)
+          gh api "$url" | python scripts/verify_dist.py draft "$VERSION" --sha "$TARGET_SHA"
+          python scripts/release.py --check-refs "$TARGET_SHA" "$VERSION"
+      - name: Publish draft and confirm tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "v${VERSION}" --draft=false
+          test "$(git ls-remote --refs origin "refs/tags/v${VERSION}" | cut -f1)" = "$TARGET_SHA"
+      - name: Fast-forward stable
+        run: git push origin "${TARGET_SHA}:refs/heads/stable"
       - name: Report release failure
-        id: report_failure
         if: failure()
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.next.outputs.version }}
-          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
-          SETUP_UV_OUTCOME: ${{ steps.setup_uv.outcome }}
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
-          TEST_OUTCOME: ${{ steps.test.outcome }}
-          NEXT_OUTCOME: ${{ steps.next.outcome }}
-          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
-          ASSETS_OUTCOME: ${{ steps.assets.outcome }}
         run: |
-          steps=(
-            "Checkout=$CHECKOUT_OUTCOME"
-            "Set up uv=$SETUP_UV_OUTCOME"
-            "Install locked runtime=$INSTALL_OUTCOME"
-            "Test main before releasing=$TEST_OUTCOME"
-            "Compute next version=$NEXT_OUTCOME"
-            "Publish=$PUBLISH_OUTCOME"
-            "Verify release assets=$ASSETS_OUTCOME"
-          )
-          failed_step="unknown"
-          for entry in "${steps[@]}"; do
-            if [ "${entry##*=}" = "failure" ]; then
-              failed_step="${entry%%=*}"
-              break
-            fi
-          done
-          version="${VERSION:-unknown}"
-          gh issue create \
-            --title "Release v$version failed at $failed_step" \
-            --body "The release workflow failed.
-
-          - Version: v$version
-          - Failed step: $failed_step
-          - Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-          - Commit: $GITHUB_SHA"
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Release v$VERSION failed" \
+            --body "Inspect draft, tag and stable before retrying $TARGET_SHA. Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
