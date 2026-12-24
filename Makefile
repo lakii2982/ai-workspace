@@ -1,15 +1,18 @@
 PY := engine/.venv/bin/python
 RUFF := uvx ruff@0.17.6
 
-.PHONY: bootstrap check test lint verify-install release-dry
+.PHONY: bootstrap check test lint check-adapters verify-install release-dry
 
 bootstrap:
 	@./scripts/bootstrap.sh
 
 check: lint test
 
-lint:
+lint: check-adapters
 	@$(RUFF) check --select E9,F --output-format concise engine scripts
+
+check-adapters:
+	@node scripts/check_adapters.mjs
 
 test:
 	@$(PY) -m pytest engine/tests -q

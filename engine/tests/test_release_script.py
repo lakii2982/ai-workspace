@@ -147,3 +147,65 @@ def test_fingerprint_normalizes_crlf(tmp_path):
     state = make_state(tmp_path)
     assert sync_rules(path, DEFAULT, state) is False
     assert managed_rules_digest(state) == rules_digest(DEFAULT.encode("utf-8"))
+
+
+@pytest.mark.parametrize("subjects,expected", [
+    (["fix: bug", "feat(db)!: break"], (2, 0, 0)),
+    (["refactor!: break"], (2, 0, 0)),
+    (["fix: bug", "feat: add"], (1, 3, 0)),
+    (["perf(sql): speed up"], (1, 3, 0)),
+    (["fix(cli): bug"], (1, 2, 4)),
+    (["refactor: simplify"], (1, 2, 4)),
+    (["chore: cleanup"], None),
+    ([], None),
+])
+def test_next_version(subjects, expected):
+    assert release.next_version((1, 2, 3), subjects) == expected
+
+
+def test_next_ignores_unmerged_tag(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    git = release.git
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "commit.gpgSign", "false")
+    git("config", "tag.gpgSign", "false")
+    git("commit", "--allow-empty", "-m", "chore: initial")
+    git("tag", "v1.2.3")
+    git("switch", "-c", "other")
+    git("commit", "--allow-empty", "-m", "feat!: unrelated")
+    git("tag", "v99.0.0")
+    git("switch", "main")
+    git("commit", "--allow-empty", "-m", "fix: on main")
+    monkeypatch.setattr(sys, "argv", ["release.py", "--next"])
+    release.main()
+    assert capsys.readouterr().out.strip() == "1.2.4"
+
+
+def test_apply_targets_project_only(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "pyproject.toml"
+    original = '[tool.example]\nversion = "9"\n[project]\nversion = "1.2.3"\n'
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(release, "PYPROJECT", path)
+    monkeypatch.setattr(sys, "argv", ["release.py", "--apply", "1.3.0", "--dry-run"])
+    release.main()
+    assert capsys.readouterr().out.strip() == "1.3.0"
+    assert path.read_text(encoding="utf-8") == original
+    monkeypatch.setattr(sys, "argv", ["release.py", "--apply", "1.3.0"])
+    release.main()
+    assert path.read_text(encoding="utf-8") == original.replace("1.2.3", "1.3.0")
+
+
+@pytest.mark.parametrize("version,source", [
+    ("1.2.03", '[project]\nversion = "1.2.0"'),
+    ("1.2.3", '[project]\nname = "test"\n[tool.example]\nversion = "9"'),
+])
+def test_bad_apply_never_writes(tmp_path, monkeypatch, version, source):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(release, "PYPROJECT", path)
+    monkeypatch.setattr(sys, "argv", ["release.py", "--apply", version])
+    with pytest.raises(SystemExit):
+        release.main()
+    assert path.read_text(encoding="utf-8") == source
