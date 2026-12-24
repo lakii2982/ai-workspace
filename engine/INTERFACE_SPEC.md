@@ -11,6 +11,8 @@
 ### MCP 启动参数
 - 默认：`aiws --mcp`（等价 `stdio` 传输，8 个核心领域工具；附加 `--with-fs` 启用 2 个沙箱文件工具）。
 - 常驻共享 HTTP 模式：`aiws --mcp --transport streamable-http --host 127.0.0.1 --port 18761 [--path /mcp] [--with-fs]`（默认无状态 `stateless_http=True`，平滑重启升级不失效客户端会话；如需有状态会话可加 `--stateful-http`）。亦支持通过环境变量 `AIWS_MCP_TRANSPORT`、`AIWS_MCP_HOST`、`AIWS_MCP_PORT`、`AIWS_MCP_PATH`、`AIWS_MCP_STATEFUL_HTTP` 配置。
+- HTTP 默认仅在回环地址允许免鉴权。其他监听地址必须显式指定 `AIWS_MCP_AUTH_TOKEN` 或 `--auth-token`（命令行优先）。设置后每次请求须传 `Authorization: Bearer <token>`，未通过返回 HTTP 401。工具的同步业务调用在线程中执行。
+- stdio 可用 `AIWS_MCP_IDLE_EXIT_SECONDS` 设置闲置自退秒数（默认 `0` 关闭）。运行中的工具不计入闲置时间，宿主须支持重连。
 
 ## 1. MCP 工具（默认 8 个核心工具 + `--with-fs` 2 个沙箱文件工具）
 
@@ -44,11 +46,11 @@
 ### `publish_deliverable(action, project_id, task_id?, source?, name?, note='', sent_to='', pub_id?, limit=20, offset=0)`
 - `action`: `publish` | `record_sent` | `list`
 - `publish` 校验源文件在任务 `工作/` 下，原子发布到 `成果/<task_dir>/`，覆盖同名旧版前自动归档到 `历史版本/<stem>_<sha[:12]><ext>`，并写入 `publications` 台账。归档指针挂在它代表的旧版本上；轻量 `publication_intents` 用于进程中断后的账本自动补齐，不重写业务字节。
-- `record_sent` 记录外部发送对象 `sent_to` 与时间戳；`list` 分页列出发布记录及 `live_exists` / `live_matches`，可区分文件存在与内容仍是该发布版本。
+- `record_sent` 记录外部发送对象 `sent_to` 与时间戳；`list` 分页列出发布记录及 `live_exists` / `live_matches`，可区分文件存在与内容仍是该发布版本。列表复用相同 `(mtime_ns, size)` 的文件快照，发布和恢复时始终检查实际内容。无法恢复的意图保留在库中，列表通过 `pending_recovery` 返回发布 ID、状态和错误原因，其他记录可继续处理。
 
 ### `search_documents(query, project_id?, include_public=false, include_drafts=false, limit=20, offset=0)`
 - 基于 `(mtime_ns, size)` 增量更新 `aiws.sqlite` 索引；`include_public=true` 同时索引 `公共资料/`（及兼容旧目录 `公司知识/`、`专业知识/`）；默认跳过 `工作/`，传 `include_drafts=true` 时单独索引。
-- 检索按工作区相对路径和分块 ID 排序。所有查询词须在标题或正文中匹配，过滤后再计算 `total` 和分页。越界页返回空 `matches`、实际总数、`has_more=false` 和 `next_offset=null`。
+- 检索按工作区相对路径和分块 ID 排序。读取和解析文件时不持 SQLite 写锁，每个文件的索引独立提交，单条数据错误通过 `warnings` 返回。所有查询词须在标题或正文中匹配，过滤后再计算 `total` 和分页。越界页返回空 `matches`、实际总数、`has_more=false` 和 `next_offset=null`。
 - 支持 `.md`、`.txt`、`.html`/`.htm`、`.docx`、`.xlsx`、`.pdf` 及中文 1–2 字查询。
 
 ### `read_document(path, project_id?, start=1, count=100, sheet?, compare_to?, max_chars=32000)`
@@ -60,6 +62,7 @@
 - 配置文件 `.workspace/feishu.json`（`schema_version: 2`），不保存密钥，调用 `lark-cli --as user`。
 - 仅同步人类可读字段，按内容哈希增量收发；双端同时改动时返回 `conflicts` 而不破坏任何一端；受统一 `timeout` 截止时间约束。
 - 推送和拉取通过 `base +field-list` 校验目标表。项目 `owner` 仅映射名为 `负责人` 的文本列，缺少该文本列时从双向同步和增量哈希中排除，保留本地值。必需字段缺失或类型不兼容时停止该表同步，通过 `errors` 或自动推送的 `feishu_warning` 返回表和字段信息。任务仅在取得父项目飞书记录 ID 后推送。
+- 拉取按行校验项目和任务 ID、状态及目录安全性，非法记录进入 `rejected` 并保留本地数据。富文本取文本内容，无法解析的任务更新时间沿用本地时间，新任务使用当前时间。
 
 ### 沙箱客户端扩展工具（仅 `--with-fs` 模式暴露）
 - `workspace_write_file(project_id, path, content?, content_base64?, task_id?, expected_hash?)`：写入 `资料/` 或 `工作/`，覆盖前归档旧版至 `.history/`。提供 `expected_hash` 时目标必须仍存在且内容一致，过期写入不会重建已删除文件。
@@ -69,6 +72,8 @@
 
 - 常用命令：`init`、`migrate`、`doctor [--fast]`、`backup [--metadata-only]`、`restore --params JSON`、`project create|list|get|update`、`task|job create|list|get|update`、`search --query ... [--project ...] [--public] [--drafts]`、`feishu status|sync`、`call <op> --params JSON`。
 - 数据契约：工作区 `config.json` 与 SQLite `user_version` 为 2；`engine/upgrade-schema.txt` 保留 `employee-additive-v1` 作为旧启动器跨版本引导兼容标记，不再用于表示工作区数据版本。检测到 `schema_version == 1` 时，`init` 与所有业务操作在排他锁下强制执行 `Migration.migrate_v1_to_v2()`（先备份元数据到 `.workspace/migrations/`，活跃飞书全量拉取并以其 canonical 数据为准，ID 不符/损坏任务隔离至 `.workspace/migrations/quarantined/`，事务失败整库回滚），成功后写入 `schema_version: 2`。旧版 `aiws upgrade` 通过受控 CLI 验证委托、恢复引导与 durable undo 完成一键升级。
+
+迁移时损坏或非法的会话、发送记录和场景也会逐条复制到隔离目录，保留原件。重复的 `sent_id` 自动分配新发布 ID。详见 `.workspace/migrations/v1-to-v2-report.json` 的 `quarantined` 与 `warnings`。
 
 ## 3. 错误码
 

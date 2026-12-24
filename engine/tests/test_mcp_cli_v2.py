@@ -430,3 +430,119 @@ def test_mcp_streamable_http_stateless_and_restart_resilient(tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize('legacy', ['0', '1'])
+def test_http_bearer_auth_and_concurrent_tools(monkeypatch, legacy):
+    import threading
+    from aiws import mcp_server
+
+    monkeypatch.delenv('AIWS_MCP_AUTH_TOKEN', raising=False)
+    monkeypatch.setenv('AIWS_MCP_LEGACY_OUTPUT', legacy)
+    args = ['--transport', 'streamable-http', '--host']
+    for host in ('0.0.0.0', '::', 'example.org'):
+        with pytest.raises(SystemExit):
+            parse_args([*args, host])
+    for host in ('localhost', '::1', '127.0.0.1'):
+        assert not parse_args([*args, host]).auth_token
+    monkeypatch.setenv('AIWS_MCP_AUTH_TOKEN', 'test-token')
+    parsed = parse_args([*args, '0.0.0.0'])
+    assert parse_args([*args, '0.0.0.0', '--auth-token', 'override']).auth_token == 'override'
+    with pytest.raises(SystemExit):
+        parse_args([*args, '0.0.0.0', '--auth-token', ' '])
+    started, release = threading.Event(), threading.Event()
+
+    def invoke(operation, params):
+        if operation == 'sync_feishu':
+            started.set()
+            assert release.wait(5), 'other requests blocked behind the synchronous worker'
+        return {'ok': True, 'result': {'operation': operation}}
+
+    monkeypatch.setattr(mcp_server, 'invoke', invoke)
+
+    async def exercise():
+        server = mcp_server.build_server(host=parsed.host, auth_token=parsed.auth_token)
+        app = server.streamable_http_app()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='http://test',
+            headers={'Accept': 'application/json, text/event-stream'},
+        ) as client:
+            for headers in ({}, {'Authorization': 'Bearer wrong'}, {'Authorization': 'Basic test-token'}):
+                response = await client.post('/mcp', headers=headers, json={})
+                assert response.status_code == 401 and response.headers['www-authenticate'] == 'Bearer'
+            client.headers['Authorization'] = 'Bearer test-token'
+
+            async def call(name, request_id):
+                response = await client.post('/mcp', json={
+                    'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
+                    'params': {'name': name, 'arguments': {}},
+                })
+                assert response.status_code == 200
+                assert name in response.text and 'isError":true' not in response.text
+
+            slow = asyncio.create_task(call('sync_feishu', 1))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                await asyncio.wait_for(call('workspace_context', 2), 2)
+                assert not slow.done()
+            finally:
+                release.set()
+                await slow
+
+    asyncio.run(exercise())
+
+
+def test_stdio_idle_exit_allows_long_calls_and_resets_on_requests(tmp_path, monkeypatch):
+    monkeypatch.delenv('AIWS_MCP_IDLE_EXIT_SECONDS', raising=False)
+    assert parse_args([]).idle_seconds == 0
+    monkeypatch.setenv('AIWS_MCP_IDLE_EXIT_SECONDS', '0')
+    assert parse_args([]).idle_seconds == 0
+    monkeypatch.setenv('AIWS_MCP_IDLE_EXIT_SECONDS', 'nan')
+    with pytest.raises(SystemExit):
+        parse_args([])
+    assert parse_args(['--transport', 'streamable-http']).idle_seconds == 0
+
+    async def exercise():
+        code = """
+import time
+from aiws import mcp_server
+def invoke(*args):
+    time.sleep(1.2)
+    return {'ok': True, 'result': {'done': True}}
+mcp_server.invoke = invoke
+mcp_server.main()
+"""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, '-X', 'utf8', '-c', code,
+            env={**os.environ, 'AIWS_MCP_IDLE_EXIT_SECONDS': '0.8', 'AIWS_WORKSPACE': str(tmp_path)},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+        async def request(method, params, request_id=None):
+            message = {'jsonrpc': '2.0', 'method': method, 'params': params}
+            if request_id is not None:
+                message['id'] = request_id
+            proc.stdin.write((json.dumps(message) + '\n').encode())
+            await proc.stdin.drain()
+            if request_id is not None:
+                response = json.loads(await asyncio.wait_for(proc.stdout.readline(), 10))
+                assert response['id'] == request_id
+                return response['result']
+
+        try:
+            await request('initialize', {'protocolVersion': '2025-03-26', 'capabilities': {},
+                                         'clientInfo': {'name': 'test', 'version': '1'}}, 1)
+            await request('notifications/initialized', {})
+            result = await request('tools/call', {'name': 'workspace_context', 'arguments': {}}, 2)
+            assert json.loads(result['content'][0]['text'])['result']['done']
+            await asyncio.sleep(0.45)
+            assert (await request('tools/list', {}, 3))['tools']
+            await asyncio.sleep(0.45)
+            assert proc.returncode is None
+            assert await asyncio.wait_for(proc.wait(), 5) == 0  # host still holds stdin open
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.communicate()
+
+    asyncio.run(exercise())

@@ -10,6 +10,7 @@ import difflib
 import io
 import os
 import re
+import sqlite3
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
@@ -646,6 +647,7 @@ class Retrieval:
                 data = read_shared_bytes(path)
                 sha = sha256_bytes(data)
                 chunks, warns = extract_bytes(data, path.suffix)
+                del data
                 warning = '; '.join(warns)
         except Error as exc:
             status, warning, chunks = 'error', f'{exc.code}: {exc.message}', []
@@ -654,22 +656,28 @@ class Retrieval:
             return f'Cannot read file: {type(exc).__name__}'
         title = Path(rel).name
         title_fts = cjk_index_text(title)
-        self._delete_path(conn, root_key, rel)
-        conn.execute(
-            'INSERT INTO doc_files(root_key, rel_path, mtime_ns, size, sha256, status, warning, indexed_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            (root_key, rel, info.st_mtime_ns, info.st_size, sha, status, warning, now()),
-        )
-        for locator, text in chunks:
-            for k, piece in enumerate(_split_text(text), 1):
+        # Keep the read, extraction and tokenization outside BEGIN IMMEDIATE.
+        # Only one document's parsed representation survives until commit.
+        rows = [(locator if k == 1 else f'{locator}#{k}', piece, cjk_index_text(piece))
+                for locator, text in chunks for k, piece in enumerate(_split_text(text), 1)]
+        del chunks
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._delete_path(conn, root_key, rel)
+            conn.execute(
+                'INSERT INTO doc_files(root_key, rel_path, mtime_ns, size, sha256, status, warning, indexed_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                (root_key, rel, info.st_mtime_ns, info.st_size, sha, status, warning, now()),
+            )
+            for location, piece, tokens in rows:
                 cur = conn.execute(
                     'INSERT INTO doc_chunks(root_key, rel_path, title, locator, text, sha256) VALUES (?, ?, ?, ?, ?, ?)',
-                    (root_key, rel, title, locator if k == 1 else f'{locator}#{k}', piece, sha),
+                    (root_key, rel, title, location, piece, sha),
                 )
                 cid = cur.lastrowid
                 conn.execute(
                     'INSERT INTO doc_fts(rowid, chunk_id, root_key, title, text) VALUES (?, ?, ?, ?, ?)',
-                    (cid, cid, root_key, title_fts, cjk_index_text(piece)),
+                    (cid, cid, root_key, title_fts, tokens),
                 )
         return warning
 
@@ -704,10 +712,19 @@ class Retrieval:
                     stale.extend(self._orphan_paths(conn))
             if stale or pending:
                 with self.w.db().connect(write=True) as conn:
-                    for root_key, rel in stale:
-                        self._delete_path(conn, root_key, rel)
+                    # Reuse the connection, not its initial writer transaction.
+                    conn.commit()
+                    for start in range(0, len(stale), 32):
+                        with conn:
+                            conn.execute('BEGIN IMMEDIATE')
+                            for root_key, rel in stale[start:start + 32]:
+                                self._delete_path(conn, root_key, rel)
                     for root_key, rel, path, info in pending:
-                        warnings[root_key, rel] = self._index_file(conn, root_key, rel, path, info)
+                        try:
+                            warnings[root_key, rel] = self._index_file(conn, root_key, rel, path, info)
+                        except (sqlite3.IntegrityError, sqlite3.DataError, ValueError, RuntimeError) as exc:
+                            # The per-file transaction restored the old rows. Retry on the next scan.
+                            warnings[root_key, rel] = f'Index failed: {type(exc).__name__}: {exc}'
         messages = [f'{rel}: {warning}' for (_, rel), warning in warnings.items() if warning]
         if len(messages) > MAX_WARNINGS:
             extra = len(messages) - MAX_WARNINGS

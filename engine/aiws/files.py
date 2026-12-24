@@ -14,7 +14,6 @@ from .platform_runtime import (
     is_alias_stat,
     is_path_alias,
     move_file_no_replace,
-    read_shared_bytes,
     replace_file,
 )
 from .projects import Projects, page, require_text, validate_pagination
@@ -248,10 +247,10 @@ class Files:
             changes.append({'path': path, 'change': change})
         return changes, current
 
-    def _history_target(self, project_path: str, target: Path, data: bytes) -> Path:
+    def _history_target(self, project_path: str, target: Path, file_hash: str) -> Path:
         rel = target.relative_to(self.w.root / project_path)
         timestamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        stem = f'{rel.stem}_{timestamp}_{sha256_bytes(data)[:10]}'
+        stem = f'{rel.stem}_{timestamp}_{file_hash[:10]}'
         history = Path(project_path) / '.history' / rel.parent / f'{stem}{rel.suffix}'
         return self._guard_path(history)
 
@@ -259,9 +258,9 @@ class Files:
         target_path = self._guard_path(target_path.relative_to(self.w.root))
         if not target_path.is_file():
             return None
-        data = read_shared_bytes(target_path)
-        archived = self._history_target(project_path, target_path, data)
-        atomic(archived, data)
+        file_hash = digest(target_path)
+        archived = self._history_target(project_path, target_path, file_hash)
+        atomic(archived, target_path, expected_hash=file_hash)
         return archived.relative_to(self.w.root).as_posix()
 
     def _path(self, project: dict, value: str, task: dict | None, *, bare_draft=True) -> Path:
@@ -339,21 +338,34 @@ class Files:
 
     def _recover_publications_locked(self) -> list[dict]:
         pending = []
-        with self.w.db().connect(write=True) as conn:
-            rows = conn.execute('SELECT payload_json FROM publication_intents ORDER BY created_at').fetchall()
-            for row in rows:
+        db = self.w.db()
+        with db.connect() as conn:
+            rows = conn.execute('SELECT * FROM publication_intents ORDER BY created_at').fetchall()
+        for row in rows:
+            try:
                 payload = json.loads(row['payload_json'])
+                if any(payload[key] != row[key] for key in ('pub_id', 'project_id', 'task_id')):
+                    raise Error('INVALID_DATA', 'Publication intent identity mismatch')
+                if not isinstance(payload['file_hash'], str) or not payload['file_hash']:
+                    raise Error('INVALID_DATA', 'Missing publication hash')
                 target = self._guard_path(Path(payload['target_path']))
                 actual = self._target_hash(target)
                 if actual == payload['file_hash']:
-                    self._finish_publication(conn, payload)
-                elif actual == payload.get('old_hash'):
-                    # The process stopped before replacing the target. No ledger
-                    # repair is needed and the intent is safe to discard.
-                    conn.execute('DELETE FROM publication_intents WHERE pub_id = ?', (payload['pub_id'],))
+                    with db.connect(write=True) as conn:
+                        self._finish_publication(conn, payload)
+                elif actual == payload['old_hash']:
+                    # The process stopped before replacing the live target.
+                    with db.connect(write=True) as conn:
+                        conn.execute('DELETE FROM publication_intents WHERE pub_id = ?', (row['pub_id'],))
                 else:
-                    pending.append({'pub_id': payload['pub_id'], 'target_path': payload['target_path'],
-                                    'expected_hash': payload['file_hash'], 'state': 'target_changed_or_missing'})
+                    pending.append({'pub_id': row['pub_id'], 'target_path': payload['target_path'],
+                                    'expected_hash': payload['file_hash'], 'state': 'target_changed_or_missing',
+                                    'error': 'Live target differs from both recorded versions'})
+            except Exception as exc:
+                # Preserve the intent for diagnosis. The per-row transaction has
+                # rolled back any partial ledger or checkpoint changes.
+                pending.append({'pub_id': row['pub_id'], 'state': 'recovery_failed',
+                                'error': f'{type(exc).__name__}: {exc}'})
         return pending
 
     def _recover_publications(self) -> list[dict]:
@@ -366,7 +378,7 @@ class Files:
         require_text(note, 'Note')
         require_text(sent_to, 'Recipient')
         db = self.w.db()
-        original, finished = None, False
+        archive, replacing = None, False
         target = file_hash = None
         old_hash = None
         created_archive, pub_id = None, 'PUB-' + uuid.uuid4().hex[:12]
@@ -375,7 +387,7 @@ class Files:
             try:
                 # Commit a compact intent before replacing the live file. If the
                 # process dies, list/publish can finish the ledger from this row.
-                with db.connect(write=True) as conn:
+                with db.connect() as conn:
                     project = Projects(self.w)._get(conn, project_id)
                     task = self._task(conn, project_id, task_id)
                     dirs = self.task_directories(project, task)
@@ -388,25 +400,23 @@ class Files:
                     target_name = _filename(source_path.name if name is None or name == '' else name)
                     target = self._guard_path(Path(dirs['deliverables_dir'], target_name))
                     target_relative = target.relative_to(self.w.root).as_posix()
-                    if any(item['target_path'] == target_relative for item in pending):
+                    if any(item.get('target_path') == target_relative for item in pending):
                         raise Error('CONFLICT', 'Resolve the interrupted publication for this target first')
-                    data = read_shared_bytes(source_path)
-                    file_hash = sha256_bytes(data)
+                    file_hash = digest(source_path)
                     archived_path, previous_pub_ids = None, []
                     if target.exists():
                         if not target.is_file():
                             raise Error('CONFLICT', 'Publication target is not a regular file')
-                        original = read_shared_bytes(target)
-                        if original != data:
-                            old_hash = sha256_bytes(original)
+                        old_hash = digest(target)
+                        if old_hash != file_hash:
                             relative = Path(dirs['deliverables_dir'], '历史版本',
                                             f'{target.stem}_{old_hash[:12]}{target.suffix}')
                             archive = self._guard_path(relative)
                             if archive.exists():
-                                if not archive.is_file() or read_shared_bytes(archive) != original:
+                                if not archive.is_file() or digest(archive) != old_hash:
                                     raise Error('CONFLICT', 'Publication archive already contains different bytes')
                             else:
-                                atomic(archive, original, sync=True)
+                                atomic(archive, target, sync=True, expected_hash=old_hash)
                                 created_archive = archive
                             archived_path = relative.as_posix()
                             for row in conn.execute(
@@ -431,38 +441,38 @@ class Files:
                                'file_hash': file_hash, 'old_hash': old_hash, 'archived_path': archived_path,
                                'previous_pub_ids': previous_pub_ids, 'note': note, 'sent_to': sent_to,
                                'published_at': stamp}
+                with db.connect(write=True) as conn:
                     conn.execute(
                         'INSERT INTO publication_intents(pub_id, project_id, task_id, payload_json, created_at) '
                         'VALUES (?, ?, ?, ?, ?)',
                         (pub_id, project_id, task_id, json.dumps(payload, ensure_ascii=False), stamp),
                     )
-                if original != data:
-                    atomic(target, data, sync=True)
+                if old_hash != file_hash:
+                    if self._target_hash(target) != old_hash:
+                        raise Error('CONFLICT', 'Publication target changed before replacement')
+                    replacing = True
+                    atomic(target, source_path, sync=True, expected_hash=file_hash)
                 with db.connect(write=True) as conn:
                     result = self._finish_publication(conn, payload)
-                finished = True
             except BaseException:
                 # Ordinary exceptions are compensated immediately. A hard process
                 # exit skips this block and is handled by _recover_publications().
-                if not finished:
-                    # atomic() may replace the file and then fail during directory
-                    # fsync. Inspect the disk instead of trusting its return path.
-                    current = self._target_hash(target) if target is not None else None
-                    if target is not None and current == file_hash and current != old_hash:
-                        try:
-                            if original is None:
-                                target.unlink(missing_ok=True)
-                            else:
-                                atomic(target, original, sync=True)
-                        except OSError:
-                            pass
-                        current = self._target_hash(target)
-                    rollback_safe = target is None or current == old_hash
-                    if rollback_safe:
-                        with db.connect(write=True) as conn:
-                            conn.execute('DELETE FROM publication_intents WHERE pub_id = ?', (pub_id,))
-                        if created_archive is not None:
-                            created_archive.unlink(missing_ok=True)
+                # atomic() can fail after replacement during directory fsync.
+                current = self._target_hash(target) if replacing else old_hash
+                if replacing and current == file_hash:
+                    try:
+                        if old_hash is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            atomic(target, archive, sync=True, expected_hash=old_hash)
+                    except (OSError, Error):
+                        pass
+                    current = self._target_hash(target)
+                if current == old_hash:
+                    with db.connect(write=True) as conn:
+                        conn.execute('DELETE FROM publication_intents WHERE pub_id = ?', (pub_id,))
+                    if created_archive is not None:
+                        created_archive.unlink(missing_ok=True)
                 raise
         return result
 
@@ -515,8 +525,31 @@ class Files:
                     f'SELECT * FROM publications WHERE {where} '
                     'ORDER BY published_at DESC, rowid DESC LIMIT ? OFFSET ?', (*args, limit, offset),
                 )]
+            paths = {item['target_path'] for item in items}
+            snapshots = {}
+            if paths:
+                placeholders = ','.join('?' for _ in paths)
+                snapshots = {row['rel_path']: row for row in conn.execute(
+                    f'SELECT rel_path, mtime_ns, size, sha256 FROM file_snapshots '
+                    f'WHERE project_id=? AND rel_path IN ({placeholders})', (project_id, *paths),
+                )}
+        live = {}
         for item in items:
-            live_hash = self._target_hash(self.w.root / item['target_path'])
+            relative = item['target_path']
+            if relative not in live:
+                cached = snapshots.get(relative)
+                try:
+                    path = self._guard_path(Path(relative))
+                    info = path.stat()
+                    if (cached and stat.S_ISREG(info.st_mode)
+                            and (cached['mtime_ns'], cached['size']) == (info.st_mtime_ns, info.st_size)):
+                        live[relative] = cached['sha256']
+                    else:
+                        live[relative] = self._target_hash(path)
+                except (FileNotFoundError, NotADirectoryError, Error):
+                    # A displaced or aliased target is no longer a managed live file.
+                    live[relative] = None
+            live_hash = live[relative]
             item['live_exists'] = live_hash is not None
             item['live_matches'] = live_hash == item['file_hash']
         result = page(items, limit, offset, total=total)
@@ -618,7 +651,7 @@ class Files:
             self._writable(project, target, task)
             if not target.is_file():
                 raise Error('NOT_FOUND', 'File does not exist')
-            archived = self._history_target(project['path'], target, read_shared_bytes(target))
+            archived = self._history_target(project['path'], target, digest(target))
             archived.parent.mkdir(parents=True, exist_ok=True)
             replace_file(target, archived)
         return {'deleted_path': target.relative_to(self.w.root).as_posix(),

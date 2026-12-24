@@ -351,3 +351,110 @@ def test_publish_attaches_archive_to_all_prior_identical_and_case_aliased_record
     assert rows[second['pub_id']]['archived_path'] == rows[first['pub_id']]['archived_path']
     assert workspace.path(rows[first['pub_id']]['archived_path']).read_bytes() == b'v1'
     assert rows[third['pub_id']]['archived_path'] is None
+
+
+def test_broken_publication_intents_do_not_poison_recovery_or_new_writes(tmp_path):
+    import json
+
+    workspace, project, task = _work(tmp_path)
+    files = Files(workspace)
+    pid, tid = project['project_id'], task['task_id']
+    files.write_file(pid, 'draft.md', b'first', task_id=tid)
+    first = files.publish(pid, tid, 'draft.md')
+    # The invalid intent changes an archive pointer before its INSERT fails.
+    invalid = {**first, 'pub_id': 'broken', 'previous_pub_ids': [first['pub_id']],
+               'archived_path': 'wrong', 'note': None}
+    valid = {**first, 'pub_id': 'recoverable'}
+    with workspace.db().connect(write=True) as conn:
+        for index, (key, raw) in enumerate([('corrupt', '{bad'), ('broken', json.dumps(invalid)),
+                                            ('recoverable', json.dumps(valid))]):
+            conn.execute('INSERT INTO publication_intents VALUES (?, ?, ?, ?, ?)', (key, pid, tid, raw, str(index)))
+    result = files.list_publications(pid)
+    assert {item['pub_id'] for item in result['items']} == {first['pub_id'], 'recoverable'}
+    assert all(item['archived_path'] is None for item in result['items'])
+    assert {item['pub_id'] for item in result['pending_recovery']} == {'broken', 'corrupt'}
+    assert all(item['error'] for item in result['pending_recovery'])
+    new = files.publish(pid, tid, 'draft.md', name='new.md')
+    assert files.record_sent(pid, pub_id=new['pub_id'], sent_to='recipient')['sent_to'] == 'recipient'
+    with workspace.db().connect() as conn:
+        assert conn.execute('SELECT count(*) FROM publication_intents').fetchone()[0] == 2
+
+
+def test_streamed_publish_history_and_snapshot_cache(tmp_path, monkeypatch):
+    import hashlib
+    import tracemalloc
+
+    workspace, project, task = _work(tmp_path)
+    files = Files(workspace)
+    pid, tid = project['project_id'], task['task_id']
+    draft = workspace.path(files.task_directories(project, task)['drafts_dir']) / 'large.bin'
+    block = b'a' * (1024 * 1024)
+    expected = hashlib.sha256()
+    with draft.open('wb') as stream:
+        for _ in range(12):
+            stream.write(block)
+            expected.update(block)
+    real_read = platform_runtime._read_file_bytes
+
+    def bounded(path):
+        assert Path(path).suffix != '.bin', 'whole-file read'
+        return real_read(path)
+
+    monkeypatch.setattr(platform_runtime, '_read_file_bytes', bounded)
+    tracemalloc.start()
+    try:
+        first = files.publish(pid, tid, draft.name)
+        assert first['file_hash'] == expected.hexdigest()
+        history = files.archive_existing(project['path'], draft)
+        assert files_module.digest(workspace.path(history)) == expected.hexdigest()
+        with draft.open('ab') as stream:
+            stream.write(b'b')
+        second = files.publish(pid, tid, draft.name)
+        deleted = files.delete_file(pid, draft.name, tid)
+        assert files_module.digest(workspace.path(deleted['archived_path'])) == second['file_hash']
+        assert tracemalloc.get_traced_memory()[1] < 8 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
+    real_digest = files_module.digest
+    reads = []
+
+    def tracked(path):
+        reads.append(path)
+        return real_digest(path)
+
+    monkeypatch.setattr(files_module, 'digest', tracked)
+    result = files.list_publications(pid)
+    assert [item['live_matches'] for item in result['items']] == [True, False]
+    assert not reads
+    assert real_digest(workspace.path(result['items'][1]['archived_path'])) == first['file_hash']
+    live = workspace.path(second['target_path'])
+    live.write_bytes(b'externally changed')
+    assert not any(item['live_matches'] for item in files.list_publications(pid)['items'])
+    assert reads == [live]
+
+
+def test_publish_rejects_source_changed_during_streaming_copy(tmp_path, monkeypatch):
+    workspace, project, task = _work(tmp_path)
+    files = Files(workspace)
+    pid, tid = project['project_id'], task['task_id']
+    files.write_file(pid, 'draft.md', b'first', task_id=tid)
+    first = files.publish(pid, tid, 'draft.md')
+    target = workspace.path(first['target_path'])
+    source = workspace.path(first['source_path'])
+    source.write_bytes(b'second')
+    original = files_module.atomic
+
+    def race(path, data, **kwargs):
+        if path == target:
+            source.write_bytes(b'changed')
+        return original(path, data, **kwargs)
+
+    monkeypatch.setattr(files_module, 'atomic', race)
+    with pytest.raises(Error, match='Source changed'):
+        files.publish(pid, tid, 'draft.md')
+    assert target.read_bytes() == b'first'
+    assert not list(target.parent.glob('.aiws-*'))
+    assert not list((target.parent / '历史版本').iterdir())
+    with workspace.db().connect() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM publication_intents').fetchone()[0] == 0
+        assert conn.execute('SELECT COUNT(*) FROM publications').fetchone()[0] == 1

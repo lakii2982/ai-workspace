@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -15,15 +16,13 @@ import unicodedata
 import uuid
 from pathlib import Path, PurePosixPath
 
-from .core import Error, Workspace, atomic, digest, load_json, name_key, now, put_json
+from .core import Error, Workspace, _JID, _PID, atomic, digest, load_json, name_key, now, put_json
 from .files import Files, _filename, _input_path
 from .maintenance import _stamp, _tree, _write_archive
 from .platform_runtime import directory_label, is_path_alias, read_shared_bytes, read_utf8, replace_directory, replace_file, workspace_release_key
 from .projects import PROJECT_STATUSES
 from .tasks import VALID_STATUSES
 
-_PID = re.compile(r'PRJ-[0-9]+\Z')
-_JID = re.compile(r'JOB-[0-9]+\Z')
 _MANIFEST_HASH = re.compile(r'[a-fA-F0-9]+\Z')
 _EVENT = re.compile(
     r'<!-- event:([\w-]+) hash:([a-f0-9]+) -->\n'
@@ -247,8 +246,8 @@ class Migration:
                     for tid, job in jobs.items():
                         project = projects[job['project_id']]
                         migrated_tasks[tid] = self._insert_task(conn, job, project, stamp, undo)
-                    report['sessions'] = self._sessions(conn, migrated_tasks, stamp, report)
-                    report['publications'] = self._sent(conn, projects, migrated_tasks, stamp, report)
+                    report['sessions'] = self._sessions(conn, migrated_tasks, stamp, report, undo)
+                    report['publications'] = self._sent(conn, projects, migrated_tasks, stamp, report, undo)
                     report['memories'] = self._memories(projects, stamp, undo, report)
                     report['templates'] = self._scenarios(stamp, undo, report)
                     for entity, prefix in ((projects, 'project'), (migrated_tasks, 'task')):
@@ -592,55 +591,74 @@ class Migration:
         )
         return task
 
-    def _sessions(self, conn, tasks: dict, stamp: str, report: dict) -> int:
+    @contextmanager
+    def _history_record(self, entry: Path, kind: str, report: dict, undo: _MigrationUndo):
+        """Quarantine only bad record data. Database and disk failures still abort migration."""
+        source = self.files._guard_path(entry.relative_to(self.w.root))
+        try:
+            yield source
+        except (Error, ValueError, RecursionError) as exc:
+            reason = f'{kind} {entry.name}: {exc}'
+            key = hashlib.sha256(entry.relative_to(self.w.root).as_posix().encode()).hexdigest()[:20]
+            self._quarantine(source, f'{kind.lower()}-{key}.json', reason, report, undo)
+            report['warnings'].append(reason)
+
+    def _sessions(self, conn, tasks: dict, stamp: str, report: dict, undo: _MigrationUndo) -> int:
         count = 0
         for entry in sorted(self.w.path('.workspace/sessions').glob('*.json')):
-            session = load_json(self.files._guard_path(entry.relative_to(self.w.root)))
-            tid, sid = session.get('jid'), session.get('session_id')
-            if not isinstance(sid, str) or not sid or not isinstance(tid, str) or tid not in tasks:
-                report['warnings'].append(f'Session {entry.name}: missing session ID or task')
-                continue
-            conn.execute(
-                'INSERT OR REPLACE INTO sessions(session_id, task_id, updated_at) VALUES (?, ?, ?)',
-                (sid, tid, _text(session, 'updated_at', stamp)),
-            )
-            count += 1
+            with self._history_record(entry, 'Session', report, undo) as source:
+                session = load_json(source)
+                tid, sid = session.get('jid'), session.get('session_id')
+                if not isinstance(sid, str) or not sid.strip() or '\x00' in sid or not isinstance(tid, str) or tid not in tasks:
+                    raise Error('INVALID_DATA', 'missing session ID or task')
+                conn.execute(
+                    'INSERT OR REPLACE INTO sessions(session_id, task_id, updated_at) VALUES (?, ?, ?)',
+                    (sid, tid, _text(session, 'updated_at', stamp)),
+                )
+                count += 1
         return count
 
-    def _sent(self, conn, projects: dict, tasks: dict, stamp: str, report: dict) -> int:
+    def _sent(self, conn, projects: dict, tasks: dict, stamp: str, report: dict, undo: _MigrationUndo) -> int:
         count = 0
         for entry in sorted(self.w.path('.workspace/sent').glob('*/*/*.json')):
-            record = load_json(self.files._guard_path(entry.relative_to(self.w.root)))
-            pid, tid = entry.parent.parent.name, entry.parent.name
-            if tid not in tasks or pid not in projects:
-                report['warnings'].append(f'Sent record {entry.name}: missing project or task')
-                continue
-            name = _filename(_text(record, 'name'))
-            default_target = self.files.task_directories(projects[pid], tasks[tid])['deliverables_dir'] + '/' + name
-            target = _text(record, 'target_path', default_target)
-            target_path = self.files._guard_path(Path(_input_path(target).as_posix()))
-            if not target_path.is_relative_to(self.w.root / projects[pid]['path'] / '成果'):
-                raise Error('INVALID_DATA', f'Sent record {entry.name}: target outside project deliverables')
-            target = target_path.relative_to(self.w.root).as_posix()
-            sent_at = _text(record, 'sent_at', _text(record, 'recorded_at', stamp))
-            file_hash = _text(record, 'file_hash', _text(record, 'source_hash'))
-            archived = record.get('archived_path')
-            if not archived and re.fullmatch(r'[a-fA-F0-9]{64}', file_hash):
-                named = target_path.parent / '历史版本' / f'{target_path.stem}_{file_hash[:12]}{target_path.suffix}'
-                for path in (named, self.w.state / 'history' / 'files' / file_hash):
-                    rel = path.relative_to(self.w.root)
-                    if self.files._guard_path(rel).is_file() and digest(path) == file_hash:
-                        archived = rel.as_posix()
-                        break
-            conn.execute(
-                'INSERT INTO publications(pub_id, task_id, project_id, source_path, target_path, file_hash, '
-                'archived_path, note, sent_to, sent_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (_text(record, 'sent_id') or 'PUB-' + uuid.uuid4().hex[:12],
-                 tid, pid, _text(record, 'source_path', target), target, file_hash, archived,
-                 _text(record, 'note'), _text(record, 'sent_to', _text(record, 'channel')),
-                 sent_at, _text(record, 'published_at', sent_at)),
-            )
-            count += 1
+            with self._history_record(entry, 'Sent', report, undo) as source:
+                record = load_json(source)
+                pid, tid = entry.parent.parent.name, entry.parent.name
+                if (tid not in tasks or pid not in projects or tasks[tid]['project_id'] != pid
+                        or record.get('jid', tid) != tid or record.get('project_id', pid) != pid):
+                    raise Error('INVALID_DATA', 'missing or mismatched project or task')
+                name = _filename(_text(record, 'name'))
+                default_target = self.files.task_directories(projects[pid], tasks[tid])['deliverables_dir'] + '/' + name
+                target = record.get('target_path', default_target)
+                target_path = self.files._guard_path(Path(_input_path(target).as_posix()))
+                if not target_path.is_relative_to(self.w.root / projects[pid]['path'] / '成果'):
+                    raise Error('INVALID_DATA', f'Sent record {entry.name}: target outside project deliverables')
+                target = target_path.relative_to(self.w.root).as_posix()
+                sent_at = _text(record, 'sent_at', _text(record, 'recorded_at', stamp))
+                file_hash = _text(record, 'file_hash', _text(record, 'source_hash'))
+                archived = record.get('archived_path')
+                if archived is not None:
+                    self.files._guard_path(Path(_input_path(archived).as_posix()))
+                if not archived and re.fullmatch(r'[a-fA-F0-9]{64}', file_hash):
+                    named = target_path.parent / '历史版本' / f'{target_path.stem}_{file_hash[:12]}{target_path.suffix}'
+                    for path in (named, self.w.state / 'history' / 'files' / file_hash):
+                        rel = path.relative_to(self.w.root)
+                        if self.files._guard_path(rel).is_file() and digest(path) == file_hash:
+                            archived = rel.as_posix()
+                            break
+                pub_id = _text(record, 'sent_id') or 'PUB-' + uuid.uuid4().hex[:12]
+                if conn.execute('SELECT 1 FROM publications WHERE pub_id=?', (pub_id,)).fetchone():
+                    replacement = 'PUB-' + uuid.uuid4().hex[:12]
+                    report['warnings'].append(f'Sent {entry.name}: duplicate sent_id {pub_id}; assigned {replacement}')
+                    pub_id = replacement
+                conn.execute(
+                    'INSERT INTO publications(pub_id, task_id, project_id, source_path, target_path, file_hash, '
+                    'archived_path, note, sent_to, sent_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (pub_id, tid, pid, _text(record, 'source_path', target), target, file_hash, archived,
+                     _text(record, 'note'), _text(record, 'sent_to', _text(record, 'channel')),
+                     sent_at, _text(record, 'published_at', sent_at)),
+                )
+                count += 1
         return count
 
     def _memories(self, projects: dict, stamp: str, undo: _MigrationUndo, report: dict) -> int:
@@ -692,18 +710,19 @@ class Migration:
         self._mkdir(templates, undo)
         count = 0
         for entry in sorted(self.w.path('.workspace/scenarios').glob('*.json')):
-            path = self.files._guard_path(entry.relative_to(self.w.root))
-            scenario = load_json(path)
-            versions = scenario.get('versions', scenario.get('revisions'))
-            if not isinstance(versions, list) or not versions or not isinstance(versions[-1], dict):
-                report['warnings'].append(f'Scenario {entry.name}: no revision')
-                continue
-            last = versions[-1]
-            data = _note('template', _text(last, 'title', entry.stem), _text(last, 'created_at', stamp),
-                         _text(last, 'source_job', entry.relative_to(self.w.root).as_posix()),
-                         _text(last, 'instructions', _text(last, 'content')))
-            self._new_note(templates / entry.with_suffix('.md').name, data, undo, report)
-            count += 1
+            with self._history_record(entry, 'Scenario', report, undo) as source:
+                scenario = load_json(source)
+                versions = scenario.get('versions', scenario.get('revisions'))
+                if not isinstance(versions, list) or not versions or not isinstance(versions[-1], dict):
+                    raise Error('INVALID_DATA', 'no revision')
+                last = versions[-1]
+                if not isinstance(last.get('instructions', last.get('content')), str):
+                    raise Error('INVALID_DATA', 'invalid revision content')
+                data = _note('template', _text(last, 'title', entry.stem), _text(last, 'created_at', stamp),
+                             _text(last, 'source_job', entry.relative_to(self.w.root).as_posix()),
+                             _text(last, 'instructions', _text(last, 'content')))
+                self._new_note(templates / entry.with_suffix('.md').name, data, undo, report)
+                count += 1
         return count
 
     def _new_note(self, path: Path, data: bytes, undo: _MigrationUndo, report: dict) -> Path:

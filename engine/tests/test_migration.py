@@ -407,3 +407,28 @@ def test_delayed_candidate_cannot_migrate_after_launcher_recovers(v1, tmp_path, 
     assert caught.value.code == 'UPGRADE_INTERRUPTED'
     assert load_json(v1.path('.workspace/config.json'))['schema_version'] == 1
     assert not v1.db_path.exists()
+
+
+def test_bad_history_is_quarantined_and_duplicate_sends_are_preserved(v1):
+    project(v1, '项目/甲')
+    job(v1, 'JOB-0004', project_ids=['PRJ-0002'])
+    sent = '.workspace/sent/PRJ-0002/JOB-0004'
+    for folder in ('.workspace/sessions', sent, '.workspace/scenarios'):
+        write(v1, f'{folder}/bad.json', '{broken')
+    put_json(v1.path('.workspace/sessions/good.json'), {'session_id': 'ok', 'jid': 'JOB-0004'})
+    put_json(v1.path('.workspace/scenarios/good.json'), {'versions': [{'instructions': 'hello'}]})
+    put_json(v1.path('.workspace/scenarios/invalid.json'), {'versions': []})
+    put_json(v1.path(f'{sent}/misplaced.json'), {'name': 'a.txt', 'target_path': '../a.txt'})
+    put_json(v1.path(f'{sent}/bad-name.json'), {'name': 'a/b.txt'})
+    for name in ('a', 'b'):
+        put_json(v1.path(f'{sent}/{name}.json'), {'name': f'{name}.txt', 'sent_id': 'same'})
+    report = Migration(v1).migrate_v1_to_v2()
+    assert report['sessions'] == report['templates'] == 1
+    assert report['publications'] == 2
+    assert len(report['quarantined']) == 6
+    for item in report['quarantined']:
+        assert item['reason'] in report['warnings']
+        assert v1.path(item['path']).read_bytes() == v1.path(item['source']).read_bytes()
+    assert any('duplicate sent_id' in warning for warning in report['warnings'])
+    ids = {row['pub_id'] for row in Files(v1).list_publications('PRJ-0002')['items']}
+    assert 'same' in ids and len(ids) == 2 and any(key.startswith('PUB-') for key in ids)

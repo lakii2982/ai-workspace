@@ -1004,3 +1004,43 @@ def test_symlinked_files_and_dirs_are_not_indexed(env, tmp_path):
     os.symlink(outside.parent, a / 'linkdir')
     assert r.update_index('P-0001')['indexed_files'] == 1
     assert r.search('outsidesecret', 'P-0001')['total'] == 0
+
+
+def test_index_parses_without_writer_and_rolls_back_only_one_file(env, monkeypatch):
+    import sqlite3
+
+    w, r, a, _ = env
+    put(a / 'b.md', 'old')
+    r.update_index()
+    for name in ('a', 'b', 'c'):
+        put(a / f'{name}.md', f'new-{name}')
+    with w.db().connect(write=True) as conn:
+        conn.execute("""CREATE TRIGGER fail_one BEFORE INSERT ON doc_chunks WHEN NEW.title='b.md'
+                        BEGIN SELECT RAISE(ABORT, 'bad chunk'); END""")
+    real_extract = retrieval.extract_bytes
+    parsed = []
+
+    def extract(data, suffix):
+        # A separate connection must acquire the write lock immediately on every parse.
+        probe = sqlite3.connect(w.db_path, timeout=0)
+        try:
+            probe.execute('BEGIN IMMEDIATE')
+            probe.execute("INSERT OR REPLACE INTO meta VALUES ('probe', ?)", (data.decode(),))
+            probe.commit()
+        finally:
+            probe.close()
+        parsed.append(data)
+        return real_extract(data, suffix)
+
+    monkeypatch.setattr(retrieval, 'extract_bytes', extract)
+    report = r.update_index()
+    assert parsed == [b'new-a', b'new-b', b'new-c']
+    assert len(report['warnings']) == 1 and 'bad chunk' in report['warnings'][0]
+    with w.db().connect(write=True) as conn:
+        assert dict(conn.execute('SELECT title, text FROM doc_chunks')) == {
+            'a.md': 'new-a', 'b.md': 'old', 'c.md': 'new-c',
+        }
+        assert conn.execute('SELECT COUNT(*) FROM doc_fts').fetchone()[0] == 3
+        conn.execute('DROP TRIGGER fail_one')
+    assert r.update_index()['updated_files'] == 1
+    assert parsed[-1] == b'new-b'

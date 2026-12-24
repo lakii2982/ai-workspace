@@ -18,6 +18,20 @@ def task_directory_name(task_id: str, title: str) -> str:
     return f'{task_id}_{directory_label(label)}'
 
 
+def create_task_directories(files: Files, directories: dict, created: list[Path]) -> None:
+    """Build the guarded task tree and track new folders for transaction rollback."""
+    for key in ('work_dir', 'deliverables_dir'):
+        path = files._guard_path(Path(directories[key]))
+        if path.exists() or is_path_alias(path):
+            raise Error('CONFLICT', 'Task directory already exists')
+        path.mkdir(parents=True)
+        created.append(path)
+    for key in ('drafts_dir', 'process_dir'):
+        path = files._guard_path(Path(directories[key]))
+        path.mkdir()
+        created.append(path)
+
+
 def _title(value) -> str:
     text = require_text(value, 'Title').strip()
     if not text or '\x00' in text:
@@ -76,16 +90,7 @@ class Tasks:
                     directories = files.task_directories(
                         project, {'directory_name': dir_name},
                     )
-                    for key in ('work_dir', 'deliverables_dir'):
-                        path = files._guard_path(Path(directories[key]))
-                        if path.exists() or is_path_alias(path):
-                            raise Error('CONFLICT', 'Task directory already exists')
-                        path.mkdir(parents=True)
-                        created.append(path)
-                    for key in ('drafts_dir', 'process_dir'):
-                        path = files._guard_path(Path(directories[key]))
-                        path.mkdir()
-                        created.append(path)
+                    create_task_directories(files, directories, created)
                     stamp = now()
                     conn.execute(
                         'INSERT INTO tasks(task_id, project_id, title, goal, status, directory_name, '
