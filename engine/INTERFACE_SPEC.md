@@ -59,6 +59,7 @@
 
 ### `search_documents(query, project_id?, include_public=false, include_drafts=false, limit=20, offset=0)`
 - 基于 `(mtime_ns, size)` 增量更新 `aiws.sqlite` 索引；`include_public=true` 同时索引 `公共资料/`（及兼容旧目录 `公司知识/`、`专业知识/`）；默认跳过 `工作/`，传 `include_drafts=true` 时单独索引。
+- 文件快照、任务基线和文档索引均跳过隐藏目录，以及任意层级下名为 `node_modules`、`venv`、`__pycache__`、`dist`、`build`、`target` 的目录。按完整目录名区分大小写匹配，同名普通文件和 `build-notes/` 等目录仍按原规则处理。旧基线中的这些目录被排除后，不会产生文件删除提示。
 - 检索按工作区相对路径和分块 ID 排序。读取和解析文件时不持 SQLite 写锁，每个文件的索引独立提交，单条数据错误通过 `warnings` 返回。所有查询词须在标题或正文中匹配，过滤后再计算 `total` 和分页。越界页返回空 `matches`、实际总数、`has_more=false` 和 `next_offset=null`。
 - 支持 `.md`、`.txt`、`.html`/`.htm`、`.docx`、`.xlsx`、`.pdf` 及中文 1–2 字查询。
 

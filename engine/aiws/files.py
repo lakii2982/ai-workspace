@@ -20,6 +20,10 @@ from .handoff import apply_handoff, handoff_transaction
 from .projects import Projects, page, require_text, validate_pagination
 
 _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
+IGNORED_DIR_NAMES = frozenset({
+    'node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next',
+    '.nuxt', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.turbo', '.cache', 'target',
+})
 
 
 def _hidden(name: str) -> bool:
@@ -28,6 +32,7 @@ def _hidden(name: str) -> bool:
 
 def walk_visible_files(root: Path, *, exclude_dirs=(), exclude_top=(), skip_errors=False):
     """Scan regular files without following symlinks or Windows name surrogates."""
+    exclude_dirs = IGNORED_DIR_NAMES.union(exclude_dirs)
     base = str(root)
     pending = [base]
     while pending:
@@ -250,9 +255,19 @@ class Files:
             task = self._task(conn, project_id, task_id)
             self._refresh(conn, project)
             current = self._current(conn, project, task)
-            baseline = {row['rel_path']: row['sha256'] for row in conn.execute(
+            baseline = {}
+            project_prefix = project['path'] + '/'
+            for row in conn.execute(
                 'SELECT rel_path, sha256 FROM task_file_baselines WHERE task_id = ?', (task_id,),
-            )}
+            ):
+                path = row['rel_path']
+                if path not in current and path.startswith(project_prefix):
+                    # Match _refresh's scan roots. A migrated project prefix or
+                    # the filename itself may legitimately be named "build".
+                    category, _, relative = path[len(project_prefix):].partition('/')
+                    if category in _CATEGORIES and not IGNORED_DIR_NAMES.isdisjoint(relative.split('/')[:-1]):
+                        continue
+                baseline[path] = row['sha256']
         changes = []
         for path in sorted(current.keys() | baseline.keys()):
             if path not in current:
