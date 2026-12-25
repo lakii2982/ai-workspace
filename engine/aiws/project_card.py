@@ -4,7 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .core import Error, now
@@ -81,6 +81,13 @@ def _read(memory, project, name):
         return path, None
 
 
+def _strongest(previous, item):
+    if previous is None:
+        return item
+    return replace(item, section=SECTIONS[0] if previous.section == SECTIONS[0] else item.section,
+                   confidence='confirmed' if previous.confidence == 'confirmed' else item.confidence)
+
+
 def legacy_entries(w, project, tid):
     """Import only tagged v1 lines, never arbitrary historical task notes."""
     memory = Memories(w)
@@ -89,7 +96,7 @@ def legacy_entries(w, project, tid):
         _, raw = _read(memory, project, name)
         for item in _parse(raw or b''):
             if item.job == tid:
-                items[item.key] = item
+                items[item.key] = _strongest(items.get(item.key), item)
     return list(items.values())
 
 
@@ -101,6 +108,14 @@ def import_rows(w, project, tid, rows, stamp):
             row[1] = 'confirmed'
         if item.section == SECTIONS[0]:
             row[0] = item.section
+
+
+def legacy_publication_ids(conn, project, cutoffs):
+    if not cutoffs:
+        return []
+    pubs = conn.execute('SELECT pub_id, note, published_at FROM publications WHERE project_id=?',
+                        (project['project_id'],))
+    return [pub['pub_id'] for pub in pubs if pub['published_at'] <= cutoffs.get(normalized(pub['note']), '')]
 
 
 def ledger_rows(raw):
@@ -150,6 +165,8 @@ class Projection:
         self.retired_publications = set()
         self.legacy_replacements = {}
         self.confirmed_job = None
+        self.updated_task = None
+        self.staged_copies = set()
         self.previous_lines = set()
 
     def expect_previous(self, tid, raw):
@@ -276,10 +293,14 @@ class Projection:
                 files.clear()
                 break
             files[name] = path, raw
+            copies = self.staged_copies.copy() if name == ARCHIVE else set()
             for item in _parse(raw or b'', self.result):
+                if (item.section, item.line) in copies:
+                    copies.remove((item.section, item.line))
+                    continue
                 if item.job not in managed:
                     if item.key not in recorded:
-                        items[item.key] = item
+                        items[item.key] = _strongest(items.get(item.key), item) if item.job else item
                 elif ((item.section, item.line) not in self.previous_lines
                       and (item.key not in items or item.line != items[item.key].line
                            or (item.key not in self.retired and item.section != items[item.key].section))):
@@ -316,7 +337,12 @@ class Projection:
             if (archive or extra) and old_archive != staged:
                 self.memory._replace_with_history(archive_path, old_archive, staged, True)
                 old_archive = staged
+                # On conflict, read these rows from the edited main card only. Preserve
+                # pre-existing archive rows and any new or modified external lines.
+                self.staged_copies.update((item.section, item.line) for item in archive
+                                          if not item.job and item.key not in cold_keys)
             self.memory._replace_with_history(card_path, old_card, card, True)
+            self.staged_copies.clear()
         if (archive or extra or old_archive is not None) and old_archive != final:
             self.memory._replace_with_history(archive_path, old_archive, final, True)
 
@@ -327,10 +353,5 @@ def card_context(w, conn, project, *, include_dormant=False):
     view.capture(conn, project)
     view.finish_imports(conn)
     texts = view.refresh(include_dormant=include_dormant, context=True)
-    if view.legacy_replacements:
-        pubs = conn.execute('SELECT pub_id, note, published_at FROM publications WHERE project_id=?',
-                            (project['project_id'],))
-        view.retired_publications.update(
-            pub['pub_id'] for pub in pubs
-            if pub['published_at'] <= view.legacy_replacements.get(normalized(pub['note']), ''))
+    view.retired_publications.update(legacy_publication_ids(conn, project, view.legacy_replacements))
     return view.result, texts, view.retired, view.retired_publications

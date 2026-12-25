@@ -3,10 +3,25 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .core import Error
 from .memories import normalized_decision as normalized
-from .project_card import Projection, SECTIONS, import_rows, ledger_rows, task_columns
+from .project_card import Projection, SECTIONS, import_rows, ledger_rows, legacy_publication_ids, task_columns
+
+
+_committed = ContextVar('committed_tasks', default=None)
+
+
+@contextmanager
+def committed_tasks():
+    """Collect commits for one service call, including any recovered publications."""
+    tasks = set()
+    token = _committed.set(tasks)
+    try:
+        yield tasks
+    finally:
+        _committed.reset(token)
 
 
 @contextmanager
@@ -16,6 +31,9 @@ def handoff_transaction(w, *, recover=None):
     projection = Projection(w)
     with w.db().connect(write=True) as conn:
         yield conn, projection
+    committed = _committed.get()
+    if committed is not None and projection.updated_task:
+        committed.add(projection.updated_task)
     projection.refresh()
 
 
@@ -68,6 +86,8 @@ def prepare_handoff(w, conn, projection, project, task, stamp, *, decisions=None
     previous, pending = ledger_rows(raw)
     rows = {normalized(row[2]): row for row in previous}
     changes = list(entries(decisions, handoff_note))
+    if publication and not changes and not confirm_handoff and confirm_decisions is None:
+        return None
     replaced = {normalized(old) for _, _, _, old in changes if old}
     if replaced and any(normalized(text) in replaced for _, _, text, _ in changes):
         raise Error('INVALID_ARGUMENT', '请只提交新口径，把废止的旧正文写在 replaces 中。')
@@ -78,11 +98,10 @@ def prepare_handoff(w, conn, projection, project, task, stamp, *, decisions=None
             row = rows.get(normalized(text), [])
             return old and len(row) > 4 and any(key[1] == normalized(old) for key in row[4])
 
-        decisions = [item for item, change in zip(decisions, changes) if not retry(change)] or None
-        changes = [change for change in changes if not retry(change)]
-        replaced = {normalized(old) for _, _, _, old in changes if old}
-        if (not changes and not confirm_handoff and status is None and confirm_decisions is None
-                and not (set(values or {}) - {'updated_at'})):
+        # One old edge makes the whole request ambiguous, including any close or session binding.
+        if any(retry(change) for change in changes):
+            if publication and (len(changes) > 1 or confirm_handoff or confirm_decisions is not None):
+                raise Error('CONFLICT', '发布含重复替换和其他变更，请仅提交本次的新变更。')
             return None
 
     if confirm_handoff:
@@ -106,6 +125,7 @@ def prepare_handoff(w, conn, projection, project, task, stamp, *, decisions=None
             texts = list(merged.values())
         values['decisions_json'] = json.dumps(texts, ensure_ascii=False)
 
+    sources = []
     if changes or confirm_decisions is not None or status in ('completed', 'handed_off') or (
             status is not None and task['status'] == 'handed_off'):
         if pending:
@@ -118,6 +138,8 @@ def prepare_handoff(w, conn, projection, project, task, stamp, *, decisions=None
             else:
                 pending = False
         targets = projection.replacement_targets(conn, project) if replaced or confirm_decisions is not None else {}
+        if publication and replaced:
+            sources = [[*key, item.section, item.confidence] for key, item in targets.items() if key[1] in replaced]
         _merge(conn, rows, projection, project, task, stamp, changes, status, confirm_decisions, targets)
         if publication and replaced:
             pub_id, note = publication
@@ -128,8 +150,25 @@ def prepare_handoff(w, conn, projection, project, task, stamp, *, decisions=None
             records = list(rows.values())
             # An incomplete import cannot claim ownership of the old tagged lines.
             values['card_json'] = json.dumps({'pending_import': records} if pending else records, ensure_ascii=False)
-    return {'before': before, 'values': values, 'partial': confirm_decisions is not None,
+    return {'before': before, 'values': values, 'sources': sources, 'partial': confirm_decisions is not None,
             'warning': projection.result.get('project_card_warning')}
+
+
+def _check_sources(conn, projection, project, plan):
+    sources = plan.get('sources')
+    if sources is None:
+        # Previously persisted intents contain the exact source keys only.
+        def keys(raw):
+            return {tuple(key) for row in ledger_rows(raw)[0] if len(row) > 4 for key in row[4]}
+        sources = keys(plan['values'].get('card_json')) - keys(plan['before']['card_json'])
+    if not sources:
+        return
+    old = {source[1] for source in sources}
+    targets = projection.replacement_targets(conn, project)
+    current = {key if 'sources' not in plan else (*key, item.section, item.confidence)
+               for key, item in targets.items() if key[1] in old}
+    if current != {tuple(source) for source in sources}:
+        raise Error('CONFLICT', '旧口径的有效来源已变更，不能重放替换。')
 
 
 def commit_handoff(conn, projection, project, tid, plan, *, replay=False):
@@ -140,12 +179,14 @@ def commit_handoff(conn, projection, project, tid, plan, *, replay=False):
         stored = conn.execute('SELECT * FROM tasks WHERE task_id=?', (tid,)).fetchone()
         if not set(values) <= set(_version(stored)) or _version(stored) != plan['before']:
             raise Error('CONFLICT', '任务已变更，不能重放旧交稿或确认。')
+        _check_sources(conn, projection, project, plan)
     columns = task_columns(conn) if 'handed_off_at' in values or 'card_json' in values else set()
     for field in ('handed_off_at', 'card_json'):
         if field in values:
             _ensure_column(conn, columns, field)
     assignments = ', '.join(f'{field} = ?' for field in values)
     conn.execute(f'UPDATE tasks SET {assignments} WHERE task_id = ?', (*values.values(), tid))
+    projection.updated_task = tid
     if plan.get('warning'):
         projection.result['project_card_warning'] = plan['warning']
     if plan['partial']:
@@ -158,6 +199,7 @@ def commit_handoff(conn, projection, project, tid, plan, *, replay=False):
 def apply_handoff(w, conn, projection, project, task, stamp, **kwargs):
     plan = prepare_handoff(w, conn, projection, project, task, stamp, **kwargs)
     commit_handoff(conn, projection, project, task['task_id'], plan)
+    return plan is not None
 
 
 def _replace(conn, project, row, replaces, targets, retired):
@@ -171,9 +213,9 @@ def _replace(conn, project, row, replaces, targets, retired):
         row[0] = SECTIONS[0]
     if len(row) == 4:
         row.append([])
-    row[4].extend(matches)
     if len(row) == 5:
-        row.append([])
+        row.append(legacy_publication_ids(conn, project, {text: row[3] for _, text in row[4]}))
+    row[4].extend(matches)
     pubs = conn.execute('SELECT pub_id, note FROM publications WHERE project_id=?', (project['project_id'],))
     row[5].extend(pub['pub_id'] for pub in pubs if normalized(pub['note'] or '') == old)
     for key in matches:

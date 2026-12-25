@@ -223,13 +223,18 @@ class Tasks:
                 values['completed_json'] = _json(list(dict.fromkeys([*done, *added])))
             if metadata is not None:
                 values['metadata_json'] = _json({**task['metadata'], **_metadata(metadata)})
-            if session_id is not None:
-                self._bind(conn, session_id, task_id)
-            apply_handoff(self.w, conn, projection, project, task, values['updated_at'], status=status,
-                          decisions=decisions, handoff_note=handoff_note, confirm_handoff=confirm_handoff,
-                          confirm_decisions=confirm_decisions, values=values, stored=stored)
-            task = self._get(conn, task_id)
-            snapshot = files._checkpoint(conn, project, task)
+            changed = apply_handoff(
+                self.w, conn, projection, project, task, values['updated_at'], status=status,
+                decisions=decisions, handoff_note=handoff_note, confirm_handoff=confirm_handoff,
+                confirm_decisions=confirm_decisions, values=values, stored=stored)
+            snapshot = None
+            if changed:
+                if session_id is not None:
+                    self._bind(conn, session_id, task_id)
+                task = self._get(conn, task_id)
+                snapshot = files._checkpoint(conn, project, task)
+            else:
+                projection.result['handoff_skipped'] = '重复替换请求已整次跳过，请单独提交新变更。'
             projection.result.update(task=task, directories=files.task_directories(project, task),
                                      files=files.list_task_files(project, task, snapshot=snapshot))
             return projection.result

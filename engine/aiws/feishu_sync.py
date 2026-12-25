@@ -933,6 +933,8 @@ class FeishuSync:
                 conflicts.append({'entity': 'task', 'id': tid,
                                   'local': self._task_fields(local, proj_feishu_id), 'remote': fields})
                 return 'conflict'
+            if local['status'] == status == 'handed_off' and not dict(row).get('handed_off_at'):
+                mark_handoff(conn, tid, local['handed_off_at'])
             conn.execute(
                 'UPDATE tasks SET project_id=?, title=?, goal=?, status=?, completed_json=?, next_steps_json=?, '
                 'open_issues_json=?, last_agent=?, updated_at=?, feishu_record_id=?, feishu_synced_hash=?, '

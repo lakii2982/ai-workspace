@@ -50,6 +50,23 @@ class Service:
         self.w = Workspace(root)
 
     def call(self, operation: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        if operation not in ('workspace_context', 'manage_task', 'publish_deliverable'):
+            return self._dispatch(operation, args)
+        from .handoff import committed_tasks
+
+        result = {}
+        with committed_tasks() as changed:
+            try:
+                result = self._dispatch(operation, args)
+            finally:
+                # A recovery can commit even when the following action fails. Push outside the lock.
+                for tid in sorted(changed):
+                    warning = _maybe_push_feishu(self.w, 'task', tid)
+                    if warning:
+                        result['feishu_warning'] = warning
+        return result
+
+    def _dispatch(self, operation, args):
         if args is None:
             params: dict[str, Any] = {}
         elif isinstance(args, dict):
@@ -250,7 +267,7 @@ class Service:
             return result
         if action == 'update':
             _require(params, 'task_id')
-            result = tasks.update(
+            return tasks.update(
                 task_id=params['task_id'],
                 project_id=params.get('project_id'),
                 title=params.get('title'),
@@ -272,10 +289,6 @@ class Service:
                 agent=params.get('agent'),
                 session_id=params.get('session_id'),
             )
-            warning = _maybe_push_feishu(w, 'task', result['task']['task_id'])
-            if warning:
-                result['feishu_warning'] = warning
-            return result
         raise Error('INVALID_ARGUMENT', 'manage_task action must be create, update, get, or list')
 
     @staticmethod
@@ -332,7 +345,7 @@ class Service:
         files = Files(w)
         if action == 'publish':
             _require(params, 'project_id', 'task_id', 'source')
-            result = files.publish(
+            return files.publish(
                 project_id=params['project_id'],
                 task_id=params['task_id'],
                 source=params['source'],
@@ -344,11 +357,6 @@ class Service:
                 confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
                 confirm_decisions=params.get('confirm_decisions'),
             )
-            if params.get('handoff_note') is not None or params.get('decisions') or params.get('confirm_handoff'):
-                warning = _maybe_push_feishu(w, 'task', params['task_id'])
-                if warning:
-                    result['feishu_warning'] = warning
-            return result
         if action == 'record_sent':
             _require(params, 'project_id')
             return files.record_sent(

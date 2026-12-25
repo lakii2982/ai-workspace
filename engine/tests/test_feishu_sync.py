@@ -1366,3 +1366,27 @@ def test_missing_handoff_option_warns_without_demotion_or_blocking_other_rows(tm
     assert sync._get_task('JOB-0001')['feishu_synced_hash'] is None
     fake.task_options = ['已交稿']
     assert sync.push()['pushed_tasks'] == 1
+
+
+@pytest.mark.parametrize('missing_column', [True, False])
+def test_pull_same_handed_off_status_keeps_legacy_timestamp(tmp_path, missing_column):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w)
+    stamp = '2020-01-01T00:00:00+00:00'
+    insert_task(w, status='handed_off', updated_at=stamp)
+    if missing_column:
+        with w.db().connect(write=True) as conn:
+            conn.execute('ALTER TABLE tasks DROP COLUMN handed_off_at')
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    sync.push()
+    tid = 'JOB-0001'
+    row = fake.tables['jobs'][sync._get_task(tid)['feishu_record_id']]
+    row['标题'] = '新标题'
+    row['更新时间'] = '2026-01-01T00:00:00+00:00'
+    assert sync.pull()['updated_tasks'] == 1
+    task = sync._get_task(tid)
+    assert task['title'] == '新标题' and task['updated_at'].startswith('2026')
+    assert task['handed_off_at'] == stamp
+    assert Service(tmp_path).call('manage_task', {'action': 'list'})['dormant_handed_off_count'] == 1

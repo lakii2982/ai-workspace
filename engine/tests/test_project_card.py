@@ -759,3 +759,175 @@ def test_publish_pushes_committed_task_and_reports_sync_warning(work, monkeypatc
         result = service.call('publish_deliverable', dict(params, **args))
         assert result['feishu_warning'] == 'offline'
     assert pushed == [('task', tid, 'handed_off'), ('task', tid, 'completed')]
+
+
+@pytest.mark.parametrize('close', [False, True])
+def test_mixed_replacement_retry_skips_whole_update_and_checkpoint(work, close, monkeypatch):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['A'])
+    args = dict(decisions=[{'text': 'B', 'replaces': 'A'}, 'X'], confirm_handoff=close, session_id='chat')
+    first = tasks.update(tid, **args)['task']
+    assert first['decisions'] == ['B', 'X']
+    assert tasks.update(tid, **args)['task'] == first
+    current = tasks.update(tid, status='in_progress', decisions=['Y'])['task']
+    other = tasks.create(pid, '新任务', session_id='chat')['task']['task_id']
+    files = Files(tasks.w)
+    files.write_file(pid, 'new.md', b'unsaved', task_id=tid)
+    before = path.read_bytes()
+    with tasks.w.db().connect() as conn:
+        db_before = list(conn.iterdump())
+    monkeypatch.setattr('aiws.service._maybe_push_feishu', lambda *a: pytest.fail('no task commit'))
+    result = Service(tasks.w.root).call('manage_task', dict(action='update', task_id=tid, **args))
+    assert result['handoff_skipped'] and result['task'] == current
+    assert tasks.session_task_id('chat') == other
+    with tasks.w.db().connect() as conn:
+        assert list(conn.iterdump()) == db_before
+    assert path.read_bytes() == before and f'[tentative] [{tid}] Y' in before.decode()
+    assert any(change['path'].endswith('/new.md') for change in files.diff_task_baseline(tid, pid))
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_delayed_recovery_rechecks_cross_task_replacement_sources(work, legacy, monkeypatch):
+    import json
+
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['A'])
+    delayed = tasks.create(pid, '旧替换')['task']['task_id']
+    newer = tasks.create(pid, '新替换')['task']['task_id']
+    _crash_publish(tasks, pid, delayed, decisions=[{'text': 'B', 'replaces': 'A'}])
+    if legacy:
+        with tasks.w.db().connect(write=True) as conn:
+            payload = json.loads(conn.execute('SELECT payload_json FROM publication_intents').fetchone()[0])
+            payload['handoff_plan'].pop('sources')
+            conn.execute('UPDATE publication_intents SET payload_json=?', (json.dumps(payload),))
+
+    def unavailable(*args):
+        raise OSError('interrupted recovery')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Files, '_finish_publication', unavailable)
+        tasks.update(newer, decisions=[{'text': 'C', 'replaces': 'A'}])
+    for _ in range(2):
+        result = Files(tasks.w).list_publications(pid)
+        assert result['total'] == 0 and '有效来源' in result['pending_recovery'][0]['error']
+        assert tasks.get(delayed)['status'] == 'in_progress'
+        card = tasks.workspace_context(project=pid)['project_card']
+        assert f'[{newer}] C' in card and f'[{delayed}] B' not in card
+        assert card == path.read_text(encoding='utf-8')
+
+
+def test_manual_demotion_conflict_preserves_external_edits_without_stale_copy(work, monkeypatch):
+    tasks, pid, tid, path = work
+    archive = path.with_name(project_card.ARCHIVE)
+    path.write_text('## 当前有效决策\n- [tentative] 原文\n', encoding='utf-8')
+    archive.write_text('## 当前有效决策\n- [tentative] 既有归档\n', encoding='utf-8')
+    write = Memories._replace_with_history
+    raced = []
+
+    def edit(memory, target, old, data, *args):
+        if target == path and not raced:
+            assert '原文' in archive.read_text(encoding='utf-8')
+            path.write_bytes(old.replace('原文'.encode(), '修订版'.encode()))
+            archive.write_bytes(archive.read_bytes() + '- [tentative] 同时追加\n'.encode())
+            raced.append(True)
+        return write(memory, target, old, data, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_card, 'MAX_ITEMS', 1)
+        patch.setattr(Memories, '_replace_with_history', edit)
+        result = tasks.update(tid, decisions=['置顶'], status='completed')
+        assert raced and '同时编辑' in result['card_notice']
+        assert '原文' not in archive.read_text(encoding='utf-8')
+    for _ in range(2):
+        card = tasks.workspace_context(project=pid)['project_card']
+        assert '原文' not in card
+        assert all(card.count(text) == 1 for text in ('修订版', '同时追加', '既有归档', '置顶'))
+
+
+@pytest.mark.parametrize('confirmed_archive', [True, False])
+def test_duplicate_legacy_import_combines_strongest_evidence(work, confirmed_archive):
+    tasks, pid, tid, path = work
+    archive = path.with_name(project_card.ARCHIVE)
+    hot, cold = ('tentative', 'confirmed') if confirmed_archive else ('confirmed', 'tentative')
+    path.write_text(f'## 当前有效决策\n- [{hot}] [{tid}] A\n', encoding='utf-8')
+    archive.write_text(f'## 硬约束与口径\n- [{cold}] [{tid}] A\n', encoding='utf-8')
+    for phase in ('legacy', 'managed'):
+        if phase == 'managed':
+            tasks.update(tid, decisions=['新增'])
+            path.unlink()
+            archive.unlink(missing_ok=True)
+        card = tasks.workspace_context(project=pid)['project_card']
+        assert card.count(f'[{tid}] A') == 1
+        assert f'## 硬约束与口径\n- [confirmed] [{tid}] A' in card
+
+
+def test_extending_five_field_replacement_keeps_old_publication_ids(work):
+    import json
+
+    tasks, pid, tid, _ = work
+    files = Files(tasks.w)
+    files.write_file(pid, 'draft.md', b'v1', task_id=tid)
+    first = files.publish(pid, tid, 'draft.md', note='A')['pub_id']
+    tasks.update(tid, decisions=['A', 'C'])
+    tasks.update(tid, decisions=[{'text': 'B', 'replaces': 'A'}])
+    with tasks.w.db().connect(write=True) as conn:
+        ledger = json.loads(conn.execute('SELECT card_json FROM tasks').fetchone()[0])
+        conn.execute('UPDATE tasks SET card_json=?', (json.dumps([row[:5] for row in ledger]),))
+    later = files.publish(pid, tid, 'draft.md', note='A')['pub_id']
+    another = files.publish(pid, tid, 'draft.md', note='C')['pub_id']
+    tasks.update(tid, decisions=[{'text': 'B', 'replaces': 'C'}])
+    notes = {pub['pub_id']: pub['note'] for pub in tasks.workspace_context(project=pid)['publications']}
+    assert '废止' in notes[first] and '废止' in notes[another] and notes[later] == 'A'
+
+
+@pytest.mark.parametrize('via', ['list', 'open', 'get', 'publish'])
+def test_service_pushes_recovered_commits_once_and_skips_retries(work, monkeypatch, via):
+    tasks, pid, tid, _ = work
+    tasks.update(tid, decisions=['A'])
+    change = {'text': 'B', 'replaces': 'A'}
+    _crash_publish(tasks, pid, tid, decisions=[change])
+    pushed = []
+
+    def push(w, entity, identity):
+        pushed.append((entity, identity, Tasks(w).get(identity)['status']))
+        return 'offline'
+
+    monkeypatch.setattr('aiws.service._maybe_push_feishu', push)
+    service = Service(tasks.w.root)
+    retry = dict(action='publish', task_id=tid, project_id=pid, source='crash.md', decisions=[change])
+    calls = {'list': ('publish_deliverable', dict(action='list', project_id=pid)),
+             'open': ('workspace_context', dict(task_id=tid)),
+             'get': ('manage_task', dict(action='get', task_id=tid)),
+             'publish': ('publish_deliverable', retry)}
+    assert service.call(*calls[via])['feishu_warning'] == 'offline'
+    assert 'feishu_warning' not in service.call('publish_deliverable', retry)
+    assert pushed == [('task', tid, 'handed_off')]
+
+
+def test_mixed_publish_retry_is_rejected_before_replacing_file(work):
+    tasks, pid, tid, _ = work
+    files = Files(tasks.w)
+    tasks.update(tid, decisions=['A'])
+    files.write_file(pid, 'a.md', b'old', task_id=tid)
+    args = dict(decisions=[{'text': 'B', 'replaces': 'A'}, 'X'], confirm_handoff=True)
+    pub = files.publish(pid, tid, 'a.md', **args)
+    files.write_file(pid, 'a.md', b'changed', task_id=tid)
+    current = tasks.update(tid, status='in_progress', decisions=['Y'])['task']
+    with pytest.raises(Error, match='重复替换'):
+        files.publish(pid, tid, 'a.md', **args)
+    assert tasks.get(tid) == current and (tasks.w.root / pub['target_path']).read_bytes() == b'old'
+    assert files.list_publications(pid)['total'] == 1
+
+
+def test_auto_push_keeps_recovery_when_following_operation_fails(work, monkeypatch):
+    tasks, pid, tid, _ = work
+    _crash_publish(tasks, pid, tid, handoff_note='交稿')
+    pushed = []
+    monkeypatch.setattr('aiws.service._maybe_push_feishu', lambda w, entity, identity: pushed.append(identity))
+    service = Service(tasks.w.root)
+    with pytest.raises(Error):
+        service.call('manage_task', dict(action='update', task_id=tid, confirm_decisions=['不存在']))
+    assert pushed == [tid] and tasks.get(tid)['status'] == 'handed_off'
+    service.call('publish_deliverable', dict(action='publish', project_id=pid, task_id=tid,
+                                             source='crash.md', decisions=[]))
+    assert pushed == [tid]
