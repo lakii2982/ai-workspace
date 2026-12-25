@@ -14,7 +14,7 @@ import time
 import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 import pytest
 
 from aiws.core import put_json
@@ -400,11 +400,10 @@ def test_mcp_streamable_http_stateless_and_restart_resilient(tmp_path):
         raise AssertionError('Timed out waiting for streamable-http MCP server')
 
     async def exercise():
-        def no_proxy_client(**kwargs):
-            kwargs['trust_env'] = False
-            return httpx.AsyncClient(**kwargs)
-
-        async with streamablehttp_client(url, timeout=10.0, httpx_client_factory=no_proxy_client) as (read_stream, write_stream, _):
+        async with (
+            httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(10.0, read=300.0)) as client,
+            streamable_http_client(url, http_client=client) as (read_stream, write_stream, _),
+        ):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 tools = {tool.name for tool in (await session.list_tools()).tools}
@@ -430,6 +429,26 @@ def test_mcp_streamable_http_stateless_and_restart_resilient(tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_mcp_loopback_http_request_limits():
+    from aiws.mcp_server import build_server
+
+    async def exercise():
+        app = build_server().streamable_http_app()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:8000',
+            headers={'Accept': 'application/json, text/event-stream'},
+        ) as client:
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+            assert (await client.post('/mcp', json=request)).status_code == 200
+            for headers, status in [({'Host': 'example.org'}, 421), ({'Origin': 'https://example.org'}, 403)]:
+                response = await client.post('/mcp', headers=headers, json=request)
+                assert response.status_code == status
+            response = await client.post('/mcp', json={**request, 'params': {'padding': 'x' * (4 * 1024 * 1024)}})
+            assert response.status_code == 413
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize('legacy', ['0', '1'])

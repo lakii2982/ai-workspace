@@ -12,6 +12,8 @@
 - 默认：`aiws --mcp`（等价 `stdio` 传输，8 个核心领域工具；附加 `--with-fs` 启用 2 个沙箱文件工具）。
 - 常驻共享 HTTP 模式：`aiws --mcp --transport streamable-http --host 127.0.0.1 --port 18761 [--path /mcp] [--with-fs]`（默认无状态 `stateless_http=True`，平滑重启升级不失效客户端会话；如需有状态会话可加 `--stateful-http`）。亦支持通过环境变量 `AIWS_MCP_TRANSPORT`、`AIWS_MCP_HOST`、`AIWS_MCP_PORT`、`AIWS_MCP_PATH`、`AIWS_MCP_STATEFUL_HTTP` 配置。
 - HTTP 默认仅在回环地址允许免鉴权。其他监听地址必须显式指定 `AIWS_MCP_AUTH_TOKEN` 或 `--auth-token`（命令行优先）。设置后每次请求须传 `Authorization: Bearer <token>`，未通过返回 HTTP 401。工具的同步业务调用在线程中执行。
+- 监听 `127.0.0.1`、`localhost` 或 `::1` 时，SDK 校验 `Host` 和请求中提供的 `Origin`，不匹配时分别返回 421 和 403。HTTP 请求体上限为 4 MiB，包含 JSON 和 Base64 编码开销，超限返回 413。
+- 仅在 `--stateful-http` 模式下，连续 30 分钟没有进行中请求的会话会过期，客户端收到 404 后需重新初始化。保持 GET 流连接的会话不会闲置过期。并发会话上限为 10,000，达到上限后新建会话返回 503。
 - stdio 可用 `AIWS_MCP_IDLE_EXIT_SECONDS` 设置闲置自退秒数（默认 `0` 关闭）。运行中的工具不计入闲置时间，宿主须支持重连。
 
 ## 1. MCP 工具（默认 8 个核心工具 + `--with-fs` 2 个沙箱文件工具）
