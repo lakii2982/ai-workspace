@@ -463,3 +463,19 @@ def test_bad_history_is_quarantined_and_duplicate_sends_are_preserved(v1):
     assert any('duplicate sent_id' in warning for warning in report['warnings'])
     ids = {row['pub_id'] for row in Files(v1).list_publications('PRJ-0002')['items']}
     assert 'same' in ids and len(ids) == 2 and any(key.startswith('PUB-') for key in ids)
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+def test_migration_keeps_original_handoff_window_and_imports_archive(v1, explicit):
+    root = project(v1, '项目/交稿')
+    tid = 'JOB-0004'
+    original, updated = '2020-01-01T00:00:00+00:00', '2020-01-03T00:00:00+00:00'
+    fields = {'handed_off_at': original} if explicit else {}
+    job(v1, tid, project_ids=['PRJ-0002'], status='handed_off', updated_at=updated, **fields)
+    write(v1, f'{root}/记忆/PROJECT_CARD_ARCHIVE.md', f'## 当前有效决策\n- [tentative] [{tid}] 报价\n')
+    v1.ensure_ready()
+    tasks = Tasks(v1)
+    assert tasks.get(tid)['handed_off_at'] == (original if explicit else updated)
+    result = tasks.update(tid, confirm_decisions=['报价'])
+    assert result['confirmation'] == {'confirmed': ['报价'], 'tentative': []}
+    assert tasks.list()['dormant_handed_off_count'] == 1

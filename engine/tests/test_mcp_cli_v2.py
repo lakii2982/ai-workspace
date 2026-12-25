@@ -565,3 +565,59 @@ mcp_server.main()
             await proc.communicate()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_project_card_stdio_contract(tmp_path, monkeypatch, legacy):
+    from aiws.files import Files
+
+    monkeypatch.setenv('AIWS_MCP_LEGACY_OUTPUT', '1' if legacy else '0')
+    service = Service(tmp_path)
+    service.call('init')
+    pid = service.call('manage_project', {'action': 'create', 'name': '卡片'})['project_id']
+
+    async def exercise():
+        async with stdio_client(_mcp_params(tmp_path)) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
+
+                async def call(name, **params):
+                    response = await session.call_tool(name, params)
+                    if legacy:
+                        payload = response.structuredContent
+                        assert payload == json.loads(response.content[0].text)
+                    else:
+                        payload = _payload(response)
+                    assert payload['ok'], payload
+                    return payload['result']
+
+                created = await call('manage_task', action='create', project_id=pid, title='报价')
+                tid = created['task']['task_id']
+                assert bool(created['project_card']) == legacy
+                Files(service.w).write_file(pid, 'a.md', b'quote', task_id=tid)
+                await call('publish_deliverable', action='publish', project_id=pid, task_id=tid,
+                           source='a.md', decisions=['甲', '乙'])
+                result = await call('manage_task', action='update', task_id=tid, confirm_decisions=['甲'])
+                assert result['confirmation'] == {'confirmed': ['甲'], 'tentative': ['乙']}
+                overview = await call('workspace_context', project=pid)
+                resume = await call('workspace_context', task_id=tid)
+                following = await call('manage_task', action='create', project_id=pid, title='下一单')
+                for ctx in (overview, resume, following):
+                    assert ctx['pending_confirm'] == ([{'task_id': tid, 'title': '报价'}] if legacy else [tid])
+                    lines = f'[confirmed] [{tid}] 甲\n[tentative] [{tid}] 乙'
+                    if legacy:
+                        lines = (f'## 硬约束与口径\n\n## 当前有效决策\n- [confirmed] [{tid}] 甲\n'
+                                 f'- [tentative] [{tid}] 乙\n\n## 踩坑与卡点\n')
+                    assert ctx['project_card'] == lines
+                assert ('decisions' in overview['tasks'][0]) == legacy
+                assert resume['task']['decisions'] == ['甲', '乙']
+                # A different job quoting a legacy task is not a duplicate.
+                other = following['task']['task_id']
+                await call('manage_task', action='update', task_id=other, decisions=[f'引用 [{tid}] 报价'])
+                with service.w.db().connect(write=True) as conn:
+                    conn.execute('UPDATE tasks SET decisions_json=? WHERE task_id=?', ('["报价"]', tid))
+                overview = await call('workspace_context', project=pid)
+                by_id = {row['task_id']: row for row in overview['tasks']}
+                assert by_id[tid]['decisions'] == ['报价']
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=30))

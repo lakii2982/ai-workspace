@@ -90,9 +90,11 @@ def _compact_result(operation: str, result: dict) -> None:
             del result['files']
     if 'project_card' in result:
         # Remove only complete duplicates from overview rows. Direct task reads retain their list.
+        lines = set(result['project_card'].splitlines())
         for task in result.get('tasks', ()):
             if task.get('decisions') and all(
-                f"[{task['task_id']}] {text}\n" in result['project_card'] for text in task['decisions']
+                any(f"- [{state}] [{task['task_id']}] {text}" in lines for state in ('confirmed', 'tentative'))
+                for text in task['decisions']
             ):
                 del task['decisions']
         sections = []

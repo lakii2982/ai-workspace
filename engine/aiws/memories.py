@@ -477,10 +477,13 @@ class Memories:
         if old is not None:
             archive = path.parent / '.history' / f'{path.stem[:40]}-{uuid.uuid4().hex}.md'
             history = archive.relative_to(self.w.root).as_posix()
-            atomic(self._guard_path(history), old)
+            if check_current:
+                self.w.write_managed_bytes(self._guard_path(history), old, expected_target=None)
+            else:
+                atomic(self._guard_path(history), old)
         path = self._guard_path(path.relative_to(self.w.root).as_posix())
         if check_current:
-            atomic(path, data, expected_target=old)
+            self.w.write_managed_bytes(path, data, expected_target=old)
         else:
             atomic(path, data)
         return history

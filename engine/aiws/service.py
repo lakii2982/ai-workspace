@@ -332,7 +332,7 @@ class Service:
         files = Files(w)
         if action == 'publish':
             _require(params, 'project_id', 'task_id', 'source')
-            return files.publish(
+            result = files.publish(
                 project_id=params['project_id'],
                 task_id=params['task_id'],
                 source=params['source'],
@@ -344,6 +344,11 @@ class Service:
                 confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
                 confirm_decisions=params.get('confirm_decisions'),
             )
+            if params.get('handoff_note') is not None or params.get('decisions') or params.get('confirm_handoff'):
+                warning = _maybe_push_feishu(w, 'task', params['task_id'])
+                if warning:
+                    result['feishu_warning'] = warning
+            return result
         if action == 'record_sent':
             _require(params, 'project_id')
             return files.record_sent(

@@ -361,7 +361,7 @@ def test_replace_handwritten_rule_during_publish(work):
     path.write_text('## 硬约束与口径\n- [confirmed] 不含安装费\n', encoding='utf-8')
     files = Files(tasks.w)
     files.write_file(pid, 'a.md', b'new', task_id=tid)
-    files.publish(pid, tid, 'a.md', decisions=[{'text': '安装费单列', 'replaces': '不含安装费'}])
+    files.publish(pid, tid, 'a.md', note='不含安装费', decisions=[{'text': '安装费单列', 'replaces': '不含安装费'}])
     for _ in range(2):
         ctx = tasks.workspace_context(project=pid, include_dormant=True)
         assert '安装费单列' in ctx['project_card'] and '不含安装费' not in str(ctx)
@@ -439,3 +439,323 @@ def test_read_old_task_is_side_effect_free(work):
     with tasks.w.db().connect() as conn:
         assert list(conn.iterdump()) == before
     assert not path.exists() and legacy.read_bytes() == b'# legacy'
+
+
+def test_invalid_publication_never_replaces_or_archives(work, monkeypatch):
+    from aiws import files as module
+
+    tasks, pid, tid, _ = work
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'old', task_id=tid)
+    first = files.publish(pid, tid, 'a.md')
+    files.write_file(pid, 'a.md', b'new', task_id=tid)
+    monkeypatch.setattr(module, 'atomic', lambda *a, **kw: pytest.fail('wrote before validation'))
+    for args in ({'confirm_decisions': ['unknown']}, {'decisions': [{'text': 'new', 'replaces': 'unknown'}]},
+                 {'decisions': ['']}, {'confirm_handoff': 0}):
+        with pytest.raises(Error):
+            files.publish(pid, tid, 'a.md', **args)
+    assert (tasks.w.root / first['target_path']).read_bytes() == b'old'
+    assert files.list_publications(pid)['total'] == 1
+
+
+def _crash_publish(tasks, pid, tid, **kwargs):
+    import json
+
+    Files(tasks.w).write_file(pid, 'crash.md', b'new', task_id=tid)
+    script = """
+import json, os, sys
+from aiws.core import Workspace
+from aiws.files import Files
+Files._finish_publication = lambda *args: os._exit(23)
+Files(Workspace(sys.argv[1])).publish(sys.argv[2], sys.argv[3], 'crash.md', **json.loads(sys.argv[4]))
+"""
+    child = subprocess.run([sys.executable, '-c', script, str(tasks.w.root), pid, tid, json.dumps(kwargs)], timeout=20)
+    assert child.returncode == 23
+
+
+@pytest.mark.parametrize('action', ['open', 'overview', 'update', 'create', 'get', 'list'])
+def test_first_task_operation_recovers_before_read(work, action):
+    tasks, pid, tid, path = work
+    _crash_publish(tasks, pid, tid, decisions=['交稿'])
+    if action == 'get':
+        assert tasks.get(tid)['status'] == 'handed_off'
+    elif action == 'list':
+        assert tasks.list(project_id=pid)['items'][0]['status'] == 'handed_off'
+    elif action == 'update':
+        result = tasks.update(tid, confirm_handoff=True)
+        assert result['task']['status'] == 'completed'
+        assert '[confirmed]' in path.read_text(encoding='utf-8')
+    elif action == 'create':
+        assert '交稿' in tasks.create(pid, '续接')['project_card']
+    else:
+        args = {'task_id': tid} if action == 'open' else {'project': pid}
+        context = tasks.workspace_context(**args)
+        task = context['task'] if action == 'open' else context['tasks'][0]
+        assert task['status'] == 'handed_off' and task['decisions'] == ['交稿']
+        assert context['publications'][0]['live_matches']
+    assert Files(tasks.w).list_publications(pid)['total'] == 1
+
+
+@pytest.mark.parametrize('closing', [False, True])
+def test_recovery_never_replays_over_changed_task(work, closing):
+    tasks, pid, tid, path = work
+    tasks.update(tid, handoff_note='甲')
+    _crash_publish(tasks, pid, tid, **({'confirm_handoff': True} if closing else {'handoff_note': '旧交稿'}))
+    # Simulate a second client that predates intent recovery. Even an identical
+    # updated_at must not allow a different set of rows to be confirmed.
+    with tasks.w.db().connect(write=True) as conn:
+        if closing:
+            conn.execute("""UPDATE tasks SET card_json=json_insert(card_json, '$[#]',
+                         json_array('当前有效决策','tentative','乙',updated_at))""")
+        else:
+            conn.execute("UPDATE tasks SET status='completed', updated_at='2099-01-01'")
+        before = dict(conn.execute('SELECT * FROM tasks').fetchone())
+    result = Files(tasks.w).list_publications(pid)
+    assert result['pending_recovery'][0]['state'] == 'recovery_failed'
+    with tasks.w.db().connect() as conn:
+        assert dict(conn.execute('SELECT * FROM tasks').fetchone()) == before
+    if closing:
+        assert '[tentative] [JOB-0001] 乙' in tasks.workspace_context(project=pid)['project_card']
+    assert '旧交稿' not in path.read_text(encoding='utf-8')
+
+
+def test_interrupt_after_publication_commit_keeps_both_versions(work, monkeypatch):
+    tasks, pid, tid, _ = work
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'old', task_id=tid)
+    first = files.publish(pid, tid, 'a.md')
+    files.write_file(pid, 'a.md', b'new', task_id=tid)
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_card.Projection, 'refresh', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            files.publish(pid, tid, 'a.md', handoff_note='新稿')
+    new, old = files.list_publications(pid)['items']
+    assert old['pub_id'] == first['pub_id'] and new['live_matches']
+    assert (tasks.w.root / old['archived_path']).read_bytes() == b'old'
+    assert (tasks.w.root / new['target_path']).read_bytes() == b'new'
+    assert '新稿' in tasks.workspace_context(task_id=tid)['project_card']
+
+
+def test_promoted_manual_line_survives_main_card_failure(work, monkeypatch):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=[str(i) for i in range(20)])
+    archive = path.with_name(project_card.ARCHIVE)
+    archive.write_text('## 硬约束与口径\n- [confirmed] 唯一手写\n', encoding='utf-8')
+    original = Memories._replace_with_history
+
+    def fail_card(memory, target, *args):
+        if target == path:
+            assert '唯一手写' in archive.read_text(encoding='utf-8')
+            raise OSError('card busy')
+        return original(memory, target, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Memories, '_replace_with_history', fail_card)
+        assert tasks.workspace_context(project=pid)['project_card_warning']
+    for _ in range(2):
+        assert tasks.workspace_context(project=pid)['project_card'].count('唯一手写') == 1
+        assert '唯一手写' not in archive.read_text(encoding='utf-8')
+        assert archive.read_text(encoding='utf-8').count('[tentative]') == 1
+
+
+@pytest.mark.parametrize('broken', [None, project_card.CARD, project_card.ARCHIVE])
+def test_legacy_import_requires_both_files(work, monkeypatch, broken):
+    tasks, pid, tid, path = work
+    archive = path.with_name(project_card.ARCHIVE)
+    path.write_text(f'## 当前有效决策\n- [tentative] [{tid}] 主卡\n', encoding='utf-8')
+    archive.write_text(f'## 硬约束与口径\n- [confirmed] [{tid}] 冷档\n', encoding='utf-8')
+    with tasks.w.db().connect(write=True) as conn:
+        conn.execute("UPDATE tasks SET status='handed_off', decisions_json='[\"主卡\"]'")
+    read = Workspace.read_managed_bytes
+
+    def unavailable(w, target):
+        if target.name == broken:
+            raise PermissionError('unreadable')
+        return read(w, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Workspace, 'read_managed_bytes', unavailable)
+        saved = tasks.update(tid, decisions=['新增'])
+        if broken:
+            assert saved['project_card_warning']
+            with pytest.raises(Error, match='完整读取'):
+                tasks.update(tid, confirm_handoff=True)
+            assert '主卡' in path.read_text(encoding='utf-8') and '冷档' in archive.read_text(encoding='utf-8')
+    assert all(text in tasks.workspace_context(project=pid)['project_card'] for text in ('主卡', '冷档', '新增'))
+    path.unlink()
+    archive.unlink(missing_ok=True)
+    tasks.update(tid, confirm_decisions=['主卡'])
+    card = tasks.workspace_context(project=pid)['project_card']
+    assert f'## 硬约束与口径\n- [confirmed] [{tid}] 冷档' in card
+    assert f'[confirmed] [{tid}] 主卡' in card and f'[tentative] [{tid}] 新增' in card
+
+
+def test_completed_partial_and_retired_confirmation(work):
+    tasks, pid, tid, path = work
+    tasks.update(tid, status='completed')
+    tasks.update(tid, decisions=['X', 'Y'])
+    result = tasks.update(tid, confirm_decisions=['X'])
+    assert result['confirmation'] == {'confirmed': ['X'], 'tentative': ['Y']}
+    assert 'card_notice' not in result
+    assert result['task']['status'] == 'completed'
+    newer = tasks.create(pid, '改口径')['task']['task_id']
+    tasks.update(newer, decisions=[{'text': 'Z', 'replaces': 'X'}])
+    before = path.read_bytes()
+    with pytest.raises(Error, match='retired'):
+        tasks.update(tid, confirm_decisions=['Y', 'X'])
+    assert path.read_bytes() == before
+    tasks.update(tid, confirm_handoff=True)
+    assert f'[confirmed] [{tid}] Y' in path.read_text(encoding='utf-8')
+
+
+def test_replaying_old_replacement_cannot_reset_task(work):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['A'])
+    change = {'text': 'B', 'replaces': 'A'}
+    tasks.update(tid, decisions=[change])
+    current = tasks.update(tid, decisions=[{'text': 'C', 'replaces': 'B'}], status='completed')['task']
+    assert tasks.update(tid, decisions=[change])['task'] == current
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'new', task_id=tid)
+    files.publish(pid, tid, 'a.md', decisions=[change])
+    assert tasks.get(tid) == current and current['decisions'] == ['C']
+    assert f'[{tid}] B' not in path.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('name', [project_card.CARD, project_card.ARCHIVE])
+def test_card_fifo_does_not_hold_workspace_lock(work, name):
+    import os
+
+    if os.name == 'nt':
+        pytest.skip('Requires POSIX FIFO')
+    tasks, pid, tid, path = work
+    os.mkfifo(path.with_name(name))
+    script = """
+import sys
+from aiws.core import Workspace
+from aiws.tasks import Tasks
+tasks = Tasks(Workspace(sys.argv[1]))
+result = tasks.update(sys.argv[2], decisions=['safe'])
+assert result['project_card_warning']['code'] == 'PROJECT_CARD_UNAVAILABLE'
+assert 'safe' in tasks.workspace_context(task_id=sys.argv[2])['project_card']
+"""
+    subprocess.run([sys.executable, '-c', script, str(tasks.w.root), tid], timeout=10, check=True)
+
+
+@pytest.mark.parametrize('swap', ['file', 'parent', 'compare'])
+def test_card_swap_after_path_check_cannot_read_external_bytes(work, tmp_path, monkeypatch, swap):
+    import os
+
+    if os.name == 'nt':
+        pytest.skip('Requires POSIX dir_fd')
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['safe'])
+    external = tmp_path / 'outside'
+    external.mkdir()
+    victim = external / path.name
+    victim.write_bytes(b'- [confirmed] secret\n')
+    original = os.open
+    calls = []
+
+    def race(name, flags, *args, **kwargs):
+        if name == path.name and 'dir_fd' in kwargs:
+            calls.append(name)
+            if len(calls) == (2 if swap == 'compare' else 1):
+                if swap == 'parent':
+                    path.parent.rename(path.parent.with_name('saved'))
+                    path.parent.symlink_to(external, target_is_directory=True)
+                else:
+                    path.unlink()
+                    path.symlink_to(victim)
+        return original(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'open', race)
+        if swap == 'compare':
+            result = tasks.update(tid, decisions=['another'])
+        else:
+            result = tasks.create(pid, '续接')
+        assert calls and 'secret' not in str(result)
+        if swap != 'parent':
+            assert 'project_card_warning' in result
+    assert victim.read_bytes() == b'- [confirmed] secret\n'
+    assert list(external.iterdir()) == [victim]
+
+
+def test_retired_publications_are_frozen_by_project_and_id(work):
+    tasks, pid, tid, path = work
+    path.write_text('## 当前有效决策\n- [confirmed] 旧规则\n', encoding='utf-8')
+    files = Files(tasks.w)
+
+    def publish(project, job):
+        files.write_file(project, 'a.md', b'old', task_id=job)
+        return files.publish(project, job, 'a.md', note='旧规则')['pub_id']
+
+    old = publish(pid, tid)
+    other = Projects(tasks.w).create('新项目')['project_id']
+    publish(other, tasks.create(other, '另单')['task']['task_id'])
+    job = tasks.create(pid, '改规则')['task']['task_id']
+    tasks.update(job, decisions=[{'text': '新规则', 'replaces': '旧规则'}])
+    assert '旧规则' not in str(tasks.workspace_context(task_id=tid))
+    assert tasks.workspace_context(project=other)['publications'][0]['note'] == '旧规则'
+    revived = tasks.create(pid, '恢复')['task']['task_id']
+    tasks.update(revived, decisions=[{'text': '旧规则', 'replaces': '新规则'}])
+    new = publish(pid, tid)
+    notes = {p['pub_id']: p['note'] for p in tasks.workspace_context(project=pid)['publications']}
+    assert notes[new] == '旧规则' and '废止' in notes[old]
+    assert all(p['note'] == '旧规则' for p in files.list_publications(pid)['items'])
+
+
+@pytest.mark.parametrize('field', ['section', 'confidence'])
+def test_same_key_manual_edit_is_reported(work, field):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['原规则'])
+    section = '硬约束与口径' if field == 'section' else '当前有效决策'
+    state = 'confirmed' if field == 'confidence' else 'tentative'
+    edited = f'## {section}\n- [{state}] [{tid}] 原规则\n'
+    path.write_bytes(edited.encode())
+    result = tasks.workspace_context(project=pid)
+    assert '.history/' in result['card_notice']
+    assert f'## 当前有效决策\n- [tentative] [{tid}] 原规则' in result['project_card']
+    assert any(p.read_bytes() == edited.encode() for p in (path.parent / '.history').glob('*.md'))
+    assert 'card_notice' not in tasks.workspace_context(project=pid)
+
+
+def test_partial_confirmation_does_not_wake_legacy_handoff(work):
+    tasks, pid, tid, path = work
+    stamp = '2020-01-01T00:00:00+00:00'
+    with tasks.w.db().connect(write=True) as conn:
+        conn.execute('ALTER TABLE tasks DROP COLUMN handed_off_at')
+        conn.execute("UPDATE tasks SET status='handed_off', updated_at=?", (stamp,))
+    path.write_text(f'## 当前有效决策\n- [tentative] [{tid}] 甲\n- [tentative] [{tid}] 乙\n', encoding='utf-8')
+    result = tasks.update(tid, confirm_decisions=['甲'])
+    assert result['task']['handed_off_at'] == stamp
+    ctx = tasks.workspace_context(project=pid)
+    assert ctx['dormant_handed_off_count'] == 1 and ctx['pending_confirm'] == []
+    assert '甲' in ctx['project_card'] and '乙' not in ctx['project_card']
+
+
+def test_publish_pushes_committed_task_and_reports_sync_warning(work, monkeypatch):
+    from aiws.feishu_sync import FeishuSync
+
+    tasks, pid, tid, _ = work
+    service = Service(tasks.w.root)
+    Files(tasks.w).write_file(pid, 'a.md', b'new', task_id=tid)
+    pushed = []
+
+    def push(sync, entity, identity):
+        pushed.append((entity, identity, tasks.get(identity)['status']))
+        return 'offline'
+
+    monkeypatch.setattr(FeishuSync, 'auto_push_enabled', lambda self: True)
+    monkeypatch.setattr(FeishuSync, 'best_effort_push_entity', push)
+    params = dict(action='publish', project_id=pid, task_id=tid, source='a.md')
+    service.call('publish_deliverable', params)
+    for args in ({'decisions': ['甲']}, {'confirm_handoff': True}):
+        result = service.call('publish_deliverable', dict(params, **args))
+        assert result['feishu_warning'] == 'offline'
+    assert pushed == [('task', tid, 'handed_off'), ('task', tid, 'completed')]

@@ -65,14 +65,14 @@ def _json(value) -> str:
         raise Error('INVALID_ARGUMENT', 'Task data must be JSON serializable') from exc
 
 
-def _hide_retired(context, retired):
+def _hide_retired(context, retired, publications):
     """Filter contextual copies only. The original task and publication remain auditable."""
     tasks = [context['task']] if 'task' in context else context['tasks']
     for task in tasks:
         task['decisions'] = [text for text in task['decisions']
                              if (task['task_id'], normalized(text)) not in retired]
     for pub in context['publications']:
-        if (pub['task_id'], normalized(pub['note'] or '')) in retired:
+        if pub['pub_id'] in publications:
             pub['note'] = '旧口径已废止，原备注可查发布记录。'
 
 
@@ -95,6 +95,7 @@ class Tasks:
         files = Files(self.w)
         created = []
         with self.w.lock('workspace'):
+            files.recover_locked()
             project = Projects(self.w).get(project_id)
             try:
                 with db.connect(write=True) as conn:
@@ -114,7 +115,7 @@ class Tasks:
                     )
                     if status == 'handed_off':
                         mark_handoff(conn, tid, stamp)
-                    card, _, _ = card_context(self.w, conn, project, include_dormant=include_dormant)
+                    card, _, _, _ = card_context(self.w, conn, project, include_dormant=include_dormant)
                     if session_id is not None:
                         self._bind(conn, session_id, tid)
                     task = self._get(conn, tid)
@@ -137,8 +138,13 @@ class Tasks:
     def _get(self, conn, task_id: str) -> dict:
         return self.w.db().row_to_task(self._row(conn, task_id))
 
+    def _recover_before_read(self, conn):
+        if conn.execute('SELECT 1 FROM publication_intents LIMIT 1').fetchone():
+            Files(self.w)._recover_publications()
+
     def get(self, task_id: str, project_id: str | None = None) -> dict:
         with self.w.db().connect() as conn:
+            self._recover_before_read(conn)
             task = self._get(conn, task_id)
             if project_id is not None and task['project_id'] != project_id:
                 raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
@@ -165,6 +171,7 @@ class Tasks:
         where = (' WHERE ' + ' AND '.join(filters)) if filters else ''
         db = self.w.db()
         with db.connect() as conn:
+            self._recover_before_read(conn)
             conn.execute('BEGIN')
             extra = {}
             if status == 'active':
@@ -187,7 +194,7 @@ class Tasks:
                metadata=None, agent=None, session_id=None, handoff_note=None, confirm_handoff=False,
                confirm_decisions=None) -> dict:
         files = Files(self.w)
-        with self.w.lock('workspace'), handoff_transaction(self.w) as (conn, projection):
+        with self.w.lock('workspace'), handoff_transaction(self.w, recover=files.recover_locked) as (conn, projection):
             stored = self._row(conn, task_id)
             task = self.w.db().row_to_task(stored)
             if project_id is not None and task['project_id'] != project_id:
@@ -271,11 +278,12 @@ class Tasks:
         card_texts = set()
         if pid:
             with self.w.lock('workspace'), self.w.db().connect() as conn:
-                card, card_texts, retired = card_context(self.w, conn, result['project'], include_dormant=include_dormant)
+                card, card_texts, retired, publications = card_context(
+                    self.w, conn, result['project'], include_dormant=include_dormant)
                 result.update(card)
                 if retired:
                     card_texts.update(text for _, text in retired)
-                    _hide_retired(result, retired)
+                    _hide_retired(result, retired, publications)
                 if 'dormant_handed_off_count' not in result:
                     dormant, cutoff = dormant_filter(conn)
                     result['dormant_handed_off_count'] = conn.execute(

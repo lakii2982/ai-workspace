@@ -9,7 +9,6 @@ from pathlib import Path
 
 from .core import Error, now
 from .memories import Memories, normalized_decision as normalized
-from .platform_runtime import read_shared_bytes
 
 SECTIONS = ('硬约束与口径', '当前有效决策', '踩坑与卡点')
 EMPTY = '\n\n'.join('## ' + name for name in SECTIONS) + '\n'
@@ -28,6 +27,7 @@ class Decision:
     text: str
     stamp: str = ''
     replaces: tuple = ()  # (job, normalized text) pairs as of the explicit replacement
+    retired_publications: tuple | None = None
 
     @property
     def key(self):
@@ -76,15 +76,38 @@ def _parse(raw, result=None):
 def _read(memory, project, name):
     path = memory._guard_path((Path(project['path']) / '记忆' / name).as_posix())
     try:
-        return path, read_shared_bytes(path)
+        return path, memory.w.read_managed_bytes(path)
     except FileNotFoundError:
         return path, None
 
 
 def legacy_entries(w, project, tid):
     """Import only tagged v1 lines, never arbitrary historical task notes."""
-    _, raw = _read(Memories(w), project, CARD)
-    return [d for d in _parse(raw or b'') if d.job == tid]
+    memory = Memories(w)
+    items = {}
+    for name in (ARCHIVE, CARD):
+        _, raw = _read(memory, project, name)
+        for item in _parse(raw or b''):
+            if item.job == tid:
+                items[item.key] = item
+    return list(items.values())
+
+
+def import_rows(w, project, tid, rows, stamp):
+    """Claim legacy sources only after both reads succeed, keeping stronger evidence."""
+    for item in legacy_entries(w, project, tid):
+        row = rows.setdefault(normalized(item.text), [item.section, item.confidence, item.text, stamp])
+        if item.confidence == 'confirmed':
+            row[1] = 'confirmed'
+        if item.section == SECTIONS[0]:
+            row[0] = item.section
+
+
+def ledger_rows(raw):
+    if raw is None:
+        return [], True
+    data = json.loads(raw)
+    return (data['pending_import'], True) if isinstance(data, dict) else (data, False)
 
 
 def _render(items):
@@ -124,7 +147,16 @@ class Projection:
         self.result = {}
         self.project = None
         self.retired = set()
+        self.retired_publications = set()
+        self.legacy_replacements = {}
         self.confirmed_job = None
+        self.previous_lines = set()
+
+    def expect_previous(self, tid, raw):
+        # A legitimate promotion changes the stored line before the file is rendered.
+        for fields in ledger_rows(raw)[0]:
+            item = Decision(tid, *fields)
+            self.previous_lines.add((item.section, item.line))
 
     def capture(self, conn, project, columns=None):
         self.project = project
@@ -135,6 +167,28 @@ class Projection:
             f'SELECT task_id, title, status, {stamp} AS stamp, {ledger} AS ledger FROM tasks '
             f"WHERE project_id=? AND (status='handed_off' OR {ledger} IS NOT NULL) ORDER BY task_id",
             (project['project_id'],)).fetchall()
+
+    def finish_imports(self, conn):
+        """Finish previously deferred takeovers under the workspace lock before rebuilding."""
+        changed = False
+        for row in self.rows:
+            raw = row['ledger']
+            if not raw or not raw.startswith('{'):
+                continue
+            records, pending = ledger_rows(raw)
+            if not pending:
+                continue
+            rows = {normalized(record[2]): record for record in records}
+            try:
+                import_rows(self.memory.w, self.project, row['task_id'], rows, row['stamp'])
+            except (OSError, Error) as exc:
+                self.result['project_card_warning'] = _warning(exc)
+                continue
+            conn.execute('UPDATE tasks SET card_json=? WHERE task_id=? AND card_json=?',
+                         (json.dumps(list(rows.values()), ensure_ascii=False), row['task_id'], raw))
+            changed = True
+        if changed:
+            self.capture(conn, self.project)
 
     def refresh(self, *, include_dormant=False, context=False):
         if self.project is None:
@@ -156,22 +210,29 @@ class Projection:
                 return set()
 
     def _load(self):
-        managed = {row['task_id'] for row in self.rows if row['ledger'] is not None}
+        managed = set()
         items = {}
         for row in self.rows:
-            for fields in json.loads(row['ledger'] or '[]'):
+            records, pending = ledger_rows(row['ledger'])
+            if not pending:
+                managed.add(row['task_id'])
+            for fields in records:
                 item = Decision(row['task_id'], *fields)
                 items[item.key] = item
 
-        files = self._merge_manual(items, managed)
         replaced = {tuple(key): item.job for item in items.values() for key in item.replaces}
         self.retired = set(replaced)
-        return files, managed, items, replaced
+        files = self._merge_manual(items, managed)
+        self.retired_publications = {pub for item in items.values() for pub in item.retired_publications or ()}
+        # For older ledgers the only available cutoff is the replacement row's timestamp.
+        self.legacy_replacements = {text: item.stamp for item in items.values()
+                                    if item.retired_publications is None for _, text in item.replaces}
+        return files, items, replaced
 
     def replacement_targets(self, conn, project):
         """Freeze exact sources, including manual lines. Later decisions may reinstate a rule."""
         self.capture(conn, project)
-        files, _, items, replaced = self._load()
+        files, items, replaced = self._load()
         if not files:
             raise Error('CONFLICT', '暂时无法核对旧口径，请检查项目决策卡后重试。')
         return {key: item for key, item in items.items() if key not in replaced}
@@ -180,7 +241,7 @@ class Projection:
         cutoff = _cutoff()
         waiting = {row['task_id']: row for row in self.rows if row['status'] == 'handed_off'}
         dormant = {tid for tid, row in waiting.items() if row['stamp'] < cutoff}
-        files, managed, items, replaced = self._load()
+        files, items, replaced = self._load()
         retired = [(items[key], job) for key, job in replaced.items() if key in items]
         ordered = sorted((d for key, d in items.items() if key not in replaced), key=lambda d: (d.stamp, d.job))
         if self.confirmed_job:
@@ -194,7 +255,8 @@ class Projection:
                                              'protected_overflow': sum(d.protected for d in archive)}
         if context:
             self._context(ordered, hot, waiting, dormant, include_dormant)
-        if files and managed:
+        ledgers = [row['ledger'] for row in self.rows if row['ledger']]
+        if files and ledgers and not any(raw.startswith('{') for raw in ledgers):
             try:
                 self._write(files, hot, archive, retired)
             except (Error, OSError) as exc:
@@ -205,6 +267,7 @@ class Projection:
 
     def _merge_manual(self, items, managed):
         files = {}
+        recorded = set(items)
         for name in (ARCHIVE, CARD):
             try:
                 path, raw = _read(self.memory, self.project, name)
@@ -215,8 +278,11 @@ class Projection:
             files[name] = path, raw
             for item in _parse(raw or b'', self.result):
                 if item.job not in managed:
-                    items[item.key] = item
-                elif item.key not in items:
+                    if item.key not in recorded:
+                        items[item.key] = item
+                elif ((item.section, item.line) not in self.previous_lines
+                      and (item.key not in items or item.line != items[item.key].line
+                           or (item.key not in self.retired and item.section != items[item.key].section))):
                     self.result['card_notice'] = ('带任务编号的条目按任务记录恢复。手改原稿见 .history/，'
                                                   '另加手写条目请省略任务编号。')
         return files
@@ -236,22 +302,35 @@ class Projection:
                                                      and d.confidence == 'tentative'})
 
     def _write(self, files, hot, archive, retired):
-        # Write the archive first. Replaying the same state after interruption is a no-op.
-        for name, group in ((ARCHIVE, archive), (CARD, hot)):
-            path, old = files[name]
-            extra = b''
-            if name == ARCHIVE:
-                extra = ''.join(f'\n## 已废止 · 由 {job} 替换\n{item.line}\n' for item, job in retired).encode()
-            if not group and not extra and old is None:
-                continue
-            data = _render(group) + extra
-            if old != data:
-                self.memory._replace_with_history(path, old, data, True)
+        archive_path, old_archive = files[ARCHIVE]
+        card_path, old_card = files[CARD]
+        extra = ''.join(f'\n## 已废止 · 由 {job} 替换\n{item.line}\n' for item, job in retired).encode()
+        final = _render(archive) + extra
+        card = _render(hot)
+        # Stage demotions without removing the only copy of any promoted manual
+        # line. A crash anywhere leaves a union that _merge_manual can de-duplicate.
+        if old_card != card and (hot or old_card is not None):
+            cold_keys = {item.key for item in _parse(old_archive or b'')}
+            promotions = [item for item in hot if item.key in cold_keys]
+            staged = _render([*archive, *promotions]) + extra
+            if (archive or extra) and old_archive != staged:
+                self.memory._replace_with_history(archive_path, old_archive, staged, True)
+                old_archive = staged
+            self.memory._replace_with_history(card_path, old_card, card, True)
+        if (archive or extra or old_archive is not None) and old_archive != final:
+            self.memory._replace_with_history(archive_path, old_archive, final, True)
 
 
 def card_context(w, conn, project, *, include_dormant=False):
     view = Projection(w)
     view.result = {'project_card': '', 'pending_confirm': []}
     view.capture(conn, project)
+    view.finish_imports(conn)
     texts = view.refresh(include_dormant=include_dormant, context=True)
-    return view.result, texts, view.retired
+    if view.legacy_replacements:
+        pubs = conn.execute('SELECT pub_id, note, published_at FROM publications WHERE project_id=?',
+                            (project['project_id'],))
+        view.retired_publications.update(
+            pub['pub_id'] for pub in pubs
+            if pub['published_at'] <= view.legacy_replacements.get(normalized(pub['note']), ''))
+    return view.result, texts, view.retired, view.retired_publications

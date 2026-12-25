@@ -16,7 +16,8 @@ from .platform_runtime import (
     move_file_no_replace,
     replace_file,
 )
-from .handoff import apply_handoff, handoff_transaction
+from .handoff import commit_handoff, handoff_transaction, prepare_handoff
+from .project_card import Projection
 from .projects import Projects, page, require_text, validate_pagination
 
 _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
@@ -374,11 +375,11 @@ class Files:
         with handoff_transaction(self.w) as (conn, projection):
             result = self._finish_publication(conn, payload)
             projection.result = result
-            if handoff := payload.get('handoff'):
+            if 'handoff' in payload:
+                raise Error('CONFLICT', '旧交稿缺少任务版本，无法安全地自动确认。')
+            if plan := payload.get('handoff_plan'):
                 project = Projects(self.w)._get(conn, payload['project_id'])
-                task = self._task(conn, payload['project_id'], payload['task_id'])
-                apply_handoff(self.w, conn, projection, project, task, payload['published_at'],
-                              publishing=True, **handoff)
+                commit_handoff(conn, projection, project, payload['task_id'], plan, replay=True)
             return result
 
     def _recover_publications_locked(self, reader) -> list[dict]:
@@ -386,6 +387,7 @@ class Files:
         db = self.w.db()
         rows = reader.execute('SELECT * FROM publication_intents ORDER BY created_at').fetchall()
         for row in rows:
+            payload = None
             try:
                 payload = json.loads(row['payload_json'])
                 if any(payload[key] != row[key] for key in ('pub_id', 'project_id', 'task_id')):
@@ -408,13 +410,18 @@ class Files:
                 # Preserve the intent for diagnosis. The per-row transaction has
                 # rolled back any partial ledger or checkpoint changes.
                 pending.append({'pub_id': row['pub_id'], 'state': 'recovery_failed',
+                                'target_path': payload.get('target_path') if isinstance(payload, dict) else None,
                                 'error': f'{type(exc).__name__}: {exc}'})
         return pending
 
+    def recover_locked(self) -> list[dict]:
+        with self.w.db().connect() as reader:
+            return self._recover_publications_locked(reader)
+
     def _recover_publications(self) -> list[dict]:
         """Finalize crash-interrupted publications without rewriting business bytes."""
-        with self.w.lock('workspace'), self.w.db().connect() as reader:
-            return self._recover_publications_locked(reader)
+        with self.w.lock('workspace'):
+            return self.recover_locked()
 
     def publish(self, project_id: str, task_id: str, source: str, name: str | None = None,
                 note: str = '', sent_to: str = '', *, handoff_note=None, decisions=None,
@@ -446,6 +453,13 @@ class Files:
                 target_relative = target.relative_to(self.w.root).as_posix()
                 if any(item.get('target_path') == target_relative for item in pending):
                     raise Error('CONFLICT', 'Resolve the interrupted publication for this target first')
+                stamp = now()
+                plan = None
+                if (handoff_note is not None or decisions is not None or confirm_handoff is not False
+                        or confirm_decisions is not None):
+                    plan = prepare_handoff(self.w, reader, Projection(self.w), project, task, stamp,
+                                           handoff_note=handoff_note, decisions=decisions, publication=(pub_id, note),
+                                           confirm_handoff=confirm_handoff, confirm_decisions=confirm_decisions)
                 file_hash = digest(source_path)
                 archived_path, previous_pub_ids = None, []
                 if target.exists():
@@ -478,16 +492,14 @@ class Files:
                                     previous_pub_ids.append(row['pub_id'])
                             except OSError:
                                 pass
-                stamp = now()
                 payload = {'pub_id': pub_id, 'task_id': task_id, 'project_id': project_id,
                            'source_path': source_path.relative_to(self.w.root).as_posix(),
                            'target_path': target_relative,
                            'file_hash': file_hash, 'old_hash': old_hash, 'archived_path': archived_path,
                            'previous_pub_ids': previous_pub_ids, 'note': note, 'sent_to': sent_to,
                            'published_at': stamp}
-                if handoff_note is not None or decisions is not None or confirm_handoff or confirm_decisions is not None:
-                    payload['handoff'] = {'handoff_note': handoff_note, 'decisions': decisions,
-                                          'confirm_handoff': confirm_handoff, 'confirm_decisions': confirm_decisions}
+                if plan:
+                    payload['handoff_plan'] = plan
                 with db.connect(write=True) as conn:
                     conn.execute(
                         'INSERT INTO publication_intents(pub_id, project_id, task_id, payload_json, created_at) '
@@ -501,6 +513,10 @@ class Files:
                     atomic(target, source_path, sync=True, expected_hash=file_hash)
                 result = self._commit_publication(payload)
             except BaseException:
+                # A signal can land after COMMIT, including during Markdown projection.
+                # Only compensate if this publication never reached the ledger.
+                if reader.execute('SELECT 1 FROM publications WHERE pub_id=?', (pub_id,)).fetchone():
+                    raise
                 # Ordinary exceptions are compensated immediately. A hard process
                 # exit skips this block and is handled by _recover_publications().
                 # atomic() can fail after replacement during directory fsync.
