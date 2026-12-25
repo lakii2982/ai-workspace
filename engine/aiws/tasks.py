@@ -8,7 +8,7 @@ from .core import Error, Workspace, now
 from .files import Files
 from .platform_runtime import directory_label, is_path_alias
 from .handoff import apply_handoff, handoff_transaction, mark_handoff
-from .project_card import card_context, dormant_filter
+from .project_card import card_context, dormant_filter, normalized
 from .projects import Projects, page, require_text, validate_pagination
 
 VALID_STATUSES = ('new', 'in_progress', 'review', 'blocked', 'handed_off', 'completed', 'cancelled')
@@ -65,6 +65,17 @@ def _json(value) -> str:
         raise Error('INVALID_ARGUMENT', 'Task data must be JSON serializable') from exc
 
 
+def _hide_retired(context, retired):
+    """Filter contextual copies only. The original task and publication remain auditable."""
+    tasks = [context['task']] if 'task' in context else context['tasks']
+    for task in tasks:
+        task['decisions'] = [text for text in task['decisions']
+                             if (task['task_id'], normalized(text)) not in retired]
+    for pub in context['publications']:
+        if (pub['task_id'], normalized(pub['note'] or '')) in retired:
+            pub['note'] = '旧口径已废止，原备注可查发布记录。'
+
+
 class Tasks:
     VALID_STATUSES = VALID_STATUSES
 
@@ -103,7 +114,7 @@ class Tasks:
                     )
                     if status == 'handed_off':
                         mark_handoff(conn, tid, stamp)
-                    card, _ = card_context(self.w, conn, project, include_dormant=include_dormant)
+                    card, _, _ = card_context(self.w, conn, project, include_dormant=include_dormant)
                     if session_id is not None:
                         self._bind(conn, session_id, tid)
                     task = self._get(conn, tid)
@@ -260,8 +271,11 @@ class Tasks:
         card_texts = set()
         if pid:
             with self.w.lock('workspace'), self.w.db().connect() as conn:
-                card, card_texts = card_context(self.w, conn, result['project'], include_dormant=include_dormant)
+                card, card_texts, retired = card_context(self.w, conn, result['project'], include_dormant=include_dormant)
                 result.update(card)
+                if retired:
+                    card_texts.update(text for _, text in retired)
+                    _hide_retired(result, retired)
                 if 'dormant_handed_off_count' not in result:
                     dormant, cutoff = dormant_filter(conn)
                     result['dormant_handed_off_count'] = conn.execute(

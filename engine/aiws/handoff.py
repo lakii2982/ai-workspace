@@ -34,12 +34,17 @@ def entries(decisions, handoff_note):
     for value in [*(decisions or []), *([] if handoff_note is None else [handoff_note])]:
         item = value if isinstance(value, dict) else {'text': value}
         text = item.get('text')
-        confidence = item.get('confidence', 'tentative')
+        replaces = item.get('replaces')
+        confidence = item.get('confidence', 'confirmed' if replaces is not None else 'tentative')
         section = item.get('section', SECTIONS[1])
         if (not isinstance(text, str) or not text.strip() or '\x00' in text
                 or section not in SECTIONS or confidence not in ('confirmed', 'tentative')):
             raise Error('INVALID_ARGUMENT', 'Expected non-empty decision text, valid section and confidence')
-        yield section, confidence, ' '.join(text.split())
+        if replaces is not None:
+            if (not isinstance(replaces, str) or not replaces.strip() or confidence != 'confirmed'
+                    or normalized(replaces) == normalized(text)):
+                raise Error('INVALID_ARGUMENT', '仅在已确认变更时传 replaces，填写与新口径不同的旧口径全文。')
+        yield section, confidence, ' '.join(text.split()), replaces
 
 
 def apply_handoff(w, conn, projection, project, task, stamp, *, decisions=None, handoff_note=None,
@@ -49,6 +54,9 @@ def apply_handoff(w, conn, projection, project, task, stamp, *, decisions=None, 
     if type(confirm_handoff) is not bool or (handoff_note is not None and not isinstance(handoff_note, str)):
         raise Error('INVALID_ARGUMENT', 'Expected boolean confirm_handoff and text handoff_note')
     changes = list(entries(decisions, handoff_note))
+    replaced = {normalized(old) for _, _, _, old in changes if old}
+    if replaced and any(normalized(text) in replaced for _, _, text, _ in changes):
+        raise Error('INVALID_ARGUMENT', '请只提交新口径，把废止的旧正文写在 replaces 中。')
     if confirm_handoff:
         status = 'completed'
     elif status is None and (handoff_note is not None or (publishing and changes)):
@@ -76,7 +84,8 @@ def apply_handoff(w, conn, projection, project, task, stamp, *, decisions=None, 
             _ensure_column(conn, columns, 'handed_off_at')
             values['handed_off_at'] = stamp if status == 'handed_off' else None
         _ensure_column(conn, columns, 'card_json')
-        ledger = _merge(w, raw, projection, project, task, stamp, changes, status, confirm_decisions)
+        targets = projection.replacement_targets(conn, project) if replaced else {}
+        ledger = _merge(w, raw, projection, project, task, stamp, changes, status, confirm_decisions, targets)
         if ledger:
             values['card_json'] = ledger
 
@@ -86,7 +95,25 @@ def apply_handoff(w, conn, projection, project, task, stamp, *, decisions=None, 
         projection.capture(conn, project, columns)
 
 
-def _merge(w, raw, projection, project, task, stamp, changes, status, confirm_decisions):
+def _replace(row, replaces, targets, retired):
+    old = normalized(replaces)
+    if len(row) > 4 and any(text == old for _, text in row[4]):
+        return  # Retrying the same change must not retire a later reinstatement.
+    if retired:
+        raise Error('INVALID_ARGUMENT', '本任务的这条口径已废止，请在新任务中重新确认。')
+    matches = [key for key in targets if key[1] == old]
+    if not matches:
+        raise Error('INVALID_ARGUMENT', '本项目没有这条有效口径，请从决策卡复制旧正文，不含状态和任务编号。')
+    if any(targets[key].section == SECTIONS[0] for key in matches):
+        row[0] = SECTIONS[0]
+    if len(row) == 4:
+        row.append([])
+    row[4].extend(matches)
+    for key in matches:
+        del targets[key]
+
+
+def _merge(w, raw, projection, project, task, stamp, changes, status, confirm_decisions, targets):
     tid = task['task_id']
     rows = {normalized(row[2]): row for row in json.loads(raw or '[]')}
     if raw is None and (task['decisions'] or task['status'] == 'handed_off'):
@@ -95,8 +122,10 @@ def _merge(w, raw, projection, project, task, stamp, changes, status, confirm_de
                 rows[normalized(item.text)] = [item.section, item.confidence, item.text, task['updated_at']]
         except (OSError, Error) as exc:
             projection.result['project_card_warning'] = {'code': 'PROJECT_CARD_UNAVAILABLE', 'message': str(exc)}
-    for section, confidence, text in changes:
+    for section, confidence, text, replaces in changes:
         row = rows.setdefault(normalized(text), [section, confidence, text, stamp])
+        if replaces:
+            _replace(row, replaces, targets, (tid, normalized(text)) in projection.retired)
         if confidence == 'confirmed':
             row[1] = 'confirmed'
         if section == SECTIONS[0]:
@@ -104,6 +133,7 @@ def _merge(w, raw, projection, project, task, stamp, changes, status, confirm_de
     if confirm_decisions is not None:
         if not isinstance(confirm_decisions, list) or status == 'completed':
             raise Error('INVALID_ARGUMENT', 'Confirm a list of decision texts separately from closing the task')
+        projection.confirmed_job = tid
         for text in confirm_decisions:
             if not isinstance(text, str) or normalized(text) not in rows:
                 raise Error('INVALID_ARGUMENT', 'Unknown decision for this task')

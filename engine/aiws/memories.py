@@ -472,13 +472,17 @@ class Memories:
             result['history_path'] = history
         return result
 
-    def _replace_with_history(self, path, old, data):
+    def _replace_with_history(self, path, old, data, check_current=False):
         history = None
         if old is not None:
             archive = path.parent / '.history' / f'{path.stem[:40]}-{uuid.uuid4().hex}.md'
             history = archive.relative_to(self.w.root).as_posix()
             atomic(self._guard_path(history), old)
-        atomic(self._guard_path(path.relative_to(self.w.root).as_posix()), data)
+        path = self._guard_path(path.relative_to(self.w.root).as_posix())
+        if check_current:
+            atomic(path, data, expected_target=old)
+        else:
+            atomic(path, data)
         return history
 
     def delete(self, name, *, project_id=None, scope='project', kind=None, expected_hash=None) -> dict:

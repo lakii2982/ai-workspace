@@ -219,6 +219,7 @@ def test_partial_confirmation_dormancy_and_revive(work, monkeypatch):
     svc = Service(tasks.w.root)
     result = svc.call('manage_task', dict(action='update', task_id=tid, confirm_decisions=['ａ 版']))
     assert result['task']['status'] == 'handed_off'
+    assert result['confirmation'] == {'confirmed': ['A 版'], 'tentative': ['甲', '乙']}
     assert '- [confirmed] [JOB-0001] A 版' in path.read_text(encoding='utf-8')
     assert path.read_text(encoding='utf-8').count('[tentative]') == 2
     with pytest.raises(Error):
@@ -313,3 +314,128 @@ def test_project_card_archive_alias_not_followed(work, tmp_path):
     assert saved['project_card_warning']['code'] == 'PROJECT_CARD_UNAVAILABLE'
     assert '仍需保留' in tasks.workspace_context(project=pid)['project_card']
     assert victim.read_bytes() == b'untouched'
+
+
+def test_replace_rule_is_scoped_replayable_and_hides_stale_context(work):
+    tasks, pid, tid, path = work
+    old, new = '报价含税 13%', '未税报价，税额另列'
+    Memories(tasks.w).save('tax', old, project_id=pid, pinned=True)
+    tasks.update(tid, decisions=[{'section': '硬约束与口径', 'text': old, 'confidence': 'confirmed'}])
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'tax', task_id=tid)
+    files.publish(pid, tid, 'a.md', note=old)
+    other = Projects(tasks.w).create('另一个报价')['project_id']
+    other_job = tasks.create(other, '照常报价')['task']['task_id']
+    tasks.update(other_job, decisions=[old])
+    job = tasks.create(pid, '新口径')['task']['task_id']
+    change = {'text': new, 'replaces': '报价含税 １３%'}
+    for invalid in [dict(change, replaces='未知'), dict(change, confidence='tentative'), dict(change, text=old)]:
+        with pytest.raises(Error, match='口径|变更'):
+            tasks.update(job, decisions=[invalid])
+    with pytest.raises(Error, match='只提交新口径'):
+        tasks.update(job, decisions=[change, old])
+    for _ in range(2):
+        tasks.update(job, decisions=[change])
+        for ctx in (tasks.workspace_context(project=pid), tasks.workspace_context(task_id=tid, include_dormant=True),
+                    tasks.create(pid, '补单')):
+            assert old not in str(ctx)
+            assert ctx['project_card'].startswith(f'## 硬约束与口径\n- [confirmed] [{job}] {new}')
+        archive = path.with_name(project_card.ARCHIVE)
+        assert archive.read_text(encoding='utf-8').count(old) == 1
+        assert f'已废止 · 由 {job} 替换' in archive.read_text(encoding='utf-8')
+        archive.unlink()
+        path.unlink()
+    assert tasks.get(tid)['decisions'] == [old]
+    assert files.list_publications(pid)['items'][0]['note'] == old
+    assert '旧口径已废止' in tasks.workspace_context(project=pid)['publications'][0]['note']
+    assert old in tasks.workspace_context(project=other)['project_card']
+    tasks.update(tid, confirm_handoff=True)
+    revived = tasks.create(pid, '税制再次调整')['task']['task_id']
+    tasks.update(revived, decisions=[{'text': old, 'replaces': new}])
+    tasks.update(job, decisions=[change])
+    assert new not in path.read_text(encoding='utf-8') and old in path.read_text(encoding='utf-8')
+
+
+def test_replace_handwritten_rule_during_publish(work):
+    tasks, pid, tid, path = work
+    path.write_text('## 硬约束与口径\n- [confirmed] 不含安装费\n', encoding='utf-8')
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'new', task_id=tid)
+    files.publish(pid, tid, 'a.md', decisions=[{'text': '安装费单列', 'replaces': '不含安装费'}])
+    for _ in range(2):
+        ctx = tasks.workspace_context(project=pid, include_dormant=True)
+        assert '安装费单列' in ctx['project_card'] and '不含安装费' not in str(ctx)
+        assert path.with_name(project_card.ARCHIVE).read_text(encoding='utf-8').count('不含安装费') == 1
+
+
+def test_external_edit_between_read_and_write_is_merged(work, monkeypatch):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['原条目'])
+    original = Memories._replace_with_history
+    edited = '## 硬约束与口径\n- [confirmed] 禁止外发\n- [confirmed] 禁止外发\n- [tentative] [JOB-0001] 修改措辞\n'
+
+    def racing_save(memory, target, old, data, *args):
+        if target == path and '禁止外发'.encode() not in old:
+            path.write_bytes(edited.encode())
+        return original(memory, target, old, data, *args)
+
+    monkeypatch.setattr(Memories, '_replace_with_history', racing_save)
+    result = tasks.update(tid, handoff_note='补充条目')
+    assert '同时编辑' in result['card_notice'] and '.history/' in result['card_notice']
+    hot = path.read_text(encoding='utf-8')
+    assert all(hot.count(s) == 1 for s in ('禁止外发', '原条目', '补充条目'))
+    assert any(p.read_bytes() == edited.encode() for p in (path.parent / '.history').glob('*.md'))
+    assert 'card_notice' not in tasks.workspace_context(project=pid)
+
+
+def test_persistent_external_changes_defer_projection(work, monkeypatch):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=['已存'])
+    original = Memories._replace_with_history
+
+    def racing_save(memory, target, old, data, *args):
+        path.write_bytes(old + '- [confirmed] 手写\n'.encode())
+        return original(memory, target, old, data, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Memories, '_replace_with_history', racing_save)
+        result = tasks.update(tid, handoff_note='新稿')
+        assert result['task']['status'] == 'handed_off' and '已保留手动编辑' in result['project_card_warning']['message']
+        assert path.read_bytes().count('手写'.encode()) == 3
+    card = tasks.workspace_context(project=pid)['project_card']
+    assert card.count('手写') == 1 and '新稿' in card
+
+
+def test_overview_only_trims_whole_duplicate_decision_lists(work):
+    from aiws.mcp_server import _compact_result
+
+    tasks, pid, tid, _ = work
+    tasks.update(tid, decisions=[{'text': '底价', 'section': '硬约束与口径', 'confidence': 'confirmed'},
+                                 '报价待复核'], status='handed_off')
+    ctx = tasks.workspace_context(project=pid)
+    _compact_result('workspace_context', ctx)
+    assert 'decisions' not in ctx['tasks'][0] and '当前有效决策\n[tentative]' in ctx['project_card']
+    opened = tasks.workspace_context(task_id=tid)
+    _compact_result('workspace_context', opened)
+    assert opened['task']['decisions'] == ['底价', '报价待复核']
+    tasks.update(tid, decisions=['报价待复核', '字' * 1024])
+    ctx = tasks.workspace_context(project=pid)
+    _compact_result('workspace_context', ctx)
+    assert ctx['tasks'][0]['decisions'] == ['报价待复核', '字' * 1024]
+
+
+def test_read_old_task_is_side_effect_free(work):
+    tasks, pid, tid, path = work
+    legacy = path.parent.parent / 'PROJECT.md'
+    legacy.write_bytes(b'# legacy')
+    with tasks.w.db().connect(write=True) as conn:
+        conn.execute('ALTER TABLE tasks DROP COLUMN handed_off_at')
+        conn.execute('ALTER TABLE tasks DROP COLUMN card_json')
+        conn.execute("UPDATE tasks SET primary_draft='C:/external/old.docx'")
+    with tasks.w.db().connect() as conn:
+        before = list(conn.iterdump())
+    assert tasks.workspace_context(task_id=tid)['task']['primary_draft'] == 'C:/external/old.docx'
+    assert not tasks.workspace_context(project=pid)['pending_confirm']
+    with tasks.w.db().connect() as conn:
+        assert list(conn.iterdump()) == before
+    assert not path.exists() and legacy.read_bytes() == b'# legacy'

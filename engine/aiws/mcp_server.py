@@ -89,12 +89,18 @@ def _compact_result(operation: str, result: dict) -> None:
         if not any(result['files'].values()):
             del result['files']
     if 'project_card' in result:
+        # Remove only complete duplicates from overview rows. Direct task reads retain their list.
+        for task in result.get('tasks', ()):
+            if task.get('decisions') and all(
+                f"[{task['task_id']}] {text}\n" in result['project_card'] for text in task['decisions']
+            ):
+                del task['decisions']
         sections = []
         for section in result['project_card'].strip().split('\n\n'):
             title, _, body = section.partition('\n')
             if body:
                 lines = body.removeprefix('- ').replace('\n- ', '\n')
-                sections.append(lines if title == '## 当前有效决策' else title[3:] + '\n' + lines)
+                sections.append(lines if not sections and title == '## 当前有效决策' else title[3:] + '\n' + lines)
         result['project_card'] = '\n\n'.join(sections)
         result['pending_confirm'] = [row['task_id'] for row in result['pending_confirm']]
         if not result.get('dormant_handed_off_count'):
@@ -296,8 +302,9 @@ def build_server(
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Create, inspect, list or update tasks. On update, decisions are strings or {text, confidence?, section?}.
-        Default tentative. Use handed_off for feedback. confirm_decisions accepts exact texts for partial approval.
+        """Create, inspect, list or update tasks. On update, decisions are strings or {text, confidence?, section?, replaces?}.
+        Tentative by default. Only for approved changes, set replaces to the exact old text.
+        Use handed_off for feedback. confirm_decisions accepts exact texts for partial approval.
         confirm_handoff closes and confirms all. On create, include_dormant explicitly recalls sleeping decisions.
         """
         args: dict[str, Any] = {
@@ -389,8 +396,9 @@ def build_server(
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Publish approved files, record sends or list. Supply decisions (strings or {text, confidence?, section?})
-        or handoff_note to mark handed_off. Only explicit confirm_handoff closes and confirms all task decisions.
+        """Publish approved files, record sends or list. Supply decisions (strings or {text, confidence?, section?, replaces?})
+        or handoff_note to mark handed_off. Use replaces only for approved changes, with the exact old text.
+        Only explicit confirm_handoff closes and confirms all task decisions.
         """
         return invoke(
             'publish_deliverable',

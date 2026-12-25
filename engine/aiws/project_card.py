@@ -27,6 +27,7 @@ class Decision:
     confidence: str
     text: str
     stamp: str = ''
+    replaces: tuple = ()  # (job, normalized text) pairs as of the explicit replacement
 
     @property
     def key(self):
@@ -46,10 +47,16 @@ def task_columns(conn):
     return {col[0] for col in conn.execute('SELECT * FROM tasks LIMIT 0').description}
 
 
+def _stamp_column(columns):
+    return 'COALESCE(handed_off_at, updated_at)' if 'handed_off_at' in columns else 'updated_at'
+
+
+def _cutoff():
+    return (dt.datetime.fromisoformat(now()) - dt.timedelta(days=14)).isoformat()
+
+
 def dormant_filter(conn):
-    stamp = 'COALESCE(handed_off_at, updated_at)' if 'handed_off_at' in task_columns(conn) else 'updated_at'
-    cutoff = dt.datetime.fromisoformat(now()) - dt.timedelta(days=14)
-    return f"(status = 'handed_off' AND {stamp} < ?)", cutoff.isoformat()
+    return f"(status = 'handed_off' AND {_stamp_column(task_columns(conn))} < ?)", _cutoff()
 
 
 def _parse(raw, result=None):
@@ -57,11 +64,13 @@ def _parse(raw, result=None):
     for line in raw.decode('utf-8-sig', errors='replace').splitlines():
         if line.startswith('## ') and line[3:].strip() in SECTIONS:
             section = line[3:].strip()
+        elif line.startswith('## 已废止 · '):
+            section = SECTIONS[1]
         elif (match := ENTRY.fullmatch(line)) and match[3].strip():
             yield Decision(match[2] or '', section, match[1], match[3])
         elif line.strip() and result is not None:
             result['project_card_warning'] = {'code': 'PROJECT_CARD_INVALID',
-                                              'message': 'Check manual formatting and the .history/ snapshot'}
+                                              'message': '有些行无法识别。请检查 .history/ 原稿，手写条目用 - [confirmed] 加正文。'}
 
 
 def _read(memory, project, name):
@@ -114,11 +123,13 @@ class Projection:
         self.memory = Memories(w)
         self.result = {}
         self.project = None
+        self.retired = set()
+        self.confirmed_job = None
 
     def capture(self, conn, project, columns=None):
         self.project = project
         columns = columns or task_columns(conn)
-        stamp = 'COALESCE(handed_off_at, updated_at)' if 'handed_off_at' in columns else 'updated_at'
+        stamp = _stamp_column(columns)
         ledger = 'card_json' if 'card_json' in columns else 'NULL'
         self.rows = conn.execute(
             f'SELECT task_id, title, status, {stamp} AS stamp, {ledger} AS ledger FROM tasks '
@@ -128,17 +139,23 @@ class Projection:
     def refresh(self, *, include_dormant=False, context=False):
         if self.project is None:
             return set()
-        try:
-            return self._refresh(include_dormant, context)
-        except Exception as exc:
-            # A committed publication must never enter file compensation on a projection failure.
-            self.result['project_card_warning'] = _warning(exc)
-            return set()
+        baseline = self.result.copy()
+        for attempt in range(3):
+            try:
+                texts = self._refresh(include_dormant, context)
+                if attempt:
+                    self.result['card_notice'] = '检测到同时编辑，已重新读取并合并手写条目。' + self.result.get('card_notice', '')
+                return texts
+            except Exception as exc:
+                # A projection failure must never roll back a committed publication.
+                if isinstance(exc, Error) and exc.code == 'CONFLICT' and attempt < 2:
+                    self.result.clear()
+                    self.result.update(baseline)
+                    continue
+                self.result['project_card_warning'] = _warning(exc)
+                return set()
 
-    def _refresh(self, include_dormant, context):
-        cutoff = (dt.datetime.fromisoformat(now()) - dt.timedelta(days=14)).isoformat()
-        waiting = {row['task_id']: row for row in self.rows if row['status'] == 'handed_off'}
-        dormant = {tid for tid, row in waiting.items() if row['stamp'] < cutoff}
+    def _load(self):
         managed = {row['task_id'] for row in self.rows if row['ledger'] is not None}
         items = {}
         for row in self.rows:
@@ -147,7 +164,30 @@ class Projection:
                 items[item.key] = item
 
         files = self._merge_manual(items, managed)
-        ordered = sorted(items.values(), key=lambda d: (d.stamp, d.job))
+        replaced = {tuple(key): item.job for item in items.values() for key in item.replaces}
+        self.retired = set(replaced)
+        return files, managed, items, replaced
+
+    def replacement_targets(self, conn, project):
+        """Freeze exact sources, including manual lines. Later decisions may reinstate a rule."""
+        self.capture(conn, project)
+        files, _, items, replaced = self._load()
+        if not files:
+            raise Error('CONFLICT', '暂时无法核对旧口径，请检查项目决策卡后重试。')
+        return {key: item for key, item in items.items() if key not in replaced}
+
+    def _refresh(self, include_dormant, context):
+        cutoff = _cutoff()
+        waiting = {row['task_id']: row for row in self.rows if row['status'] == 'handed_off'}
+        dormant = {tid for tid, row in waiting.items() if row['stamp'] < cutoff}
+        files, managed, items, replaced = self._load()
+        retired = [(items[key], job) for key, job in replaced.items() if key in items]
+        ordered = sorted((d for key, d in items.items() if key not in replaced), key=lambda d: (d.stamp, d.job))
+        if self.confirmed_job:
+            self.result['confirmation'] = {
+                state: [d.text for d in ordered if d.job == self.confirmed_job and d.confidence == state]
+                for state in ('confirmed', 'tentative')
+            }
         hot, archive = _partition(ordered, dormant)
         if archive:
             self.result['card_compacted'] = {'archived': len(archive),
@@ -155,7 +195,12 @@ class Projection:
         if context:
             self._context(ordered, hot, waiting, dormant, include_dormant)
         if files and managed:
-            self._write(files, hot, archive)
+            try:
+                self._write(files, hot, archive, retired)
+            except (Error, OSError) as exc:
+                if isinstance(exc, Error) and exc.code == 'CONFLICT':
+                    raise
+                self.result['project_card_warning'] = _warning(exc)
         return {normalized(d.text) for d in hot} if context else set()
 
     def _merge_manual(self, items, managed):
@@ -170,7 +215,10 @@ class Projection:
             files[name] = path, raw
             for item in _parse(raw or b'', self.result):
                 if item.job not in managed:
-                    items.setdefault(item.key, item)
+                    items[item.key] = item
+                elif item.key not in items:
+                    self.result['card_notice'] = ('带任务编号的条目按任务记录恢复。手改原稿见 .history/，'
+                                                  '另加手写条目请省略任务编号。')
         return files
 
     def _context(self, ordered, hot, waiting, dormant, include_dormant):
@@ -187,19 +235,18 @@ class Projection:
             self.result['dormant_sources'] = sorted({d.job for d in visible if d.job in dormant
                                                      and d.confidence == 'tentative'})
 
-    def _write(self, files, hot, archive):
+    def _write(self, files, hot, archive, retired):
         # Write the archive first. Replaying the same state after interruption is a no-op.
         for name, group in ((ARCHIVE, archive), (CARD, hot)):
             path, old = files[name]
-            if not group and old is None:
+            extra = b''
+            if name == ARCHIVE:
+                extra = ''.join(f'\n## 已废止 · 由 {job} 替换\n{item.line}\n' for item, job in retired).encode()
+            if not group and not extra and old is None:
                 continue
-            data = _render(group)
+            data = _render(group) + extra
             if old != data:
-                try:
-                    self.memory._replace_with_history(path, old, data)
-                except (Error, OSError) as exc:
-                    self.result['project_card_warning'] = _warning(exc)
-                    break
+                self.memory._replace_with_history(path, old, data, True)
 
 
 def card_context(w, conn, project, *, include_dormant=False):
@@ -207,4 +254,4 @@ def card_context(w, conn, project, *, include_dormant=False):
     view.result = {'project_card': '', 'pending_confirm': []}
     view.capture(conn, project)
     texts = view.refresh(include_dormant=include_dormant, context=True)
-    return view.result, texts
+    return view.result, texts, view.retired

@@ -15,6 +15,7 @@ from .platform_runtime import (
     invalid_windows_component,
     is_path_alias,
     open_shared_read,
+    read_shared_bytes,
     read_utf8,
     replace_file,
     resolve_path,
@@ -89,8 +90,11 @@ def name_key(name: str) -> str:
     return unicodedata.normalize('NFC', name.strip()).casefold()
 
 
+_UNCHECKED = object()
+
+
 def atomic(path: str | Path, data: bytes | Path, *, sync: bool = False,
-           expected_hash: str | None = None) -> None:
+           expected_hash: str | None = None, expected_target: bytes | None | object = _UNCHECKED) -> None:
     """Atomically write bytes or stream a file, checking its version before replacement."""
     import tempfile
 
@@ -112,6 +116,13 @@ def atomic(path: str | Path, data: bytes | Path, *, sync: bool = False,
             if sync:
                 stream.flush()
                 os.fsync(stream.fileno())
+        if expected_target is not _UNCHECKED:
+            try:
+                current = read_shared_bytes(target)
+            except FileNotFoundError:
+                current = None
+            if current != expected_target:
+                raise Error('CONFLICT', '目标文件已被修改，已保留手动编辑。')
         replace_file(tmp_name, target)
         if sync and os.name != 'nt':
             dir_fd = os.open(target.parent, os.O_RDONLY)
