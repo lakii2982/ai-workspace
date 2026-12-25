@@ -225,9 +225,17 @@ class Migration:
             staging = Path(staged)
             remote_projects, remote_jobs = {}, {}
             if active:
-                deadline = time.monotonic() + deadline_seconds
-                remote_projects = self._remote('projects', feishu, feishu_runner, deadline, staging)
-                remote_jobs = self._remote('jobs', feishu, feishu_runner, deadline, staging)
+                started = time.monotonic()
+
+                def remaining_seconds() -> float:
+                    # Subtract elapsed time so rounding an absolute deadline cannot inflate the budget.
+                    remaining = deadline_seconds - (time.monotonic() - started)
+                    if remaining <= 0:
+                        raise Error('REMOTE_TIMEOUT', 'Feishu migration deadline exceeded')
+                    return remaining
+
+                remote_projects = self._remote('projects', feishu, feishu_runner, remaining_seconds, staging)
+                remote_jobs = self._remote('jobs', feishu, feishu_runner, remaining_seconds, staging)
             db = self.w.db()
             # Build with the normal connection manager while keeping the live DB
             # untouched until both the schema and the imported rows are complete.
@@ -325,7 +333,7 @@ class Migration:
             if '.project.json' in names:
                 yield self.files._guard_path((folder / '.project.json').relative_to(self.w.root))
 
-    def _remote(self, entity: str, config: dict, runner, deadline: float, staging: Path) -> dict:
+    def _remote(self, entity: str, config: dict, runner, remaining_seconds: Callable[[], float], staging: Path) -> dict:
         result, offset = {}, 0
         table = config.get(entity + '_table')
         base = config.get('base_token')
@@ -335,9 +343,7 @@ class Migration:
         id_key = 'project_id' if entity == 'projects' else 'job_id'
         pattern = _PID if entity == 'projects' else _JID
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise Error('REMOTE_TIMEOUT', 'Feishu migration deadline exceeded')
+            remaining = remaining_seconds()
             output = staging / f'{entity}-{offset}.ndjson'
             argv = [_lark_executable(), 'base', '+record-list', '--base-token', base, '--table-id', table,
                     '--as', 'user', '--limit', '100', '--offset', str(offset), '--format', 'ndjson',
@@ -356,8 +362,7 @@ class Migration:
                 raise Error('REMOTE_TIMEOUT', 'Feishu migration deadline exceeded') from exc
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 raise Error('REMOTE_ERROR', 'Cannot read the active Feishu table') from exc
-            if time.monotonic() >= deadline:
-                raise Error('REMOTE_TIMEOUT', 'Feishu migration deadline exceeded')
+            remaining_seconds()
             rows, has_more, next_offset = self._remote_page(value, output)
             for row in rows:
                 values = row.get('fields', row) if isinstance(row, dict) else {}
@@ -390,8 +395,7 @@ class Migration:
                         manifest = load_json(manifest_path)
                         data = {**manifest, **data}
                 result[identifier] = data
-            if time.monotonic() >= deadline:
-                raise Error('REMOTE_TIMEOUT', 'Feishu migration deadline exceeded')
+            remaining_seconds()
             if not has_more:
                 return result
             next_offset = offset + len(rows) if next_offset is None else next_offset
