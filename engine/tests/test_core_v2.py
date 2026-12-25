@@ -14,6 +14,7 @@ from aiws.core import Error, Workspace, put_json, sha256_bytes
 from aiws.files import Files
 from aiws.maintenance import Maintenance
 from aiws.projects import Projects
+from aiws.retrieval import Retrieval
 from aiws.tasks import Tasks
 
 
@@ -217,6 +218,46 @@ def test_disk_snapshots_are_cached_and_task_scoped(workspace, work, monkeypatch)
                      'name': '新增.txt', 'size': 3, 'mtime_ns': (process / '新增.txt').stat().st_mtime_ns}
     Tasks(workspace).update(tid, resume_note='saved')
     assert files.diff_task_baseline(tid, pid) == []
+
+
+def test_snapshots_baselines_and_index_skip_dependency_and_build_dirs(workspace, work):
+    project, task, dirs = work
+    pid, tid = project['project_id'], task['task_id']
+    ignored = (
+        'node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next',
+        '.nuxt', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.turbo', '.cache', 'target',
+    )
+    expected = set()
+    for key in ('sources_dir', 'drafts_dir', 'deliverables_dir'):
+        root = workspace.path(dirs[key]) / '客户资料'
+        for name in ignored:
+            nested = root / name / 'nested'
+            nested.mkdir(parents=True)
+            (nested / 'ignored.md').write_bytes(b'ignored')
+        for name in ('说明.md', '模板/报价.md', 'build-notes/方案.md', 'node_modules备份/清单.txt'):
+            path = root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'tracked')
+            expected.add(path.relative_to(workspace.root).as_posix())
+
+    Files(workspace).save_task_baseline(tid, pid)
+    Retrieval(workspace).update_index(pid, include_drafts=True)
+    with workspace.db().connect() as conn:
+        for table in ('file_snapshots', 'task_file_baselines', 'doc_files'):
+            assert {row[0] for row in conn.execute(f'SELECT rel_path FROM {table}')} == expected, table
+
+
+def test_previously_tracked_dependencies_do_not_appear_as_deletions(workspace, work):
+    project, task, dirs = work
+    pid, tid = project['project_id'], task['task_id']
+    # Simulate a checkpoint taken before the directory exclusions were introduced.
+    source = dirs['sources_dir']
+    with workspace.db().connect(write=True) as conn:
+        conn.executemany(
+            'INSERT INTO task_file_baselines(task_id, rel_path, sha256, mtime_ns) VALUES (?, ?, ?, ?)',
+            [(tid, f'{source}/{name}', 'old', 1) for name in ('代码/node_modules/pkg/a.md', 'build')],
+        )
+    assert Files(workspace).diff_task_baseline(tid, pid) == [{'path': f'{source}/build', 'change': 'deleted'}]
 
 
 def test_update_and_resume_use_the_refresh_snapshot_once(workspace, work, monkeypatch):

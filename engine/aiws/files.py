@@ -19,6 +19,10 @@ from .platform_runtime import (
 from .projects import Projects, page, require_text, validate_pagination
 
 _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
+IGNORED_DIR_NAMES = frozenset({
+    'node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next',
+    '.nuxt', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.turbo', '.cache', 'target',
+})
 
 
 def _hidden(name: str) -> bool:
@@ -27,6 +31,7 @@ def _hidden(name: str) -> bool:
 
 def walk_visible_files(root: Path, *, exclude_dirs=(), exclude_top=(), skip_errors=False):
     """Scan regular files without following symlinks or Windows name surrogates."""
+    exclude_dirs = IGNORED_DIR_NAMES.union(exclude_dirs)
     base = str(root)
     pending = [base]
     while pending:
@@ -231,9 +236,11 @@ class Files:
             task = self._task(conn, project_id, task_id)
             self._refresh(conn, project)
             current = self._current(conn, project, task)
+            # Older checkpoints may contain entire dependency trees. Pruning them
+            # must not report mass deletions or hide files named e.g. "build".
             baseline = {row['rel_path']: row['sha256'] for row in conn.execute(
                 'SELECT rel_path, sha256 FROM task_file_baselines WHERE task_id = ?', (task_id,),
-            )}
+            ) if row['rel_path'] in current or IGNORED_DIR_NAMES.isdisjoint(row['rel_path'].split('/')[:-1])}
         changes = []
         for path in sorted(current.keys() | baseline.keys()):
             if path not in current:
