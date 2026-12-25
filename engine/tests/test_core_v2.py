@@ -242,7 +242,8 @@ def test_update_and_resume_use_the_refresh_snapshot_once(workspace, work, monkey
     assert tasks.update(task['task_id'])['files'] == expected
     opened = tasks.workspace_context(task_id=task['task_id'])
     assert opened['files'] == expected and opened['changed_since_checkpoint'] == []
-    assert walks == [project['path'] + '/' + area for area in ('资料', '工作', '成果')] * 2
+    assert walks == [dirs[key] for key in ('sources_dir', 'work_dir', 'deliverables_dir')] + [
+        project['path'] + '/' + area for area in ('资料', '工作', '成果')]
 
 
 def test_publish_archives_and_records_sent(workspace, work):

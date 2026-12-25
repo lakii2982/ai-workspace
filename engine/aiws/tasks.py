@@ -7,7 +7,8 @@ from pathlib import Path
 from .core import Error, Workspace, now
 from .files import Files
 from .platform_runtime import directory_label, is_path_alias
-from .project_card import apply_handoff, card_context, dormant_filter, handoff_transaction, mark_handoff
+from .handoff import apply_handoff, handoff_transaction, mark_handoff
+from .project_card import card_context, dormant_filter
 from .projects import Projects, page, require_text, validate_pagination
 
 VALID_STATUSES = ('new', 'in_progress', 'review', 'blocked', 'handed_off', 'completed', 'cancelled')
@@ -71,7 +72,7 @@ class Tasks:
         self.w = w
 
     def create(self, project_id, title, goal='', status='in_progress', acceptance=None,
-               next_steps=None, metadata=None, agent='agent', session_id=None) -> dict:
+               next_steps=None, metadata=None, agent='agent', session_id=None, include_dormant=False) -> dict:
         title = _title(title)
         _validate_status(status)
         require_text(goal, 'Goal')
@@ -102,7 +103,7 @@ class Tasks:
                     )
                     if status == 'handed_off':
                         mark_handoff(conn, tid, stamp)
-                    card, _ = card_context(self.w, conn, project)
+                    card, _ = card_context(self.w, conn, project, include_dormant=include_dormant)
                     if session_id is not None:
                         self._bind(conn, session_id, tid)
                     task = self._get(conn, tid)
@@ -115,11 +116,15 @@ class Tasks:
                 raise
         return {'task': task, 'project': project, 'directories': directories, 'files': result, **card}
 
-    def _get(self, conn, task_id: str) -> dict:
+    @staticmethod
+    def _row(conn, task_id: str):
         row = conn.execute('SELECT * FROM tasks WHERE task_id = ?', (task_id,)).fetchone()
         if row is None:
             raise Error('NOT_FOUND', f'Unknown task: {task_id}')
-        return self.w.db().row_to_task(row)
+        return row
+
+    def _get(self, conn, task_id: str) -> dict:
+        return self.w.db().row_to_task(self._row(conn, task_id))
 
     def get(self, task_id: str, project_id: str | None = None) -> dict:
         with self.w.db().connect() as conn:
@@ -168,10 +173,12 @@ class Tasks:
     def update(self, task_id, *, project_id=None, title=None, goal=None, status=None, working_on=None,
                resume_note=None, primary_draft=None, completed=None, append_completed=None,
                next_steps=None, open_issues=None, decisions=None, acceptance=None,
-               metadata=None, agent=None, session_id=None, handoff_note=None, confirm_handoff=False) -> dict:
+               metadata=None, agent=None, session_id=None, handoff_note=None, confirm_handoff=False,
+               confirm_decisions=None) -> dict:
         files = Files(self.w)
-        with self.w.lock('workspace'), handoff_transaction(self.w) as (conn, undo):
-            task = self._get(conn, task_id)
+        with self.w.lock('workspace'), handoff_transaction(self.w) as (conn, projection):
+            stored = self._row(conn, task_id)
+            task = self.w.db().row_to_task(stored)
             if project_id is not None and task['project_id'] != project_id:
                 raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
             project = Projects(self.w)._get(conn, task['project_id'])
@@ -198,17 +205,16 @@ class Tasks:
                 values['completed_json'] = _json(list(dict.fromkeys([*done, *added])))
             if metadata is not None:
                 values['metadata_json'] = _json({**task['metadata'], **_metadata(metadata)})
-            assignments = ', '.join(f'{field} = ?' for field in values)
-            conn.execute(f'UPDATE tasks SET {assignments} WHERE task_id = ?',
-                         (*values.values(), task_id))
             if session_id is not None:
                 self._bind(conn, session_id, task_id)
-            apply_handoff(self.w, conn, undo, project, task, values['updated_at'], status=status,
-                          decisions=decisions, handoff_note=handoff_note, confirm_handoff=confirm_handoff)
+            apply_handoff(self.w, conn, projection, project, task, values['updated_at'], status=status,
+                          decisions=decisions, handoff_note=handoff_note, confirm_handoff=confirm_handoff,
+                          confirm_decisions=confirm_decisions, values=values, stored=stored)
             task = self._get(conn, task_id)
             snapshot = files._checkpoint(conn, project, task)
-            return {'task': task, 'directories': files.task_directories(project, task),
-                    'files': files.list_task_files(project, task, snapshot=snapshot)}
+            projection.result.update(task=task, directories=files.task_directories(project, task),
+                                     files=files.list_task_files(project, task, snapshot=snapshot))
+            return projection.result
 
     def _bind(self, conn, session_id: str, task_id: str) -> None:
         if not require_text(session_id, 'Session ID').strip():
@@ -245,7 +251,7 @@ class Tasks:
                 'publications': pubs}
 
     def workspace_context(self, project=None, task_id=None, session_id=None, query='', limit=20,
-                          *, legacy_output=False) -> dict:
+                          *, legacy_output=False, include_dormant=False) -> dict:
         from .memories import Memories
 
         result = self._resolve_context(project, task_id, session_id, query, limit)
@@ -253,8 +259,8 @@ class Tasks:
         memory = Memories(self.w)
         card_texts = set()
         if pid:
-            with self.w.db().connect() as conn:
-                card, card_texts = card_context(self.w, conn, result['project'])
+            with self.w.lock('workspace'), self.w.db().connect() as conn:
+                card, card_texts = card_context(self.w, conn, result['project'], include_dormant=include_dormant)
                 result.update(card)
                 if 'dormant_handed_off_count' not in result:
                     dormant, cutoff = dormant_filter(conn)

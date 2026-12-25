@@ -13,6 +13,7 @@ from pathlib import Path
 from .platform_runtime import (
     file_lock,
     invalid_windows_component,
+    is_path_alias,
     open_shared_read,
     read_utf8,
     replace_file,
@@ -166,11 +167,33 @@ class Workspace:
             raise Error('OUT_OF_ROOT', 'Path escapes workspace')
         return resolved
 
+    def managed_path(self, relative: str | Path) -> Path:
+        """Reject aliases, including ones inside the workspace, for mutable managed trees."""
+        rel = Path(relative)
+        if rel.anchor or '..' in rel.parts:
+            raise Error('OUT_OF_ROOT', 'Use a relative path without parent traversal')
+        # root is already resolved. With aliases and parent traversal forbidden,
+        # each POSIX component needs just one lstat, not another realpath walk.
+        target = os.fspath(self.root)
+        if is_path_alias(target):
+            raise Error('OUT_OF_ROOT', 'Workspace root changed')
+        for part in rel.parts:
+            if invalid_windows_component(part):
+                raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
+            target = os.path.join(target, part)
+            if is_path_alias(target):
+                raise Error('OUT_OF_ROOT', 'Managed paths cannot contain symbolic links or junctions')
+        target = Path(target)
+        if os.name == 'nt' and self.path(rel) != target:
+            raise Error('OUT_OF_ROOT', 'Path resolves outside its assigned location')
+        return target
+
     @contextlib.contextmanager
     def lock(self, key: str):
         """Acquire a cross-process named lock under .workspace/locks."""
         folder = self.path('.workspace/locks')
-        folder.mkdir(parents=True, exist_ok=True)
+        if not folder.is_dir():
+            folder.mkdir(parents=True, exist_ok=True)
         digest_name = sha256_bytes(key.encode('utf-8'))
         with file_lock(folder / digest_name):
             yield

@@ -68,6 +68,7 @@ def test_time_boundary_paging_revival_and_old_database(work, monkeypatch):
     tasks, pid, tid, path = work
     with tasks.w.db().connect(write=True) as conn:
         conn.execute('ALTER TABLE tasks DROP COLUMN handed_off_at')
+        conn.execute('ALTER TABLE tasks DROP COLUMN card_json')
     assert tasks.list()['total'] == 1
     assert tasks.workspace_context(project=pid)['pending_confirm'] == []
     task = tasks.update(tid, handoff_note='现场尺寸待核')['task']
@@ -112,29 +113,28 @@ def test_manual_and_memory_scope(work):
         memories.save('project_card', '覆盖', project_id=pid)
     path.write_bytes(b'# unknown format')
     assert tasks.workspace_context(project=pid)['project_card_warning']['code'] == 'PROJECT_CARD_INVALID'
-    with pytest.raises(Error, match='PROJECT_CARD'):
-        tasks.update(tid, decisions=['新内容'])
-    assert path.read_bytes() == b'# unknown format'
+    assert '税率 １３%' in path.read_text(encoding='utf-8')
+    assert any(p.read_bytes() == b'# unknown format' for p in (path.parent / '.history').glob('*.md'))
+    tasks.update(tid, decisions=['新内容'])
+    assert '新内容' in path.read_text(encoding='utf-8')
 
 
-def test_limit_rolls_back_task_and_publication(work):
+def test_limit_compacts_without_rolling_back_publication(work):
     tasks, pid, tid, path = work
     files = Files(tasks.w)
     files.write_file(pid, 'a.md', b'first', task_id=tid)
     pub = files.publish(pid, tid, 'a.md', decisions=[str(i) for i in range(20)])
-    original, task = path.read_bytes(), tasks.get(tid)
     files.write_file(pid, 'a.md', b'next', task_id=tid, expected_hash=pub['file_hash'])
-    with pytest.raises(Error) as exc:
-        files.publish(pid, tid, 'a.md', handoff_note='第二十一条')
-    assert exc.value.code == 'PROJECT_CARD_LIMIT'
-    assert (tasks.w.root / pub['target_path']).read_bytes() == b'first'
-    assert files.list_publications(pid)['total'] == 1
-    assert path.read_bytes() == original and tasks.get(tid) == task
-    path.unlink()
-    with pytest.raises(Error) as exc:
-        tasks.update(tid, decisions=['界' * 1024])
-    assert exc.value.code == 'PROJECT_CARD_LIMIT'
-    assert not path.exists() and tasks.get(tid) == task
+    updated = files.publish(pid, tid, 'a.md', handoff_note='第二十一条')
+    assert updated['card_compacted']['archived'] == 1
+    assert (tasks.w.root / pub['target_path']).read_bytes() == b'next'
+    assert files.list_publications(pid)['total'] == 2
+    archive = path.with_name(project_card.ARCHIVE)
+    assert '[JOB-0001] 0\n' in archive.read_text(encoding='utf-8')
+    result = tasks.update(tid, decisions=['界' * 1024])
+    assert result['card_compacted']['archived'] == 2
+    assert '界' * 1024 in archive.read_text(encoding='utf-8')
+    assert len(path.read_bytes()) <= 3072
 
 
 def test_checkpoint_failure_restores_card(work, monkeypatch):
@@ -182,3 +182,134 @@ def test_pending_only_recent_tentative_tasks(work):
         with pytest.raises(Error) as exc:
             tasks.update(tid, **args)
         assert exc.value.code == 'INVALID_ARGUMENT'
+
+
+def test_thirty_tasks_archive_and_replay_without_loss(work):
+    tasks, pid, tid, path = work
+    tasks.update(tid, decisions=[{'section': '硬约束与口径', 'confidence': 'confirmed', 'text': '含税13%'}])
+    for index in range(30):
+        job = tasks.create(pid, str(index))['task']['task_id']
+        result = tasks.update(job, status='handed_off', decisions=[f'口径{index:02}甲', f'口径{index:02}乙'])
+        if index >= 9:
+            assert result['card_compacted']['archived'] == 2 * (index + 1) + 1 - 20
+        assert len(path.read_bytes()) <= 3072
+    archive = path.with_name(project_card.ARCHIVE)
+    hot = path.read_text(encoding='utf-8')
+    cold = archive.read_text(encoding='utf-8')
+    assert '含税13%' in hot and hot.count('- [') == 20 and cold.count('- [') == 41
+    assert '口径00甲' in cold and '口径29乙' in hot
+    assert list((path.parent / '.history').glob('PROJECT_CARD_ARCHIVE-*.md'))
+    assert Memories(tasks.w).list(pid)['total'] == 0
+    path.unlink()
+    archive.write_bytes(b'broken')
+    tasks.workspace_context(project=pid)
+    assert path.read_text(encoding='utf-8') == hot and archive.read_text(encoding='utf-8') == cold
+    history = set((path.parent / '.history').iterdir())
+    tasks.update(job, decisions=['口径29甲', '口径29乙'])
+    tasks.workspace_context(project=pid)
+    assert set((path.parent / '.history').iterdir()) == history
+    tasks.update('JOB-0002', status='in_progress')
+    assert '口径00甲' in path.read_text(encoding='utf-8')
+    assert '口径00甲' not in archive.read_text(encoding='utf-8')
+
+
+def test_partial_confirmation_dormancy_and_revive(work, monkeypatch):
+    tasks, pid, tid, path = work
+    stamp = tasks.update(tid, decisions=['甲', 'A 版'], handoff_note='乙')['task']['handed_off_at']
+    svc = Service(tasks.w.root)
+    result = svc.call('manage_task', dict(action='update', task_id=tid, confirm_decisions=['ａ 版']))
+    assert result['task']['status'] == 'handed_off'
+    assert '- [confirmed] [JOB-0001] A 版' in path.read_text(encoding='utf-8')
+    assert path.read_text(encoding='utf-8').count('[tentative]') == 2
+    with pytest.raises(Error):
+        tasks.update(tid, confirm_decisions=['甲', '无此条目'])
+    assert path.read_text(encoding='utf-8').count('[tentative]') == 2
+    past = dt.datetime.fromisoformat(stamp) + dt.timedelta(days=15)
+    monkeypatch.setattr(project_card, 'now', lambda: past.isoformat())
+    for ctx in (tasks.create(pid, '新单'), tasks.workspace_context(project=pid)):
+        assert ctx['dormant_tentative_count'] == 2 and not ctx['pending_confirm']
+        assert '[tentative]' not in ctx['project_card'] and 'A 版' in ctx['project_card']
+    assert '乙' in tasks.create(pid, '显式找回', include_dormant=True)['project_card']
+    tasks.update(tid, status='in_progress')
+    assert '乙' in tasks.workspace_context(project=pid)['project_card']
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'1', task_id=tid)
+    svc.call('publish_deliverable', dict(action='publish', project_id=pid, task_id=tid,
+                                         source='a.md', confirm_decisions=['乙']))
+    assert path.read_text(encoding='utf-8').count('[confirmed]') == 2
+    assert '[tentative] [JOB-0001] 甲' in path.read_text(encoding='utf-8')
+
+
+def test_write_failure_nonblocking_then_heals(work, monkeypatch):
+    tasks, pid, tid, path = work
+    files = Files(tasks.w)
+    files.write_file(pid, 'a.md', b'1', task_id=tid)
+
+    def fail(*args):
+        raise OSError('simulated read-only memory directory')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Memories, '_replace_with_history', fail)
+        saved = tasks.update(tid, decisions=['甲'])
+        pub = files.publish(pid, tid, 'a.md', handoff_note='乙')
+        assert saved['project_card_warning'] and pub['project_card_warning']
+        assert not path.exists() and files.list_publications(pid)['total'] == 1
+        assert '甲' in tasks.workspace_context(project=pid)['project_card']
+    tasks.workspace_context(project=pid)
+    assert path.read_text(encoding='utf-8').count('[tentative]') == 2
+    path.write_text(path.read_text(encoding='utf-8').replace('甲', '错误改写'), encoding='utf-8')
+    tasks.create(pid, '复核')
+    assert '甲' in path.read_text(encoding='utf-8') and '错误改写' not in path.read_text(encoding='utf-8')
+
+
+def test_kill_after_commit_before_projection(work):
+    tasks, pid, tid, path = work
+    script = """
+import os, sys
+from aiws.core import Workspace
+from aiws.project_card import Projection
+from aiws.tasks import Tasks
+Projection.refresh = lambda *args: os._exit(23)
+Tasks(Workspace(sys.argv[1])).update(sys.argv[2], handoff_note='recover me')
+"""
+    child = subprocess.run([sys.executable, '-c', script, str(tasks.w.root), tid], timeout=20)
+    assert child.returncode == 23 and not path.exists()
+    assert tasks.get(tid)['status'] == 'handed_off'
+    for _ in range(2):
+        tasks.workspace_context(project=pid)
+        assert path.read_text(encoding='utf-8').count('recover me') == 1
+
+
+def test_protected_overflow_preserves_every_line(work):
+    tasks, pid, tid, path = work
+    result = tasks.update(tid, decisions=[{'text': '硬约束', 'section': '硬约束与口径'}] +
+                          [f'条款{i}' for i in range(21)], status='completed')
+    assert result['card_compacted'] == {'archived': 2, 'protected_overflow': 2}
+    hot = path.read_text(encoding='utf-8')
+    cold = path.with_name(project_card.ARCHIVE).read_text(encoding='utf-8')
+    assert '硬约束' in hot and (hot + cold).count('[confirmed]') == 22
+
+
+def test_v1_card_is_imported_on_first_update(work):
+    tasks, pid, tid, path = work
+    with tasks.w.db().connect(write=True) as conn:
+        conn.execute('ALTER TABLE tasks DROP COLUMN card_json')
+        conn.execute("UPDATE tasks SET status='handed_off', decisions_json='[\"旧口径\"]'")
+    path.write_text(project_card.EMPTY + '- [tentative] [JOB-0001] 旧口径\n', encoding='utf-8')
+    tasks.update(tid, confirm_decisions=['旧口径'])
+    path.unlink()
+    assert '[confirmed] [JOB-0001] 旧口径' in tasks.workspace_context(project=pid)['project_card']
+
+
+def test_project_card_archive_alias_not_followed(work, tmp_path):
+    tasks, pid, tid, path = work
+    victim = tmp_path / 'victim.txt'
+    victim.write_bytes(b'untouched')
+    try:
+        path.with_name(project_card.ARCHIVE).symlink_to(victim)
+    except OSError:
+        pytest.skip('Creating symlinks requires OS permission')
+    saved = tasks.update(tid, decisions=['仍需保留'])
+    assert saved['project_card_warning']['code'] == 'PROJECT_CARD_UNAVAILABLE'
+    assert '仍需保留' in tasks.workspace_context(project=pid)['project_card']
+    assert victim.read_bytes() == b'untouched'

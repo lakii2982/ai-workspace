@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
 from .core import Error, atomic, now, sha256_bytes
-from .platform_runtime import invalid_windows_component, is_path_alias, open_shared_read, read_shared_bytes
+from .platform_runtime import is_path_alias, open_shared_read, read_shared_bytes
 
 if TYPE_CHECKING:
     from .core import Workspace
@@ -233,27 +233,14 @@ class Memories:
         return name
 
     def _guard_path(self, relative: str) -> Path:
-        rel = Path(relative)
-        if rel.anchor or '..' in rel.parts:
-            raise Error('OUT_OF_ROOT', 'Use a relative path without parent traversal')
-        ancestor = self.w.root
-        for part in rel.parts:
-            if invalid_windows_component(part):
-                raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
-            ancestor /= part
-            if is_path_alias(ancestor):
-                raise Error('OUT_OF_ROOT', 'Memory paths cannot contain symbolic links or junctions')
-        path = self.w.path(rel)
-        if path != ancestor:
-            raise Error('OUT_OF_ROOT', 'Memory path resolves outside its assigned location')
-        return path
+        return self.w.managed_path(relative)
 
     @staticmethod
     def _is_note_file(path: Path) -> bool:
         name = path.name
         if name.startswith('.') or name.startswith('~$') or not name.lower().endswith('.md'):
             return False
-        if name.lower() == 'project_card.md' and path.parent.name == MEMORY_DIR and '项目' in path.parts:
+        if name.lower() in ('project_card.md', 'project_card_archive.md') and path.parent.name == MEMORY_DIR and '项目' in path.parts:
             return False
         return name.lower() not in RESERVED_FILES
 

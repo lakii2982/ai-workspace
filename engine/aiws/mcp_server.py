@@ -69,6 +69,36 @@ def _compact_result(operation: str, result: dict) -> None:
                 row.pop(field, None)
     if 'directories' in result:
         result['directories'] = {'abs': result['directories']['abs']}
+    creating = operation == 'manage_task' and 'project' in result and 'task' in result
+    if operation in ('workspace_context', 'manage_task'):
+        for row in rows[1:]:
+            for key in ('aliases', 'goal', 'status_note', 'owner', 'working_on', 'resume_note',
+                        'primary_draft', 'completed', 'next_steps', 'open_issues', 'decisions',
+                        'acceptance', 'metadata'):
+                if key in row and not row[key]:
+                    del row[key]
+    if creating:
+        task = result['task']
+        if task.get('updated_at') == task.get('created_at'):
+            task.pop('updated_at', None)
+        task.pop('directory_name', None)
+        for key in ('project_dir', 'memory_dir'):
+            result['directories']['abs'].pop(key, None)
+        for key in ('created_at', 'updated_at', 'path'):
+            result['project'].pop(key, None)
+        if not any(result['files'].values()):
+            del result['files']
+    if 'project_card' in result:
+        sections = []
+        for section in result['project_card'].strip().split('\n\n'):
+            title, _, body = section.partition('\n')
+            if body:
+                lines = body.removeprefix('- ').replace('\n- ', '\n')
+                sections.append(lines if title == '## 当前有效决策' else title[3:] + '\n' + lines)
+        result['project_card'] = '\n\n'.join(sections)
+        result['pending_confirm'] = [row['task_id'] for row in result['pending_confirm']]
+        if not result.get('dormant_handed_off_count'):
+            result.pop('dormant_handed_off_count', None)
 
 
 def _loopback(host: str) -> bool:
@@ -197,11 +227,13 @@ def build_server(
         session_id: str | None = None,
         query: str = '',
         limit: int = 20,
+        include_dormant: bool = False,
     ) -> dict[str, Any]:
         """Resolve project/task context, active tasks, changed files since checkpoint, memory index, and real folder paths."""
         return invoke(
             'workspace_context',
-            {'project': project, 'task_id': task_id, 'session_id': session_id, 'query': query, 'limit': limit},
+            {'project': project, 'task_id': task_id, 'session_id': session_id, 'query': query, 'limit': limit,
+             'include_dormant': include_dormant},
         )
 
     @tool(annotations=ToolAnnotations(destructiveHint=False))
@@ -254,6 +286,8 @@ def build_server(
         decisions: list[str | dict[str, str]] | None = None,
         handoff_note: str | None = None,
         confirm_handoff: bool = False,
+        confirm_decisions: list[str] | None = None,
+        include_dormant: bool = False,
         acceptance: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         agent: str | None = None,
@@ -263,7 +297,8 @@ def build_server(
         offset: int = 0,
     ) -> dict[str, Any]:
         """Create, inspect, list or update tasks. On update, decisions are strings or {text, confidence?, section?}.
-        Default tentative. Use handed_off for feedback, confirm_handoff only on approval to close and confirm.
+        Default tentative. Use handed_off for feedback. confirm_decisions accepts exact texts for partial approval.
+        confirm_handoff closes and confirms all. On create, include_dormant explicitly recalls sleeping decisions.
         """
         args: dict[str, Any] = {
             'action': action,
@@ -281,6 +316,8 @@ def build_server(
             'decisions': decisions,
             'handoff_note': handoff_note,
             'confirm_handoff': confirm_handoff,
+            'confirm_decisions': confirm_decisions,
+            'include_dormant': include_dormant,
             'acceptance': acceptance,
             'metadata': metadata,
             'agent': agent,
@@ -348,6 +385,7 @@ def build_server(
         decisions: list[str | dict[str, str]] | None = None,
         handoff_note: str | None = None,
         confirm_handoff: bool = False,
+        confirm_decisions: list[str] | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -368,6 +406,7 @@ def build_server(
                 'decisions': decisions,
                 'handoff_note': handoff_note,
                 'confirm_handoff': confirm_handoff,
+                'confirm_decisions': confirm_decisions,
                 'limit': limit,
                 'offset': offset,
             },

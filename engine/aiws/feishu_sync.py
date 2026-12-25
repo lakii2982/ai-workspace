@@ -27,7 +27,7 @@ from pathlib import Path
 from .core import Error, _JID, _PID, load_json, name_key, normalize_project_name, now, put_json
 from .files import Files
 from .platform_runtime import directory_label, is_path_alias, read_utf8
-from .project_card import apply_handoff, handoff_transaction, mark_handoff
+from .handoff import apply_handoff, handoff_transaction, mark_handoff
 from .tasks import _title, create_task_directories, task_directory_name
 
 # Human-readable Feishu columns only. No 执行数据 / 数据指纹, no hidden state.
@@ -42,6 +42,7 @@ TASK_STATUS = {'new': '待处理', 'in_progress': '进行中', 'blocked': '等�
 PROJECT_STATUS_REVERSE = {label: code for code, label in PROJECT_STATUS.items()}
 TASK_STATUS_REVERSE = {label: code for code, label in TASK_STATUS.items()}
 
+HANDOFF_WARNING = '未确认飞书状态有“已交稿”选项，保留本地交稿，跳过该行推送。'
 CONFIG_PATH = '.workspace/feishu.json'
 SCHEMA_VERSION = 2
 
@@ -189,6 +190,7 @@ class FeishuSync:
         self.runner = runner or _default_runner
         self.config = {}
         self._columns = {}
+        self._handoff_supported = False
 
     # -- configuration ----------------------------------------------------
     def is_configured(self) -> bool:
@@ -202,7 +204,7 @@ class FeishuSync:
         return bool(config.get('base_token') and config.get('projects_table') and config.get('jobs_table'))
 
     def auto_push_enabled(self) -> bool:
-        if not self.is_configured():
+        if not (self.w.root / CONFIG_PATH).is_file() or not self.is_configured():
             return False
         try:
             config = load_json(self.w.path(CONFIG_PATH))
@@ -524,6 +526,12 @@ class FeishuSync:
                 problems.append(f'{name} expected {expected}, got {kind or "missing"}')
             columns.append(name)
         if entity == 'tasks':
+            status = by_name.get('状态', {})
+            prop = status.get('property')
+            options = status.get('options', prop.get('options') if isinstance(prop, dict) else None)
+            self._handoff_supported = isinstance(options, list) and any(
+                (opt.get('name') if isinstance(opt, dict) else opt) == TASK_STATUS['handed_off']
+                for opt in options)
             target = by_name.get('所属项目ID', {}).get('link_table')
             projects = self._table_for('projects')
             if target and projects.startswith('tbl') and target != projects:
@@ -593,6 +601,9 @@ class FeishuSync:
         record_id = item['feishu_record_id']
         if unchanged and record_id:
             return 'skipped'
+        if entity == 'tasks' and item['status'] == 'handed_off' and not self._handoff_supported:
+            # A fallback label could demote the local task on a later pull.
+            return 'handoff_unavailable'
         if not record_id:
             record_id = self._find_remote_record_id(entity, key, identity, deadline)
         args = ['--json', json.dumps(fields, ensure_ascii=False)]
@@ -642,6 +653,9 @@ class FeishuSync:
                     outcome = self._push_one('tasks', task, deadline, proj_feishu_id=proj_feishu_id, skip=skip)
                     if outcome == 'pushed':
                         report['pushed_tasks'] += 1
+                    elif outcome == 'handoff_unavailable':
+                        report['skipped'] += 1
+                        report.setdefault('warnings', []).append(f"{task['task_id']} {HANDOFF_WARNING}")
                     else:
                         report['skipped'] += 1
                 except _TimedOut:
@@ -902,13 +916,13 @@ class FeishuSync:
         last_agent = fields['执行者']
         updated_at = fields['更新时间'] or now()
         ts = now()
-        with handoff_transaction(self.w) as (conn, undo):
+        with handoff_transaction(self.w) as (conn, projection):
             self._check_deadline(deadline)
             row = conn.execute('SELECT * FROM tasks WHERE task_id = ?', (tid,)).fetchone()
             if row is None:
                 return 'conflict'
             local = self.w.db().row_to_task(row)
-            proj_row = conn.execute('SELECT feishu_record_id, path FROM projects WHERE project_id = ?',
+            proj_row = conn.execute('SELECT project_id, feishu_record_id, path FROM projects WHERE project_id = ?',
                                     (local['project_id'],)).fetchone()
             proj_feishu_id = proj_row['feishu_record_id'] if proj_row else None
             if local['project_id'] != project_id:
@@ -928,7 +942,7 @@ class FeishuSync:
                  last_agent, updated_at, record_id, remote_hash, ts, tid),
             )
             if local['status'] != status:
-                apply_handoff(self.w, conn, undo, proj_row, local, updated_at, status=status)
+                apply_handoff(self.w, conn, projection, proj_row, local, updated_at, status=status)
         return 'updated'
 
     def _project_id_by_record(self):
@@ -1090,8 +1104,8 @@ class FeishuSync:
                     self._push_one('projects', project, deadline)
                     project = self._get_project(task['project_id'])
                 proj_feishu_id = project['feishu_record_id'] if project else None
-                self._push_one('tasks', task, deadline, proj_feishu_id=proj_feishu_id)
-                return None
+                outcome = self._push_one('tasks', task, deadline, proj_feishu_id=proj_feishu_id)
+                return HANDOFF_WARNING if outcome == 'handoff_unavailable' else None
             return f'Unknown entity: {entity}'
         except _TimedOut:
             return 'Feishu push timed out'

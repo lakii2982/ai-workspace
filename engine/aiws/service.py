@@ -57,7 +57,7 @@ class Service:
         else:
             raise Error('INVALID_ARGUMENT', 'Operation arguments must be an object')
 
-        w = Workspace(self.w.root)
+        w = self.w
 
         if operation == 'init':
             return w.init()
@@ -88,6 +88,7 @@ class Service:
 
             return Tasks(w).workspace_context(
                 legacy_output=self.legacy_output,
+                include_dormant=_opt_bool(params, 'include_dormant', False),
                 project=params.get('project'),
                 task_id=params.get('task_id'),
                 session_id=params.get('session_id'),
@@ -232,6 +233,7 @@ class Service:
         if action == 'create':
             _require(params, 'project_id', 'title')
             result = tasks.create(
+                include_dormant=_opt_bool(params, 'include_dormant', False),
                 project_id=params['project_id'],
                 title=params['title'],
                 goal=_opt_str(params, 'goal', ''),
@@ -264,6 +266,7 @@ class Service:
                 decisions=params.get('decisions'),
                 handoff_note=params.get('handoff_note'),
                 confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
+                confirm_decisions=params.get('confirm_decisions'),
                 acceptance=params.get('acceptance'),
                 metadata=params.get('metadata'),
                 agent=params.get('agent'),
@@ -339,6 +342,7 @@ class Service:
                 decisions=params.get('decisions'),
                 handoff_note=params.get('handoff_note'),
                 confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
+                confirm_decisions=params.get('confirm_decisions'),
             )
         if action == 'record_sent':
             _require(params, 'project_id')

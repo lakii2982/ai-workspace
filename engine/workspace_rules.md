@@ -11,4 +11,4 @@
 7. **记忆与模板**  当 `memory_omitted_count > 0` 或准备做决策时，按需用 `manage_memory(action='list', query=...)` 搜索，再用 `read` 回读依据。
    用户拍板新规或明确长期偏好后，及时用 `manage_memory(action='save')` 保存。跨项目规则用 `scope='workspace'`，可复用模板标为 `kind='template'`。
 8. **可选飞书同步**：本地工作空间始终是唯一主权威；如用户配置了飞书多维表同步，按需调用 `sync_feishu` 推送或拉取。
-9. **交稿与确认**  开工或续接先读 `project_card`。交给用户待反馈时，在本次 `manage_task(update)` 中设 `status="handed_off"`，或在已获准发布时随 `publish_deliverable(publish)` 带上 `decisions` 或一句 `handoff_note`。只写可复用的口径，默认暂定，用户已明确认可的单条才标 `confirmed`。下次碰到相关的 `pending_confirm`，顺带问一句具体口径是否沿用，继续不受影响的工作。用户未答就保留暂定。只有整单确认时才对原任务调用 `manage_task(update, confirm_handoff=true)` 或设为 `completed`，这会确认该任务全部暂定条目。
+9. **交稿与确认**  开工或续接先读 `project_card`。交给用户待反馈时，在本次 `manage_task(update)` 中设 `status="handed_off"`，或在已获准发布时随 `publish_deliverable(publish)` 带上 `decisions` 或一句 `handoff_note`。只写可复用的口径，默认暂定，用户已明确认可的单条才标 `confirmed`。下次碰到相关的 `pending_confirm`，顺带问一句具体口径是否沿用，继续不受影响的工作。用户未答就保留暂定。只认可部分条目时，在原任务上用 `confirm_decisions=["原条目全文"]` 标明子集。沉睡的暂定项默认不带入新任务，需要回顾时传 `include_dormant=true`。遇到卡片告警先核对已保存的任务或发布台账，避免重复交付。只有整单确认时才对原任务调用 `manage_task(update, confirm_handoff=true)` 或设为 `completed`，这会确认该任务全部暂定条目。
