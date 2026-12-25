@@ -236,11 +236,19 @@ class Files:
             task = self._task(conn, project_id, task_id)
             self._refresh(conn, project)
             current = self._current(conn, project, task)
-            # Older checkpoints may contain entire dependency trees. Pruning them
-            # must not report mass deletions or hide files named e.g. "build".
-            baseline = {row['rel_path']: row['sha256'] for row in conn.execute(
+            baseline = {}
+            project_prefix = project['path'] + '/'
+            for row in conn.execute(
                 'SELECT rel_path, sha256 FROM task_file_baselines WHERE task_id = ?', (task_id,),
-            ) if row['rel_path'] in current or IGNORED_DIR_NAMES.isdisjoint(row['rel_path'].split('/')[:-1])}
+            ):
+                path = row['rel_path']
+                if path not in current and path.startswith(project_prefix):
+                    # Match _refresh's scan roots. A migrated project prefix or
+                    # the filename itself may legitimately be named "build".
+                    category, _, relative = path[len(project_prefix):].partition('/')
+                    if category in _CATEGORIES and not IGNORED_DIR_NAMES.isdisjoint(relative.split('/')[:-1]):
+                        continue
+                baseline[path] = row['sha256']
         changes = []
         for path in sorted(current.keys() | baseline.keys()):
             if path not in current:

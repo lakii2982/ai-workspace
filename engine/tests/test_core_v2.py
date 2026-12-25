@@ -247,17 +247,51 @@ def test_snapshots_baselines_and_index_skip_dependency_and_build_dirs(workspace,
             assert {row[0] for row in conn.execute(f'SELECT rel_path FROM {table}')} == expected, table
 
 
-def test_previously_tracked_dependencies_do_not_appear_as_deletions(workspace, work):
+def test_ignore_rules_match_only_exact_directory_names(workspace, work):
     project, task, dirs = work
     pid, tid = project['project_id'], task['task_id']
-    # Simulate a checkpoint taken before the directory exclusions were introduced.
     source = dirs['sources_dir']
-    with workspace.db().connect(write=True) as conn:
-        conn.executemany(
-            'INSERT INTO task_file_baselines(task_id, rel_path, sha256, mtime_ns) VALUES (?, ?, ?, ?)',
-            [(tid, f'{source}/{name}', 'old', 1) for name in ('代码/node_modules/pkg/a.md', 'build')],
-        )
-    assert Files(workspace).diff_task_baseline(tid, pid) == [{'path': f'{source}/build', 'change': 'deleted'}]
+    docs = {f'{source}/文档/Build/报价.md', f'{source}/文档/NODE_MODULES/清单.txt'}
+    paths = docs | {f'{source}/{name}' for name in ('build', 'dist', 'target')}
+    for path in paths:
+        file = workspace.path(path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b'tracked')
+    files = Files(workspace)
+    files.save_task_baseline(tid, pid)
+    Retrieval(workspace).update_index(pid)
+    with workspace.db().connect() as conn:
+        assert {row[0] for row in conn.execute('SELECT rel_path FROM file_snapshots')} == paths
+        assert {row[0] for row in conn.execute('SELECT rel_path FROM doc_files')} == docs
+    for path in paths:
+        workspace.path(path).unlink()
+    assert files.diff_task_baseline(tid, pid) == [{'path': path, 'change': 'deleted'} for path in sorted(paths)]
+
+
+def test_refresh_prunes_old_dependencies_without_reporting_deletions(workspace, work, monkeypatch):
+    project, task, dirs = work
+    pid, tid = project['project_id'], task['task_id']
+    dependency = workspace.path(dirs['sources_dir']) / '代码/node_modules/pkg/a.md'
+    dependency.parent.mkdir(parents=True)
+    dependency.write_bytes(b'olddependency')
+    files, retrieval = Files(workspace), Retrieval(workspace)
+    # Populate all tables with the pre-exclusion scanner.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(files_module, 'IGNORED_DIR_NAMES', frozenset())
+        files.save_task_baseline(tid, pid)
+        assert retrieval.update_index(pid)['indexed_files'] == 1
+    tables = ('file_snapshots', 'task_file_baselines', 'doc_files', 'doc_chunks', 'doc_fts')
+    with workspace.db().connect() as conn:
+        for table in tables:
+            assert conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 1, table
+
+    assert files.diff_task_baseline(tid, pid) == []
+    assert retrieval.update_index(pid)['removed_files'] == 1
+    files.save_task_baseline(tid, pid)
+    with workspace.db().connect() as conn:
+        for table in tables:
+            assert not conn.execute(f'SELECT 1 FROM {table}').fetchone(), table
+    assert dependency.read_bytes() == b'olddependency'
 
 
 def test_update_and_resume_use_the_refresh_snapshot_once(workspace, work, monkeypatch):

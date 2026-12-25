@@ -58,6 +58,19 @@ def write(w, relative, text):
     return path
 
 
+@pytest.mark.parametrize('root', ['项目/build', '项目/build/相机'])
+def test_migrated_project_prefix_does_not_hide_file_deletions(v1, root):
+    project(v1, root)
+    job(v1, 'JOB-0004', project_ids=['PRJ-0002'])
+    relative = f'{root}/资料/报价.md'
+    quote = write(v1, relative, '报价')
+    v1.ensure_ready()
+    quote.unlink()
+    assert Files(v1).diff_task_baseline('JOB-0004', 'PRJ-0002') == [
+        {'path': relative, 'change': 'deleted'},
+    ]
+
+
 def test_forced_migration_preserves_paths_notes_and_publication_history(v1):
     nested = project(v1, '项目/地区/相机', name='Cafe\u0301', owner='林')
     project(v1, '项目/另一个目录', pid='PRJ-0005', name='CAFÉ')
