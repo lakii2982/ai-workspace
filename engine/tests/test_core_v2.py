@@ -14,6 +14,7 @@ from aiws.core import Error, Workspace, put_json, sha256_bytes
 from aiws.files import Files
 from aiws.maintenance import Maintenance
 from aiws.projects import Projects
+from aiws.retrieval import Retrieval
 from aiws.tasks import Tasks
 
 
@@ -217,6 +218,80 @@ def test_disk_snapshots_are_cached_and_task_scoped(workspace, work, monkeypatch)
                      'name': '新增.txt', 'size': 3, 'mtime_ns': (process / '新增.txt').stat().st_mtime_ns}
     Tasks(workspace).update(tid, resume_note='saved')
     assert files.diff_task_baseline(tid, pid) == []
+
+
+def test_snapshots_baselines_and_index_skip_dependency_and_build_dirs(workspace, work):
+    project, task, dirs = work
+    pid, tid = project['project_id'], task['task_id']
+    ignored = (
+        'node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next',
+        '.nuxt', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.turbo', '.cache', 'target',
+    )
+    expected = set()
+    for key in ('sources_dir', 'drafts_dir', 'deliverables_dir'):
+        root = workspace.path(dirs[key]) / '客户资料'
+        for name in ignored:
+            nested = root / name / 'nested'
+            nested.mkdir(parents=True)
+            (nested / 'ignored.md').write_bytes(b'ignored')
+        for name in ('说明.md', '模板/报价.md', 'build-notes/方案.md', 'node_modules备份/清单.txt'):
+            path = root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'tracked')
+            expected.add(path.relative_to(workspace.root).as_posix())
+
+    Files(workspace).save_task_baseline(tid, pid)
+    Retrieval(workspace).update_index(pid, include_drafts=True)
+    with workspace.db().connect() as conn:
+        for table in ('file_snapshots', 'task_file_baselines', 'doc_files'):
+            assert {row[0] for row in conn.execute(f'SELECT rel_path FROM {table}')} == expected, table
+
+
+def test_ignore_rules_match_only_exact_directory_names(workspace, work):
+    project, task, dirs = work
+    pid, tid = project['project_id'], task['task_id']
+    source = dirs['sources_dir']
+    docs = {f'{source}/文档/Build/报价.md', f'{source}/文档/NODE_MODULES/清单.txt'}
+    paths = docs | {f'{source}/{name}' for name in ('build', 'dist', 'target')}
+    for path in paths:
+        file = workspace.path(path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b'tracked')
+    files = Files(workspace)
+    files.save_task_baseline(tid, pid)
+    Retrieval(workspace).update_index(pid)
+    with workspace.db().connect() as conn:
+        assert {row[0] for row in conn.execute('SELECT rel_path FROM file_snapshots')} == paths
+        assert {row[0] for row in conn.execute('SELECT rel_path FROM doc_files')} == docs
+    for path in paths:
+        workspace.path(path).unlink()
+    assert files.diff_task_baseline(tid, pid) == [{'path': path, 'change': 'deleted'} for path in sorted(paths)]
+
+
+def test_refresh_prunes_old_dependencies_without_reporting_deletions(workspace, work, monkeypatch):
+    project, task, dirs = work
+    pid, tid = project['project_id'], task['task_id']
+    dependency = workspace.path(dirs['sources_dir']) / '代码/node_modules/pkg/a.md'
+    dependency.parent.mkdir(parents=True)
+    dependency.write_bytes(b'olddependency')
+    files, retrieval = Files(workspace), Retrieval(workspace)
+    # Populate all tables with the pre-exclusion scanner.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(files_module, 'IGNORED_DIR_NAMES', frozenset())
+        files.save_task_baseline(tid, pid)
+        assert retrieval.update_index(pid)['indexed_files'] == 1
+    tables = ('file_snapshots', 'task_file_baselines', 'doc_files', 'doc_chunks', 'doc_fts')
+    with workspace.db().connect() as conn:
+        for table in tables:
+            assert conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 1, table
+
+    assert files.diff_task_baseline(tid, pid) == []
+    assert retrieval.update_index(pid)['removed_files'] == 1
+    files.save_task_baseline(tid, pid)
+    with workspace.db().connect() as conn:
+        for table in tables:
+            assert not conn.execute(f'SELECT 1 FROM {table}').fetchone(), table
+    assert dependency.read_bytes() == b'olddependency'
 
 
 def test_update_and_resume_use_the_refresh_snapshot_once(workspace, work, monkeypatch):
