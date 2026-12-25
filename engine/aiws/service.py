@@ -262,6 +262,8 @@ class Service:
                 next_steps=params.get('next_steps'),
                 open_issues=params.get('open_issues'),
                 decisions=params.get('decisions'),
+                handoff_note=params.get('handoff_note'),
+                confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
                 acceptance=params.get('acceptance'),
                 metadata=params.get('metadata'),
                 agent=params.get('agent'),
@@ -334,6 +336,9 @@ class Service:
                 name=params.get('name'),
                 note=_opt_str(params, 'note', ''),
                 sent_to=_opt_str(params, 'sent_to', ''),
+                decisions=params.get('decisions'),
+                handoff_note=params.get('handoff_note'),
+                confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
             )
         if action == 'record_sent':
             _require(params, 'project_id')

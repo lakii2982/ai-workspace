@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     goal TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'in_progress',
+    handed_off_at TEXT,
     directory_name TEXT NOT NULL,
     working_on TEXT NOT NULL DEFAULT '',
     resume_note TEXT NOT NULL DEFAULT '',
@@ -254,6 +255,8 @@ class Database:
             'title': data['title'],
             'goal': data.get('goal', ''),
             'status': data['status'],
+            **({'handed_off_at': data.get('handed_off_at') or data['updated_at']}
+               if data['status'] == 'handed_off' else {}),
             'directory_name': data['directory_name'],
             'working_on': data.get('working_on', ''),
             'resume_note': data.get('resume_note', ''),

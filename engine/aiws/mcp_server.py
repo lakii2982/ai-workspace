@@ -30,7 +30,9 @@ INSTRUCTIONS = (
     'Use search_documents and read_document for rich formats (PDF, DOCX, XLSX, HTML) and '
     'cross-project source lookup. Save progress checkpoints with manage_task, record durable '
     'facts/decisions/templates with manage_memory, publish user-confirmed deliverables with '
-    'publish_deliverable, and optionally sync to Feishu Bitable with sync_feishu.'
+    'publish_deliverable, and optionally sync to Feishu Bitable with sync_feishu. Read project_card on '
+    'create/resume. When relevant, ask briefly about pending_confirm without blocking new work. '
+    'Silence never confirms tentative decisions.'
 )
 
 
@@ -241,7 +243,7 @@ def build_server(
         task_id: str | None = None,
         title: str | None = None,
         goal: str | None = None,
-        status: Literal['new', 'in_progress', 'review', 'blocked', 'completed', 'cancelled', 'active', 'all'] | None = None,
+        status: Literal['new', 'in_progress', 'review', 'blocked', 'handed_off', 'completed', 'cancelled', 'active', 'all'] | None = None,
         working_on: str | None = None,
         resume_note: str | None = None,
         primary_draft: str | None = None,
@@ -249,7 +251,9 @@ def build_server(
         append_completed: list[str] | None = None,
         next_steps: list[str] | None = None,
         open_issues: list[str] | None = None,
-        decisions: list[str] | None = None,
+        decisions: list[str | dict[str, str]] | None = None,
+        handoff_note: str | None = None,
+        confirm_handoff: bool = False,
         acceptance: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         agent: str | None = None,
@@ -258,7 +262,9 @@ def build_server(
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Create, update/checkpoint, inspect, or list tasks with disk-backed file snapshots."""
+        """Create, inspect, list or update tasks. On update, decisions are strings or {text, confidence?, section?}.
+        Default tentative. Use handed_off for feedback, confirm_handoff only on approval to close and confirm.
+        """
         args: dict[str, Any] = {
             'action': action,
             'project_id': project_id,
@@ -273,6 +279,8 @@ def build_server(
             'next_steps': next_steps,
             'open_issues': open_issues,
             'decisions': decisions,
+            'handoff_note': handoff_note,
+            'confirm_handoff': confirm_handoff,
             'acceptance': acceptance,
             'metadata': metadata,
             'agent': agent,
@@ -337,10 +345,15 @@ def build_server(
         note: str = '',
         sent_to: str = '',
         pub_id: str | None = None,
+        decisions: list[str | dict[str, str]] | None = None,
+        handoff_note: str | None = None,
+        confirm_handoff: bool = False,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Publish a confirmed task deliverable (archiving prior versions), record client sends, or list publications."""
+        """Publish approved files, record sends or list. Supply decisions (strings or {text, confidence?, section?})
+        or handoff_note to mark handed_off. Only explicit confirm_handoff closes and confirms all task decisions.
+        """
         return invoke(
             'publish_deliverable',
             {
@@ -352,6 +365,9 @@ def build_server(
                 'note': note,
                 'sent_to': sent_to,
                 'pub_id': pub_id,
+                'decisions': decisions,
+                'handoff_note': handoff_note,
+                'confirm_handoff': confirm_handoff,
                 'limit': limit,
                 'offset': offset,
             },

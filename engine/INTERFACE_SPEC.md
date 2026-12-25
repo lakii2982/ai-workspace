@@ -32,9 +32,13 @@
 - 名称规范化使用 Unicode NFC，`name_key = NFC + casefold` 全局唯一索引（新建与改名共用校验），在所有平台一致拒绝 `/`、`\`、`.`、`..`、NUL 及 Windows 保留设备名（如 `CON`、`NUL.txt`）；`:`、`?` 等仅用于展示的名称字符保留在元数据中，目录名由 `directory_label` 在 Windows 下安全清洗。项目名与别名在同一规范键空间内去重，避免后续定位产生歧义。
 - `status`: `new` | `active` | `paused` | `completed` | `archived`。
 
-### `manage_task(action, project_id?, task_id?, title?, goal?, status?, working_on?, resume_note?, primary_draft?, completed?, append_completed?, next_steps?, open_issues?, decisions?, acceptance?, metadata?, agent?, session_id?, query='', limit=20, offset=0)`
+### `manage_task(action, project_id?, task_id?, title?, goal?, status?, working_on?, resume_note?, primary_draft?, completed?, append_completed?, next_steps?, open_issues?, decisions?, handoff_note?, confirm_handoff=false, acceptance?, metadata?, agent?, session_id?, query='', limit=20, offset=0)`
 - `action`: `create` | `update` | `get` | `list`
-- `status` 支持 `new` | `in_progress` | `review` | `blocked` | `completed` | `cancelled`（`list` 另支持 `active` 与 `all`）。
+- `status` 支持 `new` | `in_progress` | `review` | `handed_off` | `blocked` | `completed` | `cancelled`（`list` 另支持 `active` 与 `all`）。
+- `handed_off` 表示已交稿待反馈。旧 v2 库首次交稿时添加可空 `handed_off_at` 列。默认活跃列表及项目概览按 UTC 查询，超过 14 天的交稿只计入 `dormant_handed_off_count`。显式查 `handed_off`、`all` 或直接用任务 ID 仍可找回，改为 `in_progress` 即可恢复。沉默不会关单。
+- 定位项目的 `workspace_context` 和任务 `create` 返回整张 Markdown 字符串 `project_card` 及 `pending_confirm`（最近三项含暂定条目的近期交稿，按 ID 查卡）。非空卡下默认项目简报去掉与卡片正文归一化后相同的摘要，保留最多五条置顶，置顶不足两条时补足至两条。全局和旧版索引策略不变。
+- `update` 和 `publish` 接受 `decisions=["一句话", {"text":"含税 13%","confidence":"confirmed","section":"硬约束与口径"}]`。任务更新沿用字符串列表替换语义，发布时向原列表去重追加。卡片按任务 ID 与 NFKC、大小写、空白归一化后的文本合并，默认 `tentative`、章节 `当前有效决策`，不自动降级或删除。可选 `handoff_note` 作为一条暂定结论。给便签或发布时给非空决策会进入交稿态，更新时显式状态优先。旧式无参数发布保持原状态。整单同意后传 `confirm_handoff=true` 或更新为 `completed`，只升格该任务对应条目。
+- 项目目录下 `记忆/PROJECT_CARD.md` 由首次投影创建，依次使用二级标题“硬约束与口径”“当前有效决策”“踩坑与卡点”。每条如 `- [tentative] [JOB-0001] 暂按一组报价`，手写可省去任务 ID。上限共 20 条、3072 UTF-8 字节。超限返回 `PROJECT_CARD_LIMIT`，请手工合并或归档后重试。格式不合法返回 `PROJECT_CARD_INVALID`。读取异常通过 `project_card_warning` 提示，保留原文件。覆盖前保存到同级 `.history/`。
 - `update` 采用字段级增量合并，自动刷新文件快照基线，不强制 revision CAS 或阻塞 `completed` 的硬门禁。`metadata` 为自由 JSON 扩展对象（可用于上层客户端保留编排图等扩展数据）。`get`/`update` 同时传 `project_id` 时会校验任务归属，拒绝跨项目操作。
 
 ### `manage_memory(action, project_id?, name?, content?, kind?, summary?, source?, scope?, query='', limit=50, offset=0, pinned?, status?, supersedes?, expected_hash?, include_archived=false)`
@@ -45,7 +49,7 @@
 - `save` 和 `delete` 可传 `read` 返回的 `sha256` 作为 `expected_hash`。不一致时返回 `CONFLICT`，消息中 `current_hash` 给出当前 SHA-256 或 `missing`。覆盖前将原文件原子保存到同级 `.history/`，返回 `history_path`。元数据备份包含全局及项目记忆和模板，历史版本仅随完整备份保存。
 - `delete` 返回 `deleted=true` 和 `status='archived'`，默认列表及读取隐藏归档项。可用 `include_archived=true` 找回，再以原正文、最新哈希和 `status='active'` 保存恢复。工具标注 `destructiveHint=true`。
 
-### `publish_deliverable(action, project_id, task_id?, source?, name?, note='', sent_to='', pub_id?, limit=20, offset=0)`
+### `publish_deliverable(action, project_id, task_id?, source?, name?, note='', sent_to='', pub_id?, limit=20, offset=0, decisions?, handoff_note?, confirm_handoff=false)`
 - `action`: `publish` | `record_sent` | `list`
 - `publish` 校验源文件在任务 `工作/` 下，原子发布到 `成果/<task_dir>/`，覆盖同名旧版前自动归档到 `历史版本/<stem>_<sha[:12]><ext>`，并写入 `publications` 台账。归档指针挂在它代表的旧版本上；轻量 `publication_intents` 用于进程中断后的账本自动补齐，不重写业务字节。
 - `record_sent` 记录外部发送对象 `sent_to` 与时间戳；`list` 分页列出发布记录及 `live_exists` / `live_matches`，可区分文件存在与内容仍是该发布版本。列表复用相同 `(mtime_ns, size)` 的文件快照，发布和恢复时始终检查实际内容。无法恢复的意图保留在库中，列表通过 `pending_recovery` 返回发布 ID、状态和错误原因，其他记录可继续处理。
@@ -80,6 +84,8 @@
 ## 3. 错误码
 
 `INVALID_ARGUMENT`、`INVALID_NAME`、`INVALID_SCOPE`、`NOT_FOUND`、`CONFLICT`、`OUT_OF_ROOT`、`INVALID_DATA`、`SCHEMA_UNSUPPORTED`、`PARSE_UNSUPPORTED`、`PARSE_LIMITED`、`PARSE_ERROR`、`ENTRY_UNAVAILABLE`、`INTERNAL_ERROR`。
+
+项目决策卡超限返回 `PROJECT_CARD_LIMIT`，格式错误返回 `PROJECT_CARD_INVALID`。请先合并、归档或修正原卡后重试。
 
 迁移与升级还可能返回以下错误码。
 

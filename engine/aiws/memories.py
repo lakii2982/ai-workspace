@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
@@ -39,6 +40,10 @@ def _check_int(value, field: str, low: int, high: int | None = None) -> int:
 
 def _collapse(text: str) -> str:
     return re.sub(r'\s+', ' ', text).strip()
+
+
+def normalized_decision(text: str) -> str:
+    return _collapse(unicodedata.normalize('NFKC', text).casefold())
 
 
 def _infer_summary(body: str) -> str:
@@ -248,6 +253,8 @@ class Memories:
         name = path.name
         if name.startswith('.') or name.startswith('~$') or not name.lower().endswith('.md'):
             return False
+        if name.lower() == 'project_card.md' and path.parent.name == MEMORY_DIR and '项目' in path.parts:
+            return False
         return name.lower() not in RESERVED_FILES
 
     # ---------------------------------------------------------------- parsing
@@ -316,7 +323,7 @@ class Memories:
                         continue
                 yield note
 
-    def context(self, project_id=None) -> dict:
+    def context(self, project_id=None, *, card_texts=None) -> dict:
         counts, selected, hints = {}, [], {}
         for scope, limit in (('workspace', 3), ('project', 5)):
             if scope == 'project' and project_id is None:
@@ -327,8 +334,12 @@ class Memories:
                 if note['status'] == 'archived' or note['kind'] == 'template':
                     continue
                 counts[scope][note['kind']] += 1
+                if scope == 'project' and card_texts and normalized_decision(note['summary']) in card_texts:
+                    continue
                 active.append(note)
             active.sort(key=lambda n: (n['pinned'], PRIORITY[n['kind']], n['updated']), reverse=True)
+            if scope == 'project' and card_texts:
+                limit = min(limit, max(2, sum(note['pinned'] for note in active)))
             selected.extend(active[:limit])
         return {**_brief(selected, counts), **hints}
 
@@ -468,16 +479,20 @@ class Memories:
         values['summary'] = values['summary'] or _infer_summary(body)
         header = ''.join(f'{key}: {json.dumps(value, ensure_ascii=False)}\n' for key, value in values.items())
         data = ('---\n' + header + extra + '---\n\n' + body.strip('\r\n') + '\n').encode('utf-8')
+        history = self._replace_with_history(path, old, data)
+        result = self._load(self._guard_path(rel), rel)
+        if history:
+            result['history_path'] = history
+        return result
+
+    def _replace_with_history(self, path, old, data):
         history = None
         if old is not None:
             archive = path.parent / '.history' / f'{path.stem[:40]}-{uuid.uuid4().hex}.md'
             history = archive.relative_to(self.w.root).as_posix()
             atomic(self._guard_path(history), old)
-        atomic(self._guard_path(rel), data)
-        result = self._load(self._guard_path(rel), rel)
-        if history:
-            result['history_path'] = history
-        return result
+        atomic(self._guard_path(path.relative_to(self.w.root).as_posix()), data)
+        return history
 
     def delete(self, name, *, project_id=None, scope='project', kind=None, expected_hash=None) -> dict:
         with self.w.lock('workspace'):

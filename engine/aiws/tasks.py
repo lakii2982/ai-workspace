@@ -7,9 +7,10 @@ from pathlib import Path
 from .core import Error, Workspace, now
 from .files import Files
 from .platform_runtime import directory_label, is_path_alias
+from .project_card import apply_handoff, card_context, dormant_filter, handoff_transaction, mark_handoff
 from .projects import Projects, page, require_text, validate_pagination
 
-VALID_STATUSES = ('new', 'in_progress', 'review', 'blocked', 'completed', 'cancelled')
+VALID_STATUSES = ('new', 'in_progress', 'review', 'blocked', 'handed_off', 'completed', 'cancelled')
 _CLOSED = ('completed', 'cancelled')
 
 
@@ -99,6 +100,9 @@ class Tasks:
                         (tid, project_id, title, goal, status, dir_name, acceptance, steps,
                          metadata, agent, stamp, stamp),
                     )
+                    if status == 'handed_off':
+                        mark_handoff(conn, tid, stamp)
+                    card, _ = card_context(self.w, conn, project)
                     if session_id is not None:
                         self._bind(conn, session_id, tid)
                     task = self._get(conn, tid)
@@ -109,7 +113,7 @@ class Tasks:
                     if folder.is_dir() and not any(folder.iterdir()):
                         folder.rmdir()
                 raise
-        return {'task': task, 'project': project, 'directories': directories, 'files': result}
+        return {'task': task, 'project': project, 'directories': directories, 'files': result, **card}
 
     def _get(self, conn, task_id: str) -> dict:
         row = conn.execute('SELECT * FROM tasks WHERE task_id = ?', (task_id,)).fetchone()
@@ -146,20 +150,27 @@ class Tasks:
         db = self.w.db()
         with db.connect() as conn:
             conn.execute('BEGIN')
+            extra = {}
+            if status == 'active':
+                dormant, cutoff = dormant_filter(conn)
+                args.append(cutoff)
+                extra['dormant_handed_off_count'] = conn.execute(
+                    'SELECT COUNT(*) FROM tasks' + where + ' AND ' + dormant, args).fetchone()[0]
+                where += ' AND NOT ' + dormant
             total = conn.execute('SELECT COUNT(*) FROM tasks' + where, args).fetchone()[0]
             rows = [] if offset >= total else conn.execute(
                 'SELECT * FROM tasks' + where + ' ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?',
                 (*args, limit, offset),
             ).fetchall()
             items = [db.row_to_task(row) for row in rows]
-        return page(items, limit, offset, total=total)
+        return {**page(items, limit, offset, total=total), **extra}
 
     def update(self, task_id, *, project_id=None, title=None, goal=None, status=None, working_on=None,
                resume_note=None, primary_draft=None, completed=None, append_completed=None,
                next_steps=None, open_issues=None, decisions=None, acceptance=None,
-               metadata=None, agent=None, session_id=None) -> dict:
+               metadata=None, agent=None, session_id=None, handoff_note=None, confirm_handoff=False) -> dict:
         files = Files(self.w)
-        with self.w.lock('workspace'), self.w.db().connect(write=True) as conn:
+        with self.w.lock('workspace'), handoff_transaction(self.w) as (conn, undo):
             task = self._get(conn, task_id)
             if project_id is not None and task['project_id'] != project_id:
                 raise Error('INVALID_SCOPE', 'Task does not belong to the selected project')
@@ -169,14 +180,15 @@ class Tasks:
                 values['title'] = _title(title)
             if status is not None:
                 _validate_status(status)
-                values['status'] = status
+                if confirm_handoff and status != 'completed':
+                    raise Error('INVALID_ARGUMENT', 'confirm_handoff requires completed or omitted status')
             texts = {'goal': goal, 'working_on': working_on, 'resume_note': resume_note,
                      'primary_draft': primary_draft, 'last_agent': agent}
             for field, value in texts.items():
                 if value is not None:
                     values[field] = require_text(value, field)
             lists = {'completed': completed, 'next_steps': next_steps, 'open_issues': open_issues,
-                     'decisions': decisions, 'acceptance': acceptance}
+                     'acceptance': acceptance}
             for field, value in lists.items():
                 if value is not None:
                     values[field + '_json'] = _json(_strings(value, field))
@@ -191,6 +203,8 @@ class Tasks:
                          (*values.values(), task_id))
             if session_id is not None:
                 self._bind(conn, session_id, task_id)
+            apply_handoff(self.w, conn, undo, project, task, values['updated_at'], status=status,
+                          decisions=decisions, handoff_note=handoff_note, confirm_handoff=confirm_handoff)
             task = self._get(conn, task_id)
             snapshot = files._checkpoint(conn, project, task)
             return {'task': task, 'directories': files.task_directories(project, task),
@@ -237,11 +251,20 @@ class Tasks:
         result = self._resolve_context(project, task_id, session_id, query, limit)
         pid = result.get('project', {}).get('project_id')
         memory = Memories(self.w)
+        card_texts = set()
+        if pid:
+            with self.w.db().connect() as conn:
+                card, card_texts = card_context(self.w, conn, result['project'])
+                result.update(card)
+                if 'dormant_handed_off_count' not in result:
+                    dormant, cutoff = dormant_filter(conn)
+                    result['dormant_handed_off_count'] = conn.execute(
+                        'SELECT COUNT(*) FROM tasks WHERE project_id=? AND ' + dormant, (pid, cutoff)).fetchone()[0]
         if legacy_output:
             if pid:
                 result['memory_index'] = memory.list_index(pid)
         else:
-            result.update(memory.context(pid))
+            result.update(memory.context(pid, card_texts=card_texts))
         if pid:
             result['templates'] = memory.match_templates(query.strip() or result.get('task', {}).get('title', ''))
         return result
@@ -277,12 +300,14 @@ class Tasks:
                 matching = self.list(project_id=pid, query=query, limit=2)
                 if matching['total'] == 1:
                     return self._opened(matching['items'][0], selected, session_id)
+            active = self.list(project_id=pid, limit=limit)
             return {**workspace, 'status': 'project_overview', 'project': selected,
-                    'tasks': self.list(project_id=pid, limit=limit)['items'],
+                    'tasks': active['items'], 'dormant_handed_off_count': active['dormant_handed_off_count'],
                     'publications': Files(self.w).list_publications(pid, limit=10)['items']}
         if session_id is not None and (bound := self.session_task_id(session_id)) is not None:
             task = self.get(bound)
             return self._opened(task, projects.get(task['project_id']), session_id)
+        active = self.list(query=query, limit=limit) if query else {}
         return {**workspace, 'status': 'candidates', 'reason': 'select_project_or_task',
-                'projects': projects.list(limit=limit)['items'],
-                'tasks': self.list(query=query, limit=limit)['items'] if query else []}
+                'projects': projects.list(limit=limit)['items'], 'tasks': active.get('items', []),
+                'dormant_handed_off_count': active.get('dormant_handed_off_count', 0)}

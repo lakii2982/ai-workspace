@@ -16,6 +16,7 @@ from .platform_runtime import (
     move_file_no_replace,
     replace_file,
 )
+from .project_card import apply_handoff, handoff_transaction
 from .projects import Projects, page, require_text, validate_pagination
 
 _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
@@ -336,6 +337,16 @@ class Files:
             'SELECT * FROM publications WHERE pub_id = ?', (payload['pub_id'],),
         ).fetchone())
 
+    def _commit_publication(self, payload):
+        with handoff_transaction(self.w) as (conn, undo):
+            result = self._finish_publication(conn, payload)
+            if handoff := payload.get('handoff'):
+                project = Projects(self.w)._get(conn, payload['project_id'])
+                task = self._task(conn, payload['project_id'], payload['task_id'])
+                apply_handoff(self.w, conn, undo, project, task, payload['published_at'],
+                              publishing=True, **handoff)
+            return result
+
     def _recover_publications_locked(self) -> list[dict]:
         pending = []
         db = self.w.db()
@@ -351,8 +362,7 @@ class Files:
                 target = self._guard_path(Path(payload['target_path']))
                 actual = self._target_hash(target)
                 if actual == payload['file_hash']:
-                    with db.connect(write=True) as conn:
-                        self._finish_publication(conn, payload)
+                    self._commit_publication(payload)
                 elif actual == payload['old_hash']:
                     # The process stopped before replacing the live target.
                     with db.connect(write=True) as conn:
@@ -374,7 +384,8 @@ class Files:
             return self._recover_publications_locked()
 
     def publish(self, project_id: str, task_id: str, source: str, name: str | None = None,
-                note: str = '', sent_to: str = '') -> dict:
+                note: str = '', sent_to: str = '', *, handoff_note=None, decisions=None,
+                confirm_handoff=False) -> dict:
         require_text(note, 'Note')
         require_text(sent_to, 'Recipient')
         db = self.w.db()
@@ -441,6 +452,9 @@ class Files:
                                'file_hash': file_hash, 'old_hash': old_hash, 'archived_path': archived_path,
                                'previous_pub_ids': previous_pub_ids, 'note': note, 'sent_to': sent_to,
                                'published_at': stamp}
+                    if handoff_note is not None or decisions is not None or confirm_handoff:
+                        payload['handoff'] = {'handoff_note': handoff_note, 'decisions': decisions,
+                                              'confirm_handoff': confirm_handoff}
                 with db.connect(write=True) as conn:
                     conn.execute(
                         'INSERT INTO publication_intents(pub_id, project_id, task_id, payload_json, created_at) '
@@ -452,8 +466,7 @@ class Files:
                         raise Error('CONFLICT', 'Publication target changed before replacement')
                     replacing = True
                     atomic(target, source_path, sync=True, expected_hash=file_hash)
-                with db.connect(write=True) as conn:
-                    result = self._finish_publication(conn, payload)
+                result = self._commit_publication(payload)
             except BaseException:
                 # Ordinary exceptions are compensated immediately. A hard process
                 # exit skips this block and is handled by _recover_publications().

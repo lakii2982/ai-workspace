@@ -559,6 +559,25 @@ def test_pull_applies_human_task_edits_without_drift(tmp_path):
     assert task['status'] == 'completed'
 
 
+def test_handed_off_sync_and_remote_confirmation(tmp_path):
+    service = Service(tmp_path)
+    service.call('init')
+    pid = service.call('manage_project', {'action': 'create', 'name': '交稿'})['project_id']
+    task = service.call('manage_task', {'action': 'create', 'project_id': pid, 'title': '成本'})['task']
+    tid = task['task_id']
+    service.call('manage_task', {'action': 'update', 'task_id': tid, 'handoff_note': '含税'})
+    fake = FakeLark()
+    sync = make_sync(service.w, fake)
+    sync.push()
+    row = fake.tables['jobs'][sync._get_task(tid)['feishu_record_id']]
+    assert row['状态'] == ['已交稿']
+    row['状态'] = ['已完成']
+    assert sync.pull()['updated_tasks'] == 1
+    opened = service.call('workspace_context', {'task_id': tid})
+    assert opened['task']['status'] == 'completed' and not opened['pending_confirm']
+    assert '[confirmed] [JOB-0001] 含税' in opened['project_card']
+
+
 def test_pull_task_conflict_both_changed(tmp_path):
     w = Workspace(tmp_path)
     w.init()

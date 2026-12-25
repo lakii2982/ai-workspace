@@ -27,6 +27,7 @@ from pathlib import Path
 from .core import Error, _JID, _PID, load_json, name_key, normalize_project_name, now, put_json
 from .files import Files
 from .platform_runtime import directory_label, is_path_alias, read_utf8
+from .project_card import apply_handoff, handoff_transaction, mark_handoff
 from .tasks import _title, create_task_directories, task_directory_name
 
 # Human-readable Feishu columns only. No 执行数据 / 数据指纹, no hidden state.
@@ -37,7 +38,7 @@ COLUMN_TYPES = {'状态': 'select', '所属项目ID': 'link', '更新时间': 'd
 PROJECT_STATUS = {'new': '待启动', 'active': '进行中', 'paused': '暂停',
                   'completed': '已完成', 'archived': '已归档'}
 TASK_STATUS = {'new': '待处理', 'in_progress': '进行中', 'blocked': '等待',
-               'review': '待验收', 'completed': '已完成', 'cancelled': '已取消'}
+               'review': '待验收', 'handed_off': '已交稿', 'completed': '已完成', 'cancelled': '已取消'}
 PROJECT_STATUS_REVERSE = {label: code for code, label in PROJECT_STATUS.items()}
 TASK_STATUS_REVERSE = {label: code for code, label in TASK_STATUS.items()}
 
@@ -880,6 +881,8 @@ class FeishuSync:
                      json.dumps(open_issues, ensure_ascii=False), '[]', '[]', '{}', last_agent, ts, updated_at,
                      record_id, remote_hash, ts),
                 )
+                if status == 'handed_off':
+                    mark_handoff(conn, tid, updated_at)
                 self._advance_counter(conn, 'next_task_num', tid)
         except BaseException:
             for folder in reversed(created):
@@ -899,13 +902,13 @@ class FeishuSync:
         last_agent = fields['执行者']
         updated_at = fields['更新时间'] or now()
         ts = now()
-        with self.w.db().connect(write=True) as conn:
+        with handoff_transaction(self.w) as (conn, undo):
             self._check_deadline(deadline)
             row = conn.execute('SELECT * FROM tasks WHERE task_id = ?', (tid,)).fetchone()
             if row is None:
                 return 'conflict'
             local = self.w.db().row_to_task(row)
-            proj_row = conn.execute('SELECT feishu_record_id FROM projects WHERE project_id = ?',
+            proj_row = conn.execute('SELECT feishu_record_id, path FROM projects WHERE project_id = ?',
                                     (local['project_id'],)).fetchone()
             proj_feishu_id = proj_row['feishu_record_id'] if proj_row else None
             if local['project_id'] != project_id:
@@ -924,6 +927,8 @@ class FeishuSync:
                  json.dumps(next_steps, ensure_ascii=False), json.dumps(open_issues, ensure_ascii=False),
                  last_agent, updated_at, record_id, remote_hash, ts, tid),
             )
+            if local['status'] != status:
+                apply_handoff(self.w, conn, undo, proj_row, local, updated_at, status=status)
         return 'updated'
 
     def _project_id_by_record(self):
