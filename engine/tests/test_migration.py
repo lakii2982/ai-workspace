@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -285,6 +286,23 @@ def test_failure_before_final_config_restores_v1_and_retries(v1, monkeypatch):
     assert list(v1.path('.workspace/migrations').glob('v1-backup-*.tar.gz'))
     monkeypatch.setattr(migration_module, 'put_json', put)
     assert v1.init()['migration']['tasks'] == 1
+
+
+def test_feishu_migration_shares_exact_timeout_budget_across_tables(v1, monkeypatch):
+    _active(v1)
+    # At this clock reading, (240.1 + 20) - 240.1 rounds up to 20.00000000000003.
+    clock = 240.1
+    monkeypatch.setattr(migration_module, 'time', SimpleNamespace(monotonic=lambda: clock))
+    timeouts = []
+
+    def runner(argv, timeout):
+        nonlocal clock
+        timeouts.append(timeout)
+        clock += 3
+        return []
+
+    Migration(v1).migrate_v1_to_v2(feishu_runner=runner, deadline_seconds=20)
+    assert timeouts == [20, 17]
 
 
 def test_feishu_timeout_and_incomplete_pages_keep_v1_ready_for_retry(v1):
