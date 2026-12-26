@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     goal TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'in_progress',
+    handed_off_at TEXT,
+    card_json TEXT,
     directory_name TEXT NOT NULL,
     working_on TEXT NOT NULL DEFAULT '',
     resume_note TEXT NOT NULL DEFAULT '',
@@ -151,6 +153,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
 
 
 def _loads_list(raw: str) -> list:
+    if raw == '[]':
+        return []
     try:
         value = json.loads(raw)
         return value if isinstance(value, list) else []
@@ -159,6 +163,8 @@ def _loads_list(raw: str) -> list:
 
 
 def _loads_dict(raw: str) -> dict:
+    if raw == '{}':
+        return {}
     try:
         value = json.loads(raw)
         return value if isinstance(value, dict) else {}
@@ -254,6 +260,8 @@ class Database:
             'title': data['title'],
             'goal': data.get('goal', ''),
             'status': data['status'],
+            **({'handed_off_at': data.get('handed_off_at') or data['updated_at']}
+               if data['status'] == 'handed_off' else {}),
             'directory_name': data['directory_name'],
             'working_on': data.get('working_on', ''),
             'resume_note': data.get('resume_note', ''),

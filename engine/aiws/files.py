@@ -16,6 +16,8 @@ from .platform_runtime import (
     move_file_no_replace,
     replace_file,
 )
+from .handoff import commit_handoff, handoff_transaction, prepare_handoff
+from .project_card import Projection
 from .projects import Projects, page, require_text, validate_pagination
 
 _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
@@ -104,21 +106,20 @@ class Files:
     def __init__(self, w: Workspace):
         self.w = w
 
-    def task_directories(self, project: dict, task: dict) -> dict:
+    @staticmethod
+    def _relative_directories(project: dict, task: dict) -> dict:
         p, d = project['path'], task['directory_name']
         rel = {'project_dir': p, 'sources_dir': f'{p}/资料', 'work_dir': f'{p}/工作/{d}',
                'drafts_dir': f'{p}/工作/{d}/工作稿', 'process_dir': f'{p}/工作/{d}/过程材料',
                'deliverables_dir': f'{p}/成果/{d}', 'memory_dir': f'{p}/记忆'}
+        return rel
+
+    def task_directories(self, project: dict, task: dict) -> dict:
+        rel = self._relative_directories(project, task)
         return {**rel, 'abs': {key: str(self.w.root / value) for key, value in rel.items()}}
 
     def _guard_path(self, relative: Path) -> Path:
-        target = self.w.path(relative)
-        ancestor = self.w.root
-        for part in relative.parts:
-            ancestor /= part
-            if is_path_alias(ancestor):
-                raise Error('OUT_OF_ROOT', 'Managed paths cannot contain symbolic links or junctions')
-        return target
+        return self.w.managed_path(relative)
 
     def _record(self, path: Path, info: os.stat_result) -> dict:
         return {'path': path.relative_to(self.w.root).as_posix(), 'abs_path': str(path),
@@ -132,7 +133,7 @@ class Files:
             yield Path(path), info
 
     def list_task_files(self, project: dict, task: dict, *, snapshot=None) -> dict:
-        dirs = self.task_directories(project, task)
+        dirs = self._relative_directories(project, task)
         if snapshot is not None:
             # Reuse the rows from this same refresh, including unchanged files.
             result = {}
@@ -153,18 +154,26 @@ class Files:
                     )), key=lambda item: item['path'],
                 ) for key in ('drafts', 'process', 'deliverables')}
 
-    def _refresh(self, conn, project: dict) -> dict:
+    def _refresh(self, conn, project: dict, task=None, *, snapshot=None) -> dict:
         pid = project['project_id']
+        folders = {f"{project['path']}/{name}": category for name, category in _CATEGORIES.items()}
+        if task is not None:
+            dirs = self._relative_directories(project, task)
+            folders = {dirs['sources_dir']: 'source', dirs['work_dir']: 'work',
+                       dirs['deliverables_dir']: 'deliverable'}
+        prefixes = tuple(folder + '/' for folder in folders)
         old = {row['rel_path']: row for row in conn.execute(
             'SELECT rel_path, mtime_ns, size, sha256 FROM file_snapshots WHERE project_id = ?',
             (pid,),
-        )}
+        ) if task is None or row['rel_path'].startswith(prefixes)}
         changed, count, stamp = 0, 0, now()
-        for folder, category in _CATEGORIES.items():
-            for path, info in self._walk_files(f"{project['path']}/{folder}"):
+        for folder, category in folders.items():
+            for path, info in self._walk_files(folder):
                 relative = path.relative_to(self.w.root).as_posix()
                 before = old.get(relative)
                 if before and (before['mtime_ns'], before['size']) == (info.st_mtime_ns, info.st_size):
+                    if snapshot is not None:
+                        snapshot[relative] = before
                     old.pop(relative)
                     count += 1
                     continue
@@ -175,6 +184,8 @@ class Files:
                 old.pop(relative, None)
                 count += 1
                 changed += 1
+                if snapshot is not None:
+                    snapshot[relative] = {'sha256': sha, 'mtime_ns': info.st_mtime_ns, 'size': info.st_size}
                 conn.execute(
                     'INSERT INTO file_snapshots(project_id, rel_path, mtime_ns, size, sha256, '
                     'category, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?) '
@@ -200,26 +211,35 @@ class Files:
         return task
 
     def _current(self, conn, project: dict, task: dict) -> dict:
-        dirs = self.task_directories(project, task)
+        dirs = self._relative_directories(project, task)
         prefixes = tuple(dirs[key] + '/' for key in ('sources_dir', 'work_dir', 'deliverables_dir'))
         return {row['rel_path']: row for row in conn.execute(
             'SELECT rel_path, sha256, mtime_ns, size FROM file_snapshots WHERE project_id = ?',
             (project['project_id'],),
         ) if row['rel_path'].startswith(prefixes)}
 
-    def _save_baseline(self, conn, project: dict, task: dict) -> dict:
-        current = self._current(conn, project, task)
+    def _checkpoint(self, conn, project: dict, task: dict) -> dict:
+        current = {}
+        refresh = self._refresh(conn, project, task, snapshot=current)
+        return self._save_baseline(conn, project, task, current=current, check_existing=not refresh['updated'])
+
+    def _save_baseline(self, conn, project: dict, task: dict, *, current=None, check_existing=False) -> dict:
+        if current is None:
+            current = self._current(conn, project, task)
         tid = task['task_id']
+        # A prior context lookup can refresh file_snapshots without advancing this task.
+        # Compare the actual baseline before eliding a no-op delete and reinsert.
+        if check_existing:
+            previous = {row['rel_path']: (row['sha256'], row['mtime_ns']) for row in conn.execute(
+                'SELECT rel_path, sha256, mtime_ns FROM task_file_baselines WHERE task_id=?', (tid,))}
+            if previous == {name: (row['sha256'], row['mtime_ns']) for name, row in current.items()}:
+                return current
         conn.execute('DELETE FROM task_file_baselines WHERE task_id = ?', (tid,))
         conn.executemany(
             'INSERT INTO task_file_baselines(task_id, rel_path, sha256, mtime_ns) VALUES (?, ?, ?, ?)',
             ((tid, relative, row['sha256'], row['mtime_ns']) for relative, row in current.items()),
         )
         return current
-
-    def _checkpoint(self, conn, project: dict, task: dict) -> dict:
-        self._refresh(conn, project)
-        return self._save_baseline(conn, project, task)
 
     def save_task_baseline(self, task_id: str, project_id: str) -> None:
         with self.w.db().connect(write=True) as conn:
@@ -285,7 +305,7 @@ class Files:
         elif bare_draft and task is not None and len(raw.parts) == 1 and raw.parts[0] not in (
             '资料', '工作', '成果', '记忆', '.history', '.workspace',
         ):
-            drafts = self.task_directories(project, task)['drafts_dir']
+            drafts = self._relative_directories(project, task)['drafts_dir']
             relative = Path(drafts, raw.as_posix())
         else:
             relative = Path(project['path'], raw.as_posix())
@@ -351,12 +371,23 @@ class Files:
             'SELECT * FROM publications WHERE pub_id = ?', (payload['pub_id'],),
         ).fetchone())
 
-    def _recover_publications_locked(self) -> list[dict]:
+    def _commit_publication(self, payload):
+        with handoff_transaction(self.w) as (conn, projection):
+            result = self._finish_publication(conn, payload)
+            projection.result = result
+            if 'handoff' in payload:
+                raise Error('CONFLICT', '旧交稿缺少任务版本，无法安全地自动确认。')
+            if plan := payload.get('handoff_plan'):
+                project = Projects(self.w)._get(conn, payload['project_id'])
+                commit_handoff(conn, projection, project, payload['task_id'], plan, replay=True)
+            return result
+
+    def _recover_publications_locked(self, reader) -> list[dict]:
         pending = []
         db = self.w.db()
-        with db.connect() as conn:
-            rows = conn.execute('SELECT * FROM publication_intents ORDER BY created_at').fetchall()
+        rows = reader.execute('SELECT * FROM publication_intents ORDER BY created_at').fetchall()
         for row in rows:
+            payload = None
             try:
                 payload = json.loads(row['payload_json'])
                 if any(payload[key] != row[key] for key in ('pub_id', 'project_id', 'task_id')):
@@ -366,8 +397,7 @@ class Files:
                 target = self._guard_path(Path(payload['target_path']))
                 actual = self._target_hash(target)
                 if actual == payload['file_hash']:
-                    with db.connect(write=True) as conn:
-                        self._finish_publication(conn, payload)
+                    self._commit_publication(payload)
                 elif actual == payload['old_hash']:
                     # The process stopped before replacing the live target.
                     with db.connect(write=True) as conn:
@@ -380,16 +410,22 @@ class Files:
                 # Preserve the intent for diagnosis. The per-row transaction has
                 # rolled back any partial ledger or checkpoint changes.
                 pending.append({'pub_id': row['pub_id'], 'state': 'recovery_failed',
+                                'target_path': payload.get('target_path') if isinstance(payload, dict) else None,
                                 'error': f'{type(exc).__name__}: {exc}'})
         return pending
+
+    def recover_locked(self) -> list[dict]:
+        with self.w.db().connect() as reader:
+            return self._recover_publications_locked(reader)
 
     def _recover_publications(self) -> list[dict]:
         """Finalize crash-interrupted publications without rewriting business bytes."""
         with self.w.lock('workspace'):
-            return self._recover_publications_locked()
+            return self.recover_locked()
 
     def publish(self, project_id: str, task_id: str, source: str, name: str | None = None,
-                note: str = '', sent_to: str = '') -> dict:
+                note: str = '', sent_to: str = '', *, handoff_note=None, decisions=None,
+                confirm_handoff=False, confirm_decisions=None) -> dict:
         require_text(note, 'Note')
         require_text(sent_to, 'Recipient')
         db = self.w.db()
@@ -397,65 +433,73 @@ class Files:
         target = file_hash = None
         old_hash = None
         created_archive, pub_id = None, 'PUB-' + uuid.uuid4().hex[:12]
-        with self.w.lock('workspace'):
-            pending = self._recover_publications_locked()
+        # Keep a single autocommit reader open through both independent WAL commits.
+        with self.w.lock('workspace'), db.connect() as reader:
+            pending = self._recover_publications_locked(reader)
             try:
                 # Commit a compact intent before replacing the live file. If the
                 # process dies, list/publish can finish the ledger from this row.
-                with db.connect() as conn:
-                    project = Projects(self.w)._get(conn, project_id)
-                    task = self._task(conn, project_id, task_id)
-                    dirs = self.task_directories(project, task)
-                    source_path = self._path(project, source, task)
-                    if not any(source_path.is_relative_to(self.w.root / dirs[key])
-                               for key in ('drafts_dir', 'process_dir')):
-                        raise Error('INVALID_SCOPE', 'Publication source must be in the task drafts or process folder')
-                    if not source_path.is_file():
-                        raise Error('NOT_FOUND', 'Publication source file does not exist')
-                    target_name = _filename(source_path.name if name is None or name == '' else name)
-                    target = self._guard_path(Path(dirs['deliverables_dir'], target_name))
-                    target_relative = target.relative_to(self.w.root).as_posix()
-                    if any(item.get('target_path') == target_relative for item in pending):
-                        raise Error('CONFLICT', 'Resolve the interrupted publication for this target first')
-                    file_hash = digest(source_path)
-                    archived_path, previous_pub_ids = None, []
-                    if target.exists():
-                        if not target.is_file():
-                            raise Error('CONFLICT', 'Publication target is not a regular file')
-                        old_hash = digest(target)
-                        if old_hash != file_hash:
-                            relative = Path(dirs['deliverables_dir'], '历史版本',
-                                            f'{target.stem}_{old_hash[:12]}{target.suffix}')
-                            archive = self._guard_path(relative)
-                            if archive.exists():
-                                if not archive.is_file() or digest(archive) != old_hash:
-                                    raise Error('CONFLICT', 'Publication archive already contains different bytes')
-                            else:
-                                atomic(archive, target, sync=True, expected_hash=old_hash)
-                                created_archive = archive
-                            archived_path = relative.as_posix()
-                            for row in conn.execute(
-                                'SELECT pub_id, target_path FROM publications '
-                                'WHERE project_id = ? AND file_hash = ? AND archived_path IS NULL '
-                                'ORDER BY published_at DESC, rowid DESC',
-                                (project_id, old_hash),
-                            ):
-                                candidate = self.w.root / row['target_path']
-                                if row['target_path'] == target_relative:
+                project = Projects(self.w)._get(reader, project_id)
+                task = self._task(reader, project_id, task_id)
+                dirs = self._relative_directories(project, task)
+                source_path = self._path(project, source, task)
+                if not any(source_path.is_relative_to(self.w.root / dirs[key])
+                           for key in ('drafts_dir', 'process_dir')):
+                    raise Error('INVALID_SCOPE', 'Publication source must be in the task drafts or process folder')
+                if not source_path.is_file():
+                    raise Error('NOT_FOUND', 'Publication source file does not exist')
+                target_name = _filename(source_path.name if name is None or name == '' else name)
+                target = self._guard_path(Path(dirs['deliverables_dir'], target_name))
+                target_relative = target.relative_to(self.w.root).as_posix()
+                if any(item.get('target_path') == target_relative for item in pending):
+                    raise Error('CONFLICT', 'Resolve the interrupted publication for this target first')
+                stamp = now()
+                plan = None
+                if (handoff_note is not None or decisions is not None or confirm_handoff is not False
+                        or confirm_decisions is not None):
+                    plan = prepare_handoff(self.w, reader, Projection(self.w), project, task, stamp,
+                                           handoff_note=handoff_note, decisions=decisions, publication=(pub_id, note),
+                                           confirm_handoff=confirm_handoff, confirm_decisions=confirm_decisions)
+                file_hash = digest(source_path)
+                archived_path, previous_pub_ids = None, []
+                if target.exists():
+                    if not target.is_file():
+                        raise Error('CONFLICT', 'Publication target is not a regular file')
+                    old_hash = digest(target)
+                    if old_hash != file_hash:
+                        relative = Path(dirs['deliverables_dir'], '历史版本',
+                                        f'{target.stem}_{old_hash[:12]}{target.suffix}')
+                        archive = self._guard_path(relative)
+                        if archive.exists():
+                            if not archive.is_file() or digest(archive) != old_hash:
+                                raise Error('CONFLICT', 'Publication archive already contains different bytes')
+                        else:
+                            atomic(archive, target, sync=True, expected_hash=old_hash)
+                            created_archive = archive
+                        archived_path = relative.as_posix()
+                        for row in reader.execute(
+                            'SELECT pub_id, target_path FROM publications '
+                            'WHERE project_id = ? AND file_hash = ? AND archived_path IS NULL '
+                            'ORDER BY published_at DESC, rowid DESC',
+                            (project_id, old_hash),
+                        ):
+                            candidate = self.w.root / row['target_path']
+                            if row['target_path'] == target_relative:
+                                previous_pub_ids.append(row['pub_id'])
+                                continue
+                            try:
+                                if os.path.samefile(candidate, target) and _same_directory_entry(candidate, target):
                                     previous_pub_ids.append(row['pub_id'])
-                                    continue
-                                try:
-                                    if os.path.samefile(candidate, target) and _same_directory_entry(candidate, target):
-                                        previous_pub_ids.append(row['pub_id'])
-                                except OSError:
-                                    pass
-                    stamp = now()
-                    payload = {'pub_id': pub_id, 'task_id': task_id, 'project_id': project_id,
-                               'source_path': source_path.relative_to(self.w.root).as_posix(),
-                               'target_path': target_relative,
-                               'file_hash': file_hash, 'old_hash': old_hash, 'archived_path': archived_path,
-                               'previous_pub_ids': previous_pub_ids, 'note': note, 'sent_to': sent_to,
-                               'published_at': stamp}
+                            except OSError:
+                                pass
+                payload = {'pub_id': pub_id, 'task_id': task_id, 'project_id': project_id,
+                           'source_path': source_path.relative_to(self.w.root).as_posix(),
+                           'target_path': target_relative,
+                           'file_hash': file_hash, 'old_hash': old_hash, 'archived_path': archived_path,
+                           'previous_pub_ids': previous_pub_ids, 'note': note, 'sent_to': sent_to,
+                           'published_at': stamp}
+                if plan:
+                    payload['handoff_plan'] = plan
                 with db.connect(write=True) as conn:
                     conn.execute(
                         'INSERT INTO publication_intents(pub_id, project_id, task_id, payload_json, created_at) '
@@ -467,9 +511,12 @@ class Files:
                         raise Error('CONFLICT', 'Publication target changed before replacement')
                     replacing = True
                     atomic(target, source_path, sync=True, expected_hash=file_hash)
-                with db.connect(write=True) as conn:
-                    result = self._finish_publication(conn, payload)
+                result = self._commit_publication(payload)
             except BaseException:
+                # A signal can land after COMMIT, including during Markdown projection.
+                # Only compensate if this publication never reached the ledger.
+                if reader.execute('SELECT 1 FROM publications WHERE pub_id=?', (pub_id,)).fetchone():
+                    raise
                 # Ordinary exceptions are compensated immediately. A hard process
                 # exit skips this block and is handled by _recover_publications().
                 # atomic() can fail after replacement during directory fsync.

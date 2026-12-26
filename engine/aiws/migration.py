@@ -21,6 +21,7 @@ from .files import Files, _filename, _input_path
 from .maintenance import _stamp, _tree, _write_archive
 from .platform_runtime import directory_label, is_path_alias, read_shared_bytes, read_utf8, replace_directory, replace_file, workspace_release_key
 from .projects import PROJECT_STATUSES
+from .handoff import mark_handoff
 from .tasks import VALID_STATUSES
 
 _MANIFEST_HASH = re.compile(r'[a-fA-F0-9]+\Z')
@@ -593,6 +594,8 @@ class Migration:
              json.dumps(metadata, ensure_ascii=False), _text(job, 'last_agent', 'agent'),
              _text(job, 'created_at', updated), updated, job.get('feishu_record_id')),
         )
+        if status == 'handed_off':
+            mark_handoff(conn, tid, _text(job, 'handed_off_at') or updated)
         return task
 
     @contextmanager

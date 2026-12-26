@@ -6,6 +6,7 @@
 
 - stdio 和 Streamable HTTP 默认在唯一的 `content[0].text` 中返回紧凑 JSON，沿用上述成功与错误结构，不再重复发送 `structuredContent` 或声明 `outputSchema`。兼容两种版本的客户端可先取 `structuredContent`，缺失时解析首个文本块的 JSON。
 - 默认 MCP 项目、任务对象省略内部 `name_key` 和空的 `feishu_record_id`、`feishu_synced_hash`、`feishu_synced_at`，保留已有同步值、告警和自定义 `metadata`。`directories` 仅保留 `abs` 下的绝对路径。
+- 默认 MCP 的任务列表、建单、更新、上下文会省略空文本、空扩展字段及空业务列表，调用者按空值处理。建单不重复返回项目相对路径、项目时间、任务目录名、与创建时间相同的更新时间、空文件清单及 `directories.abs` 的 `project_dir` 和 `memory_dir`，项目根目录见 `project.abs_path`，保留资料、任务、工作稿、过程材料、成果目录。
 - 依赖旧字段或结构化输出的客户端可在启动 MCP 服务时设置 `AIWS_MCP_LEGACY_OUTPUT=1` 恢复原有字段和双份输出，包括按更新时间列出最多 50 条项目记忆的旧版 `memory_index`。CLI 与 Service 默认使用 L0 简报，其余项目、任务和目录字段保持原样。
 
 ### MCP 启动参数
@@ -18,7 +19,7 @@
 
 ## 1. MCP 工具（默认 8 个核心工具 + `--with-fs` 2 个沙箱文件工具）
 
-### `workspace_context(project?, task_id?, session_id?, query='', limit=20)`
+### `workspace_context(project?, task_id?, session_id?, query='', limit=20, include_dormant=false)`
 聊天会话统一入口与任务续接入口，始终返回 `workspace` 根路径：
 - `task_id` 显式命中（或 `session_id` 已绑定任务，或明确 `project` + `query` 唯一命中活跃任务）：返回 `status="opened"`，包含 `project`、`task`、`changed_since_checkpoint`（自上次检查点后的文件增删改）、`directories`（含绝对路径 `directories.abs`）、`files`（磁盘实时扫描的 `drafts`/`process`/`deliverables`）、`publications`、`memory_index` 与 `templates`。
 - 明确 `project` 但未定位唯一任务：返回 `status="project_overview"`，列出活跃任务、记忆索引、模板和最近发布；**不会**在无 `query` 时盲目把新意图挂到唯一存量任务上。
@@ -32,9 +33,15 @@
 - 名称规范化使用 Unicode NFC，`name_key = NFC + casefold` 全局唯一索引（新建与改名共用校验），在所有平台一致拒绝 `/`、`\`、`.`、`..`、NUL 及 Windows 保留设备名（如 `CON`、`NUL.txt`）；`:`、`?` 等仅用于展示的名称字符保留在元数据中，目录名由 `directory_label` 在 Windows 下安全清洗。项目名与别名在同一规范键空间内去重，避免后续定位产生歧义。
 - `status`: `new` | `active` | `paused` | `completed` | `archived`。
 
-### `manage_task(action, project_id?, task_id?, title?, goal?, status?, working_on?, resume_note?, primary_draft?, completed?, append_completed?, next_steps?, open_issues?, decisions?, acceptance?, metadata?, agent?, session_id?, query='', limit=20, offset=0)`
+### `manage_task(action, project_id?, task_id?, title?, goal?, status?, working_on?, resume_note?, primary_draft?, completed?, append_completed?, next_steps?, open_issues?, decisions?, handoff_note?, confirm_handoff=false, confirm_decisions?, include_dormant=false, acceptance?, metadata?, agent?, session_id?, query='', limit=20, offset=0)`
 - `action`: `create` | `update` | `get` | `list`
-- `status` 支持 `new` | `in_progress` | `review` | `blocked` | `completed` | `cancelled`（`list` 另支持 `active` 与 `all`）。
+- `status` 支持 `new` | `in_progress` | `review` | `handed_off` | `blocked` | `completed` | `cancelled`（`list` 另支持 `active` 与 `all`）。
+- `handed_off` 表示已交稿待反馈。旧 v2 库首次交稿时添加可空 `handed_off_at` 列。默认活跃列表及项目概览按 UTC 查询，超过 14 天的交稿只计入 `dormant_handed_off_count`。显式查 `handed_off`、`all` 或直接用任务 ID 仍可找回，改为 `in_progress` 即可恢复。沉默不会关单。
+- 定位项目的 `workspace_context` 和任务 `create` 返回 `project_card` 与 `pending_confirm`。默认 MCP 省略空章节。若“当前有效决策”排在硬约束之后，保留分节标题。概览任务行中整组已在卡上展示的决策省略，直接打开任务保留决策列表。提醒列表只给最近三项含暂定条目的近期交稿 ID。Service、CLI 和兼容模式仍给三节 Markdown 和带标题的提醒对象。沉睡任务的暂定项默认隐藏，有遗漏时提供 `dormant_tentative_count`。显式 `include_dormant=true` 可查看卡内沉睡项及 `dormant_sources`，已归档的原文可在归档文件查阅。非空卡下默认项目简报去掉与卡片正文归一化后相同的摘要，保留最多五条置顶，置顶不足两条时补足至两条。全局和旧版索引策略不变。
+- `update` 和 `publish` 接受 `decisions=["一句话", {"text":"含税 13%","confidence":"confirmed","section":"硬约束与口径"}]`。任务更新沿用字符串列表替换语义，发布时向原列表去重追加。卡片按任务 ID 与 NFKC、大小写、空白归一化后的文本合并，默认 `tentative`、章节 `当前有效决策`，不自动降级或删除。可选 `handoff_note` 作为一条暂定结论。给便签或发布时给非空决策会进入交稿态，更新时显式状态优先。旧式无参数发布保持原状态。局部同意时传 `confirm_decisions=["原条目全文"]`，按同任务归一化正文匹配，未知或已废止的条目以及与整单确认混用会返回参数错误。局部确认保留原交稿时间。任务已完成后补充的决策仍按各自置信度记录，局部确认不会批准其余条目。整单同意后传 `confirm_handoff=true` 或更新为 `completed`，只升格该任务对应条目。局部确认回执 `confirmation.confirmed`、`confirmation.tentative` 分别列出本任务仍有效的已确认和待复核正文。
+- 明确改口径时，用 `decisions=[{"text":"未税报价，税额另列","replaces":"报价含税 13%"}]` 一次替换。`replaces` 本身表示明确认可新口径，继承原硬约束级别，不能与 `tentative` 混用。按本项目中旧正文归一化匹配当时的全部来源，含手写条目。未匹配、同时提交新旧正文或替换为自身时拒绝变更。原条目在归档标记“已废止”，显式回顾沉睡项也不会带回。概览和续接过滤对应任务的旧决策、替换时本项目各任务已有的同文发布备注及默认索引内全文匹配的项目摘要。替换后新发布的同文备注不受影响。任务更新含已执行的替换时整次跳过，返回 `handoff_skipped`，不会改写决策列表、确认新增条目、重新绑定会话或推进文件快照。发布时若把重复替换与其他条目或确认混用，覆盖前返回 `CONFLICT`。请单独提交新变更。任务及发布台账保留原始记录。不会推断近义表达、重写文件或清理自由文本。重新启用旧口径时请在新任务上反向替换。
+- 项目目录下 `记忆/PROJECT_CARD.md` 由首次投影创建，依次使用二级标题“硬约束与口径”“当前有效决策”“踩坑与卡点”。每条如 `- [tentative] [JOB-0001] 暂按一组报价`，手写可省去任务 ID。卡片上限共 20 条、3072 UTF-8 字节。优先保留有效硬约束和已确认项，其次保留较新暂定项，沉睡暂定优先移入同级 `PROJECT_CARD_ARCHIVE.md`。超出容量的原文保留在归档，`card_compacted.archived` 和 `protected_overflow` 分别给出归档总数和其中受保护条目数。卡片及归档不进入普通记忆索引。
+- 任务行的可空 `card_json` 列在旧库按需补齐，记录章节、置信度、正文和首次写入或复活时间。任务及发布台账先提交，卡片在工作区锁内原子替换，覆盖前快照到 `.history/`。卡片读写失败经 `project_card_warning` 提示，不撤销已提交的任务或成果。下次进入项目或建单会用已提交记录修复投影。旧卡接管前同时读取主卡和归档。同任务同正文的重复行保留已确认状态和硬约束分类。读取不全时暂存新增条目，保留旧文件，待恢复后补录。无法核对的确认或替换请求会被拒绝。带任务 ID 的托管条目以任务记录为准，手改正文、章节或置信度时会提示恢复，人工补充请省略 ID。手写行升回主卡后才清理归档副本。覆盖前比对文件内容，如有并发改动重新读取合并，最多尝试三次。合并或恢复托管行时返回 `card_notice`。持续冲突则保留人工文件，提示后续重试。外部编辑器不参与工作区锁，最终比对与文件替换之间仍有短暂竞态。
 - `update` 采用字段级增量合并，自动刷新文件快照基线，不强制 revision CAS 或阻塞 `completed` 的硬门禁。`metadata` 为自由 JSON 扩展对象（可用于上层客户端保留编排图等扩展数据）。`get`/`update` 同时传 `project_id` 时会校验任务归属，拒绝跨项目操作。
 
 ### `manage_memory(action, project_id?, name?, content?, kind?, summary?, source?, scope?, query='', limit=50, offset=0, pinned?, status?, supersedes?, expected_hash?, include_archived=false)`
@@ -45,9 +52,9 @@
 - `save` 和 `delete` 可传 `read` 返回的 `sha256` 作为 `expected_hash`。不一致时返回 `CONFLICT`，消息中 `current_hash` 给出当前 SHA-256 或 `missing`。覆盖前将原文件原子保存到同级 `.history/`，返回 `history_path`。元数据备份包含全局及项目记忆和模板，历史版本仅随完整备份保存。
 - `delete` 返回 `deleted=true` 和 `status='archived'`，默认列表及读取隐藏归档项。可用 `include_archived=true` 找回，再以原正文、最新哈希和 `status='active'` 保存恢复。工具标注 `destructiveHint=true`。
 
-### `publish_deliverable(action, project_id, task_id?, source?, name?, note='', sent_to='', pub_id?, limit=20, offset=0)`
+### `publish_deliverable(action, project_id, task_id?, source?, name?, note='', sent_to='', pub_id?, limit=20, offset=0, decisions?, handoff_note?, confirm_handoff=false, confirm_decisions?)`
 - `action`: `publish` | `record_sent` | `list`
-- `publish` 校验源文件在任务 `工作/` 下，原子发布到 `成果/<task_dir>/`，覆盖同名旧版前自动归档到 `历史版本/<stem>_<sha[:12]><ext>`，并写入 `publications` 台账。归档指针挂在它代表的旧版本上；轻量 `publication_intents` 用于进程中断后的账本自动补齐，不重写业务字节。
+- `publish` 校验源文件在任务 `工作/` 下，原子发布到 `成果/<task_dir>/`，覆盖同名旧版前自动归档到 `历史版本/<stem>_<sha[:12]><ext>`，并写入 `publications` 台账。归档指针挂在它代表的旧版本上；轻量 `publication_intents` 用于进程中断后的账本自动补齐，不重写业务字节。覆盖前校验交稿参数，保存当时的任务版本和逐条确认结果。打开、列出或更新任务前先恢复未完成发布。任务版本冲突、被替换口径的有效来源发生变化或旧交稿缺少快照时保留 `pending_recovery`，不将旧指令重新应用到新任务状态。启用飞书自动推送时，按实际提交的任务同步，包含恢复成功的交稿，同一次调用内每项任务最多推送一次，失败返回 `feishu_warning`。
 - `record_sent` 记录外部发送对象 `sent_to` 与时间戳；`list` 分页列出发布记录及 `live_exists` / `live_matches`，可区分文件存在与内容仍是该发布版本。列表复用相同 `(mtime_ns, size)` 的文件快照，发布和恢复时始终检查实际内容。无法恢复的意图保留在库中，列表通过 `pending_recovery` 返回发布 ID、状态和错误原因，其他记录可继续处理。
 
 ### `search_documents(query, project_id?, include_public=false, include_drafts=false, limit=20, offset=0)`
@@ -62,6 +69,7 @@
 
 ### `sync_feishu(action='status', base_token?, projects_table?, jobs_table?, auto_push=false, timeout=60.0)`
 - `action`: `status` | `configure` | `push` | `pull` | `both`
+- 仅当飞书字段元数据能确认存在“已交稿”选项时才推送交稿态。选项缺失或不可见时跳过该行并返回 `warnings`（自动推送为 `feishu_warning`），不改本地状态和同步基线，不影响其他任务。
 - 配置文件 `.workspace/feishu.json`（`schema_version: 2`），不保存密钥，调用 `lark-cli --as user`。
 - 仅同步人类可读字段，按内容哈希增量收发；双端同时改动时返回 `conflicts` 而不破坏任何一端；受统一 `timeout` 截止时间约束。
 - 推送和拉取通过 `base +field-list` 校验目标表。项目 `owner` 仅映射名为 `负责人` 的文本列，缺少该文本列时从双向同步和增量哈希中排除，保留本地值。必需字段缺失或类型不兼容时停止该表同步，通过 `errors` 或自动推送的 `feishu_warning` 返回表和字段信息。任务仅在取得父项目飞书记录 ID 后推送。
@@ -81,6 +89,8 @@
 ## 3. 错误码
 
 `INVALID_ARGUMENT`、`INVALID_NAME`、`INVALID_SCOPE`、`NOT_FOUND`、`CONFLICT`、`OUT_OF_ROOT`、`INVALID_DATA`、`SCHEMA_UNSUPPORTED`、`PARSE_UNSUPPORTED`、`PARSE_LIMITED`、`PARSE_ERROR`、`ENTRY_UNAVAILABLE`、`INTERNAL_ERROR`。
+
+项目决策卡异常以非阻断警告返回。`PROJECT_CARD_INVALID` 表示格式异常，`PROJECT_CARD_UNAVAILABLE` 表示投影读写失败。
 
 迁移与升级还可能返回以下错误码。
 

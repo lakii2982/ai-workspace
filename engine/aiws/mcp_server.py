@@ -30,7 +30,9 @@ INSTRUCTIONS = (
     'Use search_documents and read_document for rich formats (PDF, DOCX, XLSX, HTML) and '
     'cross-project source lookup. Save progress checkpoints with manage_task, record durable '
     'facts/decisions/templates with manage_memory, publish user-confirmed deliverables with '
-    'publish_deliverable, and optionally sync to Feishu Bitable with sync_feishu.'
+    'publish_deliverable, and optionally sync to Feishu Bitable with sync_feishu. Read project_card on '
+    'create/resume. When relevant, ask briefly about pending_confirm without blocking new work. '
+    'Silence never confirms tentative decisions.'
 )
 
 
@@ -67,6 +69,44 @@ def _compact_result(operation: str, result: dict) -> None:
                 row.pop(field, None)
     if 'directories' in result:
         result['directories'] = {'abs': result['directories']['abs']}
+    creating = operation == 'manage_task' and 'project' in result and 'task' in result
+    if operation in ('workspace_context', 'manage_task'):
+        for row in rows[1:]:
+            for key in ('aliases', 'goal', 'status_note', 'owner', 'working_on', 'resume_note',
+                        'primary_draft', 'completed', 'next_steps', 'open_issues', 'decisions',
+                        'acceptance', 'metadata'):
+                if key in row and not row[key]:
+                    del row[key]
+    if creating:
+        task = result['task']
+        if task.get('updated_at') == task.get('created_at'):
+            task.pop('updated_at', None)
+        task.pop('directory_name', None)
+        for key in ('project_dir', 'memory_dir'):
+            result['directories']['abs'].pop(key, None)
+        for key in ('created_at', 'updated_at', 'path'):
+            result['project'].pop(key, None)
+        if not any(result['files'].values()):
+            del result['files']
+    if 'project_card' in result:
+        # Remove only complete duplicates from overview rows. Direct task reads retain their list.
+        lines = set(result['project_card'].splitlines())
+        for task in result.get('tasks', ()):
+            if task.get('decisions') and all(
+                any(f"- [{state}] [{task['task_id']}] {text}" in lines for state in ('confirmed', 'tentative'))
+                for text in task['decisions']
+            ):
+                del task['decisions']
+        sections = []
+        for section in result['project_card'].strip().split('\n\n'):
+            title, _, body = section.partition('\n')
+            if body:
+                lines = body.removeprefix('- ').replace('\n- ', '\n')
+                sections.append(lines if not sections and title == '## 当前有效决策' else title[3:] + '\n' + lines)
+        result['project_card'] = '\n\n'.join(sections)
+        result['pending_confirm'] = [row['task_id'] for row in result['pending_confirm']]
+        if not result.get('dormant_handed_off_count'):
+            result.pop('dormant_handed_off_count', None)
 
 
 def _loopback(host: str) -> bool:
@@ -195,11 +235,13 @@ def build_server(
         session_id: str | None = None,
         query: str = '',
         limit: int = 20,
+        include_dormant: bool = False,
     ) -> dict[str, Any]:
         """Resolve project/task context, active tasks, changed files since checkpoint, memory index, and real folder paths."""
         return invoke(
             'workspace_context',
-            {'project': project, 'task_id': task_id, 'session_id': session_id, 'query': query, 'limit': limit},
+            {'project': project, 'task_id': task_id, 'session_id': session_id, 'query': query, 'limit': limit,
+             'include_dormant': include_dormant},
         )
 
     @tool(annotations=ToolAnnotations(destructiveHint=False))
@@ -241,7 +283,7 @@ def build_server(
         task_id: str | None = None,
         title: str | None = None,
         goal: str | None = None,
-        status: Literal['new', 'in_progress', 'review', 'blocked', 'completed', 'cancelled', 'active', 'all'] | None = None,
+        status: Literal['new', 'in_progress', 'review', 'blocked', 'handed_off', 'completed', 'cancelled', 'active', 'all'] | None = None,
         working_on: str | None = None,
         resume_note: str | None = None,
         primary_draft: str | None = None,
@@ -249,7 +291,11 @@ def build_server(
         append_completed: list[str] | None = None,
         next_steps: list[str] | None = None,
         open_issues: list[str] | None = None,
-        decisions: list[str] | None = None,
+        decisions: list[str | dict[str, str]] | None = None,
+        handoff_note: str | None = None,
+        confirm_handoff: bool = False,
+        confirm_decisions: list[str] | None = None,
+        include_dormant: bool = False,
         acceptance: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         agent: str | None = None,
@@ -258,7 +304,11 @@ def build_server(
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Create, update/checkpoint, inspect, or list tasks with disk-backed file snapshots."""
+        """Create, inspect, list or update tasks. On update, decisions are strings or {text, confidence?, section?, replaces?}.
+        Tentative by default. Only for approved changes, set replaces to the exact old text.
+        Use handed_off for feedback. confirm_decisions accepts exact texts for partial approval.
+        confirm_handoff closes and confirms all. On create, include_dormant explicitly recalls sleeping decisions.
+        """
         args: dict[str, Any] = {
             'action': action,
             'project_id': project_id,
@@ -273,6 +323,10 @@ def build_server(
             'next_steps': next_steps,
             'open_issues': open_issues,
             'decisions': decisions,
+            'handoff_note': handoff_note,
+            'confirm_handoff': confirm_handoff,
+            'confirm_decisions': confirm_decisions,
+            'include_dormant': include_dormant,
             'acceptance': acceptance,
             'metadata': metadata,
             'agent': agent,
@@ -337,10 +391,17 @@ def build_server(
         note: str = '',
         sent_to: str = '',
         pub_id: str | None = None,
+        decisions: list[str | dict[str, str]] | None = None,
+        handoff_note: str | None = None,
+        confirm_handoff: bool = False,
+        confirm_decisions: list[str] | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Publish a confirmed task deliverable (archiving prior versions), record client sends, or list publications."""
+        """Publish approved files, record sends or list. Supply decisions (strings or {text, confidence?, section?, replaces?})
+        or handoff_note to mark handed_off. Use replaces only for approved changes, with the exact old text.
+        Only explicit confirm_handoff closes and confirms all task decisions.
+        """
         return invoke(
             'publish_deliverable',
             {
@@ -352,6 +413,10 @@ def build_server(
                 'note': note,
                 'sent_to': sent_to,
                 'pub_id': pub_id,
+                'decisions': decisions,
+                'handoff_note': handoff_note,
+                'confirm_handoff': confirm_handoff,
+                'confirm_decisions': confirm_decisions,
                 'limit': limit,
                 'offset': offset,
             },

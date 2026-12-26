@@ -65,6 +65,7 @@ class FakeLark:
                      '更新时间': 'datetime', '执行者': 'text'},
         }
         self.calls = []
+        self.task_options = [{'name': '已交稿'}]
         self.next_record = 100
         self.timeout_error = None
 
@@ -80,6 +81,8 @@ class FakeLark:
         rest = argv[argv.index('--as') + 2:]
         if action == '+field-list':
             fields = [{'name': k, 'type': v} for k, v in self.schema[table].items()]
+            if table == 'jobs' and self.task_options is not None and '状态' in self.schema[table]:
+                next(f for f in fields if f['name'] == '状态')['options'] = self.task_options
             return SimpleNamespace(returncode=0, stdout=json.dumps(
                 {'ok': True, 'data': {'fields': fields, 'total': len(fields)}}), stderr='')
         if action == '+record-upsert':
@@ -557,6 +560,25 @@ def test_pull_applies_human_task_edits_without_drift(tmp_path):
     task = sync._get_task('JOB-0001')
     assert task['goal'] == '新目标'
     assert task['status'] == 'completed'
+
+
+def test_handed_off_sync_and_remote_confirmation(tmp_path):
+    service = Service(tmp_path)
+    service.call('init')
+    pid = service.call('manage_project', {'action': 'create', 'name': '交稿'})['project_id']
+    task = service.call('manage_task', {'action': 'create', 'project_id': pid, 'title': '成本'})['task']
+    tid = task['task_id']
+    service.call('manage_task', {'action': 'update', 'task_id': tid, 'handoff_note': '含税'})
+    fake = FakeLark()
+    sync = make_sync(service.w, fake)
+    sync.push()
+    row = fake.tables['jobs'][sync._get_task(tid)['feishu_record_id']]
+    assert row['状态'] == ['已交稿']
+    row['状态'] = ['已完成']
+    assert sync.pull()['updated_tasks'] == 1
+    opened = service.call('workspace_context', {'task_id': tid})
+    assert opened['task']['status'] == 'completed' and not opened['pending_confirm']
+    assert '[confirmed] [JOB-0001] 含税' in opened['project_card']
 
 
 def test_pull_task_conflict_both_changed(tmp_path):
@@ -1324,3 +1346,47 @@ def test_people_owner_survives_unrequested_user_payload_after_write(tmp_path):
     writes = [json.loads(c[c.index('--json') + 1]) for c in fake.calls if '+record-upsert' in c]
     assert len(writes) == 1 and '负责人' not in writes[0]
     assert remote['负责人'] == people
+
+
+@pytest.mark.parametrize('options', [None, [], [{'name': '待验收'}]])
+def test_missing_handoff_option_warns_without_demotion_or_blocking_other_rows(tmp_path, options):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w)
+    insert_task(w, status='handed_off')
+    insert_task(w, tid='JOB-0002')
+    fake = FakeLark()
+    fake.task_options = options
+    sync = make_sync(w, fake)
+    report = sync.push()
+    assert not report['errors'] and report['pushed_tasks'] == 1
+    assert '已交稿' in report['warnings'][0] and 'JOB-0001' in report['warnings'][0]
+    assert '已交稿' in sync.best_effort_push_entity('task', 'JOB-0001')
+    assert sync._get_task('JOB-0001')['status'] == 'handed_off'
+    assert sync._get_task('JOB-0001')['feishu_synced_hash'] is None
+    fake.task_options = ['已交稿']
+    assert sync.push()['pushed_tasks'] == 1
+
+
+@pytest.mark.parametrize('missing_column', [True, False])
+def test_pull_same_handed_off_status_keeps_legacy_timestamp(tmp_path, missing_column):
+    w = Workspace(tmp_path)
+    w.init()
+    insert_project(w)
+    stamp = '2020-01-01T00:00:00+00:00'
+    insert_task(w, status='handed_off', updated_at=stamp)
+    if missing_column:
+        with w.db().connect(write=True) as conn:
+            conn.execute('ALTER TABLE tasks DROP COLUMN handed_off_at')
+    fake = FakeLark()
+    sync = make_sync(w, fake)
+    sync.push()
+    tid = 'JOB-0001'
+    row = fake.tables['jobs'][sync._get_task(tid)['feishu_record_id']]
+    row['标题'] = '新标题'
+    row['更新时间'] = '2026-01-01T00:00:00+00:00'
+    assert sync.pull()['updated_tasks'] == 1
+    task = sync._get_task(tid)
+    assert task['title'] == '新标题' and task['updated_at'].startswith('2026')
+    assert task['handed_off_at'] == stamp
+    assert Service(tmp_path).call('manage_task', {'action': 'list'})['dormant_handed_off_count'] == 1

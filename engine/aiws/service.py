@@ -50,6 +50,23 @@ class Service:
         self.w = Workspace(root)
 
     def call(self, operation: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        if operation not in ('workspace_context', 'manage_task', 'publish_deliverable'):
+            return self._dispatch(operation, args)
+        from .handoff import committed_tasks
+
+        result = {}
+        with committed_tasks() as changed:
+            try:
+                result = self._dispatch(operation, args)
+            finally:
+                # A recovery can commit even when the following action fails. Push outside the lock.
+                for tid in sorted(changed):
+                    warning = _maybe_push_feishu(self.w, 'task', tid)
+                    if warning:
+                        result['feishu_warning'] = warning
+        return result
+
+    def _dispatch(self, operation, args):
         if args is None:
             params: dict[str, Any] = {}
         elif isinstance(args, dict):
@@ -57,7 +74,7 @@ class Service:
         else:
             raise Error('INVALID_ARGUMENT', 'Operation arguments must be an object')
 
-        w = Workspace(self.w.root)
+        w = self.w
 
         if operation == 'init':
             return w.init()
@@ -88,6 +105,7 @@ class Service:
 
             return Tasks(w).workspace_context(
                 legacy_output=self.legacy_output,
+                include_dormant=_opt_bool(params, 'include_dormant', False),
                 project=params.get('project'),
                 task_id=params.get('task_id'),
                 session_id=params.get('session_id'),
@@ -232,6 +250,7 @@ class Service:
         if action == 'create':
             _require(params, 'project_id', 'title')
             result = tasks.create(
+                include_dormant=_opt_bool(params, 'include_dormant', False),
                 project_id=params['project_id'],
                 title=params['title'],
                 goal=_opt_str(params, 'goal', ''),
@@ -248,7 +267,7 @@ class Service:
             return result
         if action == 'update':
             _require(params, 'task_id')
-            result = tasks.update(
+            return tasks.update(
                 task_id=params['task_id'],
                 project_id=params.get('project_id'),
                 title=params.get('title'),
@@ -262,15 +281,14 @@ class Service:
                 next_steps=params.get('next_steps'),
                 open_issues=params.get('open_issues'),
                 decisions=params.get('decisions'),
+                handoff_note=params.get('handoff_note'),
+                confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
+                confirm_decisions=params.get('confirm_decisions'),
                 acceptance=params.get('acceptance'),
                 metadata=params.get('metadata'),
                 agent=params.get('agent'),
                 session_id=params.get('session_id'),
             )
-            warning = _maybe_push_feishu(w, 'task', result['task']['task_id'])
-            if warning:
-                result['feishu_warning'] = warning
-            return result
         raise Error('INVALID_ARGUMENT', 'manage_task action must be create, update, get, or list')
 
     @staticmethod
@@ -334,6 +352,10 @@ class Service:
                 name=params.get('name'),
                 note=_opt_str(params, 'note', ''),
                 sent_to=_opt_str(params, 'sent_to', ''),
+                decisions=params.get('decisions'),
+                handoff_note=params.get('handoff_note'),
+                confirm_handoff=_opt_bool(params, 'confirm_handoff', False),
+                confirm_decisions=params.get('confirm_decisions'),
             )
         if action == 'record_sent':
             _require(params, 'project_id')

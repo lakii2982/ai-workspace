@@ -4,12 +4,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
 from .core import Error, atomic, now, sha256_bytes
-from .platform_runtime import invalid_windows_component, is_path_alias, open_shared_read, read_shared_bytes
+from .platform_runtime import is_path_alias, open_shared_read, read_shared_bytes
 
 if TYPE_CHECKING:
     from .core import Workspace
@@ -39,6 +40,10 @@ def _check_int(value, field: str, low: int, high: int | None = None) -> int:
 
 def _collapse(text: str) -> str:
     return re.sub(r'\s+', ' ', text).strip()
+
+
+def normalized_decision(text: str) -> str:
+    return _collapse(unicodedata.normalize('NFKC', text).casefold())
 
 
 def _infer_summary(body: str) -> str:
@@ -228,25 +233,14 @@ class Memories:
         return name
 
     def _guard_path(self, relative: str) -> Path:
-        rel = Path(relative)
-        if rel.anchor or '..' in rel.parts:
-            raise Error('OUT_OF_ROOT', 'Use a relative path without parent traversal')
-        ancestor = self.w.root
-        for part in rel.parts:
-            if invalid_windows_component(part):
-                raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
-            ancestor /= part
-            if is_path_alias(ancestor):
-                raise Error('OUT_OF_ROOT', 'Memory paths cannot contain symbolic links or junctions')
-        path = self.w.path(rel)
-        if path != ancestor:
-            raise Error('OUT_OF_ROOT', 'Memory path resolves outside its assigned location')
-        return path
+        return self.w.managed_path(relative)
 
     @staticmethod
     def _is_note_file(path: Path) -> bool:
         name = path.name
         if name.startswith('.') or name.startswith('~$') or not name.lower().endswith('.md'):
+            return False
+        if name.lower() in ('project_card.md', 'project_card_archive.md') and path.parent.name == MEMORY_DIR and '项目' in path.parts:
             return False
         return name.lower() not in RESERVED_FILES
 
@@ -316,7 +310,7 @@ class Memories:
                         continue
                 yield note
 
-    def context(self, project_id=None) -> dict:
+    def context(self, project_id=None, *, card_texts=None) -> dict:
         counts, selected, hints = {}, [], {}
         for scope, limit in (('workspace', 3), ('project', 5)):
             if scope == 'project' and project_id is None:
@@ -327,8 +321,12 @@ class Memories:
                 if note['status'] == 'archived' or note['kind'] == 'template':
                     continue
                 counts[scope][note['kind']] += 1
+                if scope == 'project' and card_texts and normalized_decision(note['summary']) in card_texts:
+                    continue
                 active.append(note)
             active.sort(key=lambda n: (n['pinned'], PRIORITY[n['kind']], n['updated']), reverse=True)
+            if scope == 'project' and card_texts:
+                limit = min(limit, max(2, sum(note['pinned'] for note in active)))
             selected.extend(active[:limit])
         return {**_brief(selected, counts), **hints}
 
@@ -468,16 +466,27 @@ class Memories:
         values['summary'] = values['summary'] or _infer_summary(body)
         header = ''.join(f'{key}: {json.dumps(value, ensure_ascii=False)}\n' for key, value in values.items())
         data = ('---\n' + header + extra + '---\n\n' + body.strip('\r\n') + '\n').encode('utf-8')
-        history = None
-        if old is not None:
-            archive = path.parent / '.history' / f'{path.stem[:40]}-{uuid.uuid4().hex}.md'
-            history = archive.relative_to(self.w.root).as_posix()
-            atomic(self._guard_path(history), old)
-        atomic(self._guard_path(rel), data)
+        history = self._replace_with_history(path, old, data)
         result = self._load(self._guard_path(rel), rel)
         if history:
             result['history_path'] = history
         return result
+
+    def _replace_with_history(self, path, old, data, check_current=False):
+        history = None
+        if old is not None:
+            archive = path.parent / '.history' / f'{path.stem[:40]}-{uuid.uuid4().hex}.md'
+            history = archive.relative_to(self.w.root).as_posix()
+            if check_current:
+                self.w.write_managed_bytes(self._guard_path(history), old, expected_target=None)
+            else:
+                atomic(self._guard_path(history), old)
+        path = self._guard_path(path.relative_to(self.w.root).as_posix())
+        if check_current:
+            self.w.write_managed_bytes(path, data, expected_target=old)
+        else:
+            atomic(path, data)
+        return history
 
     def delete(self, name, *, project_id=None, scope='project', kind=None, expected_hash=None) -> dict:
         with self.w.lock('workspace'):

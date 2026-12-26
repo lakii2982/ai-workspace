@@ -194,7 +194,7 @@ def read_utf8(path):
 def is_path_alias(path):
     """Detect symlinks and Windows name surrogates, including junctions."""
     try:
-        info = path.lstat()
+        info = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
     return is_alias_stat(info)
