@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from .platform_runtime import (
+    comparison_path,
     file_lock,
     invalid_windows_component,
     is_path_alias,
@@ -147,7 +148,7 @@ def load_json(path: str | Path, *, require_schema: int | None = None) -> dict:
     """Load a JSON object file using shared reads and uniform error codes."""
     target = Path(path)
     try:
-        value = json.loads(read_utf8(target))
+        value = json.loads(read_utf8(target).removeprefix('\ufeff'))
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise Error('NOT_FOUND', f'Missing data file: {target.name}') from exc
     except (OSError, ValueError) as exc:
@@ -176,9 +177,15 @@ class Workspace:
             if invalid_windows_component(part):
                 raise Error('OUT_OF_ROOT', 'Invalid component in managed path')
         resolved = resolve_path(self.root / rel)
-        if not allow_external_read and not resolved.is_relative_to(self.root):
-            raise Error('OUT_OF_ROOT', 'Path escapes workspace')
-        return resolved
+        if resolved.is_relative_to(self.root):
+            return resolved
+        # Keep the root spelling so downstream relative_to and managed-path checks agree.
+        try:
+            return self.root / comparison_path(resolved).relative_to(comparison_path(self.root))
+        except ValueError:
+            if allow_external_read:
+                return resolved
+            raise Error('OUT_OF_ROOT', 'Path escapes workspace') from None
 
     def managed_path(self, relative: str | Path) -> Path:
         """Reject aliases, including ones inside the workspace, for mutable managed trees."""

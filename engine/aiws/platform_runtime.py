@@ -52,9 +52,10 @@ if os.name == 'nt':
     MOVEFILE_REPLACE_EXISTING = 0x0001
     MOVEFILE_WRITE_THROUGH = 0x0008
     IO_REPARSE_TAG_NAME_SURROGATE = 0x20000000
-    WINDOWS_REPLACE_RETRY = {5, 32, 33}  # access denied, sharing violation, lock violation
 else:
     import fcntl
+
+WINDOWS_REPLACE_RETRY = {5, 32, 33}  # access denied, sharing violation, lock violation
 
 
 @contextmanager
@@ -106,11 +107,15 @@ def replace_directory(source, target):
     if os.name != 'nt':
         os.replace(source, target)
         return
-    if not move_file(os.fspath(source), os.fspath(target), 0):
+    for attempt in range(5):
+        if move_file(os.fspath(source), os.fspath(target), 0):
+            return
         error = ctypes.get_last_error()
         if error in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
             raise FileExistsError(error)
-        raise ctypes.WinError(error)
+        if error not in WINDOWS_REPLACE_RETRY or attempt == 4:
+            raise ctypes.WinError(error)
+        time.sleep(0.02 * (2 ** attempt))
 
 
 def move_file_no_replace(source, target):
@@ -225,13 +230,20 @@ def invalid_windows_component(component):
 def resolve_path(path):
     """Resolve a path and remove incidental Windows extended-length prefixes."""
     resolved = path.resolve()
-    prefix = '\\\\?\\'
-    if (not isinstance(resolved, PureWindowsPath) or path.drive.startswith(prefix)
-            or not resolved.drive.startswith(prefix) or not resolved.root):
+    if not isinstance(resolved, PureWindowsPath) or path.drive.startswith('\\\\?\\'):
         return resolved
+    ordinary = comparison_path(resolved)
+    # Keep the extended spelling for I/O past the Win32 mkdir limit.
+    if ordinary is not resolved and len(str(ordinary).encode('utf-16-le', errors='surrogatepass')) > 248 * 2:
+        return resolved
+    return ordinary
 
-    # CPython can leave the prefix on a missing path when a concurrent mkdir
-    # changes the Win32 error from PATH_NOT_FOUND to FILE_NOT_FOUND.
+
+def comparison_path(resolved):
+    """Compare ordinary and extended drive/UNC paths without reinterpreting special names."""
+    prefix = '\\\\?\\'
+    if not isinstance(resolved, PureWindowsPath) or not resolved.drive.startswith(prefix) or not resolved.root:
+        return resolved
     drive = resolved.drive[len(prefix):]
     components = resolved.parts[1:]
     if drive[:4].upper() == 'UNC\\':
@@ -244,12 +256,9 @@ def resolve_path(path):
     elif len(drive) != 2 or drive[0] not in ascii_letters or drive[1] != ':':
         return resolved
 
-    # Ordinary Win32 paths can reinterpret names. Directory creation can also
-    # require the prefix past MAX_PATH minus 12 UTF-16 code units.
-    ordinary = drive + str(resolved)[len(resolved.drive):]
-    if (len(ordinary.encode('utf-16-le', errors='surrogatepass')) // 2 > 248
-            or any(part in ('.', '..') or _invalid_windows_component(part) for part in components)):
+    if any(part in ('.', '..') or _invalid_windows_component(part) for part in components):
         return resolved
+    ordinary = drive + str(resolved)[len(resolved.drive):]
     return type(resolved)(ordinary)
 
 

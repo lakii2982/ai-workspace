@@ -22,6 +22,7 @@ function Select-DesktopSetup {
     $choices.CheckOnClick = $true
     $names = [ordered]@{
         'Codex' = 'codex'
+        'Claude Code' = 'claude'
         'Claude Desktop' = 'claude-desktop'
         'WorkBuddy' = 'workbuddy'
         'Doubao Work' = 'doubao'

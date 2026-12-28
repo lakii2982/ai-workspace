@@ -465,6 +465,13 @@ def restore_pointer(marker, prior):
         atomic(marker, prior.encode())
 
 
+def _runtime_path(path):
+    if not WINDOWS:
+        return path
+    from aiws.platform_runtime import comparison_path
+    return os.path.normcase(comparison_path(path.resolve()))
+
+
 def main():
     forwarded_root = os.environ.pop('AIWS_BOOTSTRAP_ROOT', None)
     root = Path(forwarded_root) if forwarded_root else resolve_path(Path(__file__).resolve().parents[1])
@@ -500,7 +507,7 @@ def main():
                 release = current(root, state)
                 # A forwarded bootstrap may be running another release's interpreter.
                 local = (release == root and not forwarded_root
-                         and Path(sys.prefix) == root / 'engine' / '.venv')
+                         and _runtime_path(Path(sys.prefix)) == _runtime_path(root / 'engine' / '.venv'))
                 if local and not mcp:
                     from aiws.cli import main as cli_main
                     return cli_main(args)

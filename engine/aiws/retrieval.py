@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 from .core import Error, now, sha256_bytes
 from .files import walk_visible_files
-from .platform_runtime import is_path_alias, read_shared_bytes, resolve_path
+from .platform_runtime import comparison_path, is_path_alias, read_shared_bytes, resolve_path
 
 if TYPE_CHECKING:
     from .core import Workspace
@@ -834,7 +834,7 @@ class Retrieval:
                 raise Error('OUT_OF_ROOT', 'Project directory resolves outside its assigned path')
         if raw.is_absolute():
             try:
-                rel = resolve_path(raw).relative_to(self.w.root)
+                rel = comparison_path(resolve_path(raw)).relative_to(comparison_path(self.w.root))
             except ValueError as exc:
                 raise Error('OUT_OF_ROOT', 'Absolute path is outside the workspace') from exc
         else:

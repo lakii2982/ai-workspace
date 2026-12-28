@@ -765,3 +765,54 @@ def test_upgrade_sha_overrides_channel_without_network(channel_api, monkeypatch)
         monkeypatch.setenv('AIWS_UPGRADE_SHA', invalid)
         with pytest.raises(ValueError, match='AIWS_UPGRADE_SHA'):
             upgrader.resolve_channel()
+
+
+def test_windows_setup_lists_claude_code_separately_from_desktop():
+    script = (ROOT / 'engine/setup-desktop.ps1').read_text(encoding='utf-8-sig')
+    assert "'Claude Code' = 'claude'" in script
+    assert "'Claude Desktop' = 'claude-desktop'" in script
+
+
+def test_windows_runtime_matches_resolved_short_and_extended_paths(monkeypatch):
+    import ntpath
+    from pathlib import PureWindowsPath
+
+    class WindowsPath(PureWindowsPath):
+        def resolve(self):
+            return WindowsPath(str(self).replace('AIWORK~1', 'AI WorkSpace'))
+
+    monkeypatch.setattr(upgrader, 'WINDOWS', True)
+    monkeypatch.setattr(upgrader.os.path, 'normcase', ntpath.normcase)
+    expected = WindowsPath(r'C:\AI WorkSpace\engine\.venv')
+    prefix = WindowsPath(r'\\?\c:\AIWORK~1\Engine\.venv')
+    assert upgrader._runtime_path(prefix) == upgrader._runtime_path(expected)
+    assert upgrader._runtime_path(prefix) != upgrader._runtime_path(expected.parent / 'other')
+
+
+def test_bom_reinstall_preserves_existing_config_and_rules(tmp_path):
+    from aiws.core import Workspace
+
+    ws = tmp_path / 'Workspace'
+    workspace = Workspace(ws)
+    workspace.init()
+    marker = workspace.state / 'config.json'
+    marker.write_text('{"schema_version":2,"name":"我的工作区"}', encoding='utf-8-sig')
+    workspace.init()
+    rules = ws / 'AGENTS.md'
+    rules.write_text('规则\n', encoding='utf-8-sig')
+    assert not install_workspace.sync_rules(rules, '规则\n', workspace.state)
+    assert install_workspace.managed_rules_digest(workspace.state) == install_workspace.rules_digest('规则\n'.encode())
+    assert json.loads(marker.read_bytes())['name'] == '我的工作区'
+
+    config = ws / '.codex/config.toml'
+    config.parent.mkdir()
+    config.write_text('model = "custom"\n', encoding='utf-8-sig')
+    catalog = ws / '.agents/plugins/marketplace.json'
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text('{"name":"custom","plugins":[]}', encoding='utf-8-sig')
+    launcher = tmp_path / 'core/aiws'
+    install_workspace.client_config(ws, launcher, 'codex')
+    desktop_install.configure('codex', ws, launcher, source=ROOT)
+    result = tomllib.loads(config.read_text(encoding='utf-8-sig'))
+    assert result['model'] == 'custom' and 'aiws' in result['mcp_servers']
+    assert json.loads(catalog.read_bytes())['name'] == 'custom'
