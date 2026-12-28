@@ -47,27 +47,38 @@ CONFIG_PATH = '.workspace/feishu.json'
 SCHEMA_VERSION = 2
 
 
-def lark_executable():
-    """Return the best lark-cli invocation for this platform.
-
-    On Windows prefer the native ``lark-cli.exe``, then the npm-installed
-    ``@larksuite/cli/bin/lark-cli.exe`` shim (so cmd.exe never reinterprets the
-    JSON arguments), and finally the bare ``lark-cli.exe`` name.  On POSIX just
-    ``lark-cli``.
-    """
+def _lark_command():
+    """Follow PATH without letting cmd.exe reinterpret the JSON arguments."""
     if os.name != 'nt':
-        return 'lark-cli'
-    native = shutil.which('lark-cli.exe')
-    if native and Path(native).suffix.lower() == '.exe':
-        return native
-    shim = shutil.which('lark-cli.cmd')
-    if shim:
-        prefix = Path(shim).parent
+        return ['lark-cli']
+    found = shutil.which('lark-cli') or shutil.which('lark-cli.cmd')
+    if found and found.lower().endswith('.exe'):
+        return [found]
+    if found and found.lower().endswith('.cmd'):
+        shim = Path(found)
+        prefix = shim.parent
         packages = prefix.parent if prefix.name == '.bin' else prefix / 'node_modules'
         binary = packages / '@larksuite' / 'cli' / 'bin' / 'lark-cli.exe'
         if binary.is_file():
-            return str(binary)
-    return 'lark-cli.exe'
+            return [str(binary)]
+        # npm cmd-shim quotes the actual entry point relative to the shim.
+        # Follow that entry if the package layout differs from the native build.
+        with contextlib.suppress(OSError):
+            script = shim.read_text(encoding='utf-8-sig', errors='replace')
+            match = re.search(r'"(?:%dp0%|%~dp0)[\\/]*([^"]+\.(?:[cm]?js|exe))"\s+%\*', script, re.I)
+            if match:
+                entry = prefix / match[1].replace('\\', '/')
+                if entry.is_file():
+                    if entry.suffix.lower() == '.exe':
+                        return [str(entry)]
+                    node = shutil.which('node.exe')
+                    if node:
+                        return [node, str(entry)]
+    return [shutil.which('lark-cli.exe') or 'lark-cli.exe']
+
+
+def lark_executable():
+    return _lark_command()[0]
 
 
 def _default_runner(argv, cwd, timeout):
@@ -396,7 +407,7 @@ class FeishuSync:
             raise _TimedOut()
 
     def _argv(self, action, table, args):
-        return [lark_executable(), 'base', action, '--base-token', self.config['base_token'],
+        return [*_lark_command(), 'base', action, '--base-token', self.config['base_token'],
                 '--table-id', table, '--as', 'user'] + args
 
     def _command(self, action, table, args, deadline):

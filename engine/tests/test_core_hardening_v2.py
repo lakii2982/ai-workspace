@@ -458,3 +458,69 @@ def test_publish_rejects_source_changed_during_streaming_copy(tmp_path, monkeypa
     with workspace.db().connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM publication_intents').fetchone()[0] == 0
         assert conn.execute('SELECT COUNT(*) FROM publications').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('root, extended', [
+    (r'C:\OneDrive\工作区', r'\\?\C:\OneDrive\工作区'),
+    (r'\\server\share\工作区', r'\\?\UNC\server\share\工作区'),
+])
+def test_windows_long_paths_keep_workspace_spelling(monkeypatch, root, extended):
+    import ntpath
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+    from aiws import core, retrieval
+
+    resolved = {}
+
+    class WindowsPath(PureWindowsPath):
+        def resolve(self):
+            return resolved.get(self, self)
+
+        def expanduser(self):
+            return self
+
+        def is_file(self):
+            return True
+
+    monkeypatch.setattr(core, 'Path', WindowsPath)
+    monkeypatch.setattr(core, 'os', SimpleNamespace(name='nt', path=ntpath, fspath=os.fspath))
+    monkeypatch.setattr(core, 'is_path_alias', lambda path: False)
+    monkeypatch.setattr(retrieval, 'Path', WindowsPath)
+    relative = '项目/' + '客户报价资料/' * 45 + '清单.md'
+    for base, other in [(root, extended), (extended, root)]:
+        workspace = Workspace(base)
+        target = workspace.root / relative
+        resolved[target] = WindowsPath(other) / relative
+        assert workspace.managed_path(relative) == target
+        assert retrieval.Retrieval(workspace)._resolve(str(resolved[target]), None) == (relative, target)
+        resolved[target] = WindowsPath(other + '-outside') / relative
+        with pytest.raises(Error) as caught:
+            workspace.path(relative)
+        assert caught.value.code == 'OUT_OF_ROOT'
+        resolved.clear()
+
+
+def test_windows_directory_move_retries_only_transient_errors(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    move = Mock(side_effect=[0, 0, 1])
+    delays = []
+    win = SimpleNamespace(get_last_error=lambda: 32, WinError=PermissionError)
+    monkeypatch.setattr(platform_runtime, 'os', SimpleNamespace(name='nt', fspath=os.fspath))
+    monkeypatch.setattr(platform_runtime, 'move_file', move, raising=False)
+    monkeypatch.setattr(platform_runtime, 'ctypes', win, raising=False)
+    monkeypatch.setattr(platform_runtime.time, 'sleep', delays.append)
+    platform_runtime.replace_directory('src', 'dst')
+    assert move.call_count == 3 and len(delays) == 2
+    move.reset_mock()
+    move.side_effect = None
+    move.return_value = 0
+    delays.clear()
+    with pytest.raises(PermissionError):
+        platform_runtime.replace_directory('src', 'dst')
+    assert move.call_count == 5 and sum(delays) <= 1
+    win.get_last_error = lambda: 183
+    with pytest.raises(FileExistsError):
+        platform_runtime.replace_directory('src', 'dst')
+    assert move.call_count == 6

@@ -8,6 +8,7 @@
 2. 选定安装根目录（默认 `$HOME/AI WorkSpace`），在该目录执行 `git clone --branch stable https://github.com/lakii2982/ai-workspace.git aiws_core` 克隆稳定版。
 3. 在安装根目录执行安装命令（安装器自动配置 Python 3.12 依赖、`init`、`doctor` 与 MCP 探针）：
    - Windows PowerShell：`.\aiws_core\install.cmd -Agent codex`
+   - Windows 图形安装器可双击 `aiws_core\engine\setup-desktop.cmd`，按需勾选 Claude Code 或 Claude Desktop。
    - macOS / Linux：`./aiws_core/install.sh --agent codex`
    - 客户端可选 `codex`、`claude`（Claude Code）、`claude-desktop`、`workbuddy`、`doubao`、`dsh`、`cli`（多选用逗号分隔）。
    - 指定既有或自定义数据目录：`./aiws_core/install.sh "<数据目录>" --agent codex`（若该目录为 v1 工作区，安装器会自动完成一次性强制升级迁移）。

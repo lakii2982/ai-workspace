@@ -1390,3 +1390,30 @@ def test_pull_same_handed_off_status_keeps_legacy_timestamp(tmp_path, missing_co
     assert task['title'] == '新标题' and task['updated_at'].startswith('2026')
     assert task['handed_off_at'] == stamp
     assert Service(tmp_path).call('manage_task', {'action': 'list'})['dormant_handed_off_count'] == 1
+
+
+def test_windows_lark_uses_path_and_npm_native_binary(tmp_path, monkeypatch):
+    from aiws import feishu_sync
+
+    monkeypatch.setattr(feishu_sync, 'os', SimpleNamespace(name='nt'))
+    paths = {'lark-cli': str(tmp_path / 'custom/LARK-CLI.EXE')}
+    monkeypatch.setattr(feishu_sync.shutil, 'which', paths.get)
+    assert lark_executable() == paths['lark-cli']
+    for prefix in ('npm', 'node_modules/.bin'):
+        shim = tmp_path / prefix / 'lark-cli.cmd'
+        paths['lark-cli'] = str(shim)
+        packages = tmp_path / ('npm/node_modules' if prefix == 'npm' else 'node_modules')
+        binary = packages / '@larksuite/cli/bin/lark-cli.exe'
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        assert lark_executable() == str(binary)
+    shim = tmp_path / 'another/lark-cli.cmd'
+    entry = shim.parent / 'node_modules/@larksuite/cli/dist/main.js'
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    shim.write_text(r'"%_prog%" "%dp0%\node_modules\@larksuite\cli\dist\main.js" %*', encoding='utf-8')
+    paths.update({'lark-cli': str(shim), 'node.exe': str(tmp_path / 'node.exe')})
+    assert feishu_sync._lark_command() == [paths['node.exe'], str(entry)]
+    shim.unlink()
+    paths['lark-cli.exe'] = str(tmp_path / 'bin/lark-cli.exe')
+    assert lark_executable() == paths['lark-cli.exe']

@@ -24,7 +24,7 @@ RULES_FINGERPRINT = "managed_rules_sha256"
 
 def check_file(path: Path, content: str) -> None:
     if is_path_alias(path) or (path.exists() and (
-        not path.is_file() or path.read_text(encoding="utf-8") != content
+        not path.is_file() or path.read_text(encoding="utf-8-sig") != content
     )):
         raise ValueError(f"Existing file differs: {path}. Choose a new workspace or resolve the conflict.")
 
@@ -38,12 +38,12 @@ def write_file(path: Path, content: str) -> None:
 
 
 def rules_digest(data: bytes) -> str:
-    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+    return hashlib.sha256(data.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")).hexdigest()
 
 
 def managed_rules_digest(state: Path):
     try:
-        record = json.loads((state / "config.json").read_text(encoding="utf-8"))
+        record = json.loads((state / "config.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     value = record.get(RULES_FINGERPRINT) if isinstance(record, dict) else None
@@ -53,7 +53,7 @@ def managed_rules_digest(state: Path):
 def remember_rules_digest(state: Path, content: str) -> None:
     marker = state / "config.json"
     try:
-        record = json.loads(marker.read_text(encoding="utf-8"))
+        record = json.loads(marker.read_text(encoding="utf-8-sig"))
         if not isinstance(record, dict):
             record = {"schema_version": 1}
     except (OSError, ValueError):
@@ -104,7 +104,7 @@ def uses_working_legacy_launcher(existing, workspace: Path, **fields) -> bool:
         "fi\n"
         f"exec {shlex.quote(str(runtime / 'aiws'))} --workspace \"$AIWS_WORKSPACE\" \"$@\"\n"
     )
-    return legacy.read_text(encoding="utf-8") == old_launcher
+    return legacy.read_text(encoding="utf-8-sig") == old_launcher
 
 
 ROOT_ENTRY_RULES = """# AI Workspace
@@ -122,7 +122,7 @@ def client_config(workspace: Path, launcher: Path, agent: str):
     if agent == "codex":
         path = workspace / ".codex" / "config.toml"
         path_guard(path, workspace)
-        old = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {}).get("aiws") if path.exists() else None
+        old = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("mcp_servers", {}).get("aiws") if path.exists() else None
         legacy = {key: value for key, value in (old or {}).items()
                   if key not in {"tools", "required"}}
         config = codex_config(path, server, uses_working_legacy_launcher(legacy, workspace), workspace=workspace)
@@ -231,8 +231,8 @@ def install(workspace: Path, agent: str) -> None:
 
     clients = [client.strip() for client in agent.split(",") if client.strip()]
     documents = [
-        (workspace / "AGENTS.md", (source / "engine/workspace_rules.md").read_text(encoding="utf-8")),
-        (workspace / "START.md", (source / "WORKSPACE.md").read_text(encoding="utf-8")),
+        (workspace / "AGENTS.md", (source / "engine/workspace_rules.md").read_text(encoding="utf-8-sig")),
+        (workspace / "START.md", (source / "WORKSPACE.md").read_text(encoding="utf-8-sig")),
     ]
     if "claude" in clients:
         documents.append((workspace / "CLAUDE.md", "@AGENTS.md\n"))
@@ -271,7 +271,7 @@ def install(workspace: Path, agent: str) -> None:
                 if directories:
                     result["session_directories"] = [str(path) for path in directories]
                     custom = [str(path) for path in directories
-                              if "workspace_context" not in (path / "AGENTS.md").read_text(encoding="utf-8")]
+                              if "workspace_context" not in (path / "AGENTS.md").read_text(encoding="utf-8-sig")]
                     if custom:
                         result["custom_instructions"] = custom
                         result["action"] += "\n这些目录保留了自定义规则；启用 AIWS 插件，或在自定义规则中指定项目工作先调用 workspace_context"

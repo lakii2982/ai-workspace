@@ -20,11 +20,16 @@ from .handoff import commit_handoff, handoff_transaction, prepare_handoff
 from .project_card import Projection
 from .projects import Projects, page, require_text, validate_pagination
 
+WINDOWS = os.name == 'nt'
 _CATEGORIES = {'资料': 'source', '工作': 'work', '成果': 'deliverable'}
 IGNORED_DIR_NAMES = frozenset({
     'node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next',
     '.nuxt', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.turbo', '.cache', 'target',
 })
+
+
+def _ignored_dir(name: str) -> bool:
+    return (name.casefold() if WINDOWS else name) in IGNORED_DIR_NAMES
 
 
 def _hidden(name: str) -> bool:
@@ -33,7 +38,6 @@ def _hidden(name: str) -> bool:
 
 def walk_visible_files(root: Path, *, exclude_dirs=(), exclude_top=(), skip_errors=False):
     """Scan regular files without following symlinks or Windows name surrogates."""
-    exclude_dirs = IGNORED_DIR_NAMES.union(exclude_dirs)
     base = str(root)
     pending = [base]
     while pending:
@@ -59,7 +63,9 @@ def walk_visible_files(root: Path, *, exclude_dirs=(), exclude_top=(), skip_erro
                     if is_alias_stat(info):
                         continue
                     if stat.S_ISDIR(info.st_mode):
-                        if entry.name not in exclude_dirs and not (directory == base and entry.name in exclude_top):
+                        if _ignored_dir(entry.name) or entry.name in exclude_dirs:
+                            continue
+                        if not (directory == base and entry.name in exclude_top):
                             pending.append(entry.path)
                     elif stat.S_ISREG(info.st_mode):
                         yield entry.path, info
@@ -266,7 +272,7 @@ class Files:
                     # Match _refresh's scan roots. A migrated project prefix or
                     # the filename itself may legitimately be named "build".
                     category, _, relative = path[len(project_prefix):].partition('/')
-                    if category in _CATEGORIES and not IGNORED_DIR_NAMES.isdisjoint(relative.split('/')[:-1]):
+                    if category in _CATEGORIES and any(_ignored_dir(part) for part in relative.split('/')[:-1]):
                         continue
                 baseline[path] = row['sha256']
         changes = []

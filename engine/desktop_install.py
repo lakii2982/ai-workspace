@@ -16,11 +16,11 @@ import zipfile
 from pathlib import Path
 
 from aiws.core import atomic
-from aiws.platform_runtime import is_path_alias, resolve_path
+from aiws.platform_runtime import comparison_path, is_path_alias, resolve_path
 
 WINDOWS = os.name == 'nt'
 CLIENTS = ('codex', 'claude', 'claude-desktop', 'workbuddy', 'doubao', 'dsh')
-PROJECT = tomllib.loads(Path(__file__).with_name('pyproject.toml').read_text(encoding='utf-8'))['project']
+PROJECT = tomllib.loads(Path(__file__).with_name('pyproject.toml').read_text(encoding='utf-8-sig'))['project']
 BUNDLES = {'com.openai.codex': 'codex', 'com.anthropic.claudefordesktop': 'claude-desktop',
            'com.tencent.workbuddy.mac': 'workbuddy', 'com.deepseek.dsh': 'dsh'}
 ROUTINE_AGENT = (
@@ -84,8 +84,8 @@ def _trusted_roots(workspace=None, trusted_roots=()):
 
 def _trusted_root(resolved, workspace=None, trusted_roots=()):
     """True when a resolved path stays inside a trusted root."""
-    resolved = Path(resolved)
-    return any(resolved == root or root in resolved.parents
+    resolved = comparison_path(Path(resolved))
+    return any(resolved.is_relative_to(comparison_path(root))
                for root in _trusted_roots(workspace, trusted_roots))
 
 
@@ -153,7 +153,7 @@ def save_fields(path, fields, workspace):
 
 def codex_config(path, entry, legacy=False, tool_defaults=None, workspace=None, trusted_roots=()):
     path_guard(path, workspace, trusted_roots)
-    original = path.read_text(encoding='utf-8') if path.exists() else ''
+    original = path.read_text(encoding='utf-8-sig') if path.exists() else ''
     config = tomllib.loads(original).get('mcp_servers', {})
     existing = config.get('aiws')
     extra = []
@@ -200,7 +200,7 @@ def office_skills(source):
     runtime = Path(source) / 'engine' / '.venv'
     python = shell_command([runtime / ('Scripts/python.exe' if WINDOWS else 'bin/python')])
     folder = Path(__file__).resolve().parent / 'skills'
-    return {f'aiws-{name}': (folder / name / 'SKILL.md').read_text(encoding='utf-8').replace('{{PYTHON}}', python)
+    return {f'aiws-{name}': (folder / name / 'SKILL.md').read_text(encoding='utf-8-sig').replace('{{PYTHON}}', python)
             for name in ('docx', 'xlsx')}
 
 
@@ -303,7 +303,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
             return result
         catalog = workspace / '.agents/plugins/marketplace.json'
         path_guard(catalog, workspace)
-        market = json.loads(catalog.read_text(encoding='utf-8')) if catalog.exists() else {'name': 'workspace', 'plugins': []}
+        market = json.loads(catalog.read_text(encoding='utf-8-sig')) if catalog.exists() else {'name': 'workspace', 'plugins': []}
         source = {'source': 'local', 'path': './plugins/aiws'}
         existing = next((p for p in market['plugins'] if p['name'] == 'aiws'), None)
         if existing and existing.get('source') != source:
@@ -316,7 +316,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
         if workspace == launcher.parent.parent / 'Workspace':
             root_catalog = root / '.agents/plugins/marketplace.json'
             path_guard(root_catalog, workspace, (root,))
-            root_market = (json.loads(root_catalog.read_text(encoding='utf-8')) if root_catalog.exists()
+            root_market = (json.loads(root_catalog.read_text(encoding='utf-8-sig')) if root_catalog.exists()
                            else {'name': 'workspace-root', 'plugins': []})
             root_source = {'source': 'local', 'path': './Workspace/plugins/aiws'}
             root_existing = next((p for p in root_market['plugins'] if p['name'] == 'aiws'), None)
@@ -350,7 +350,7 @@ def configure(client, workspace, launcher, *, activate=False, source=None, regis
                 # The extension remains available for import in the app.
                 pass
     elif client == 'doubao':
-        skill += (core / 'engine/workspace_rules.md').read_text(encoding='utf-8')
+        skill += (core / 'engine/workspace_rules.md').read_text(encoding='utf-8-sig')
         path = directory / 'AIWS-skill.zip'
         command = shell_command([*launcher_command(launcher), '--workspace', workspace])
         shell = 'PowerShell 执行前缀' if WINDOWS else '本机执行前缀'

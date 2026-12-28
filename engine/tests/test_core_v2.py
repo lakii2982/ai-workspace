@@ -247,11 +247,13 @@ def test_snapshots_baselines_and_index_skip_dependency_and_build_dirs(workspace,
             assert {row[0] for row in conn.execute(f'SELECT rel_path FROM {table}')} == expected, table
 
 
-def test_ignore_rules_match_only_exact_directory_names(workspace, work):
+@pytest.mark.parametrize('windows', [False, True])
+def test_ignore_rules_match_only_exact_directory_names(workspace, work, monkeypatch, windows):
+    monkeypatch.setattr(files_module, 'WINDOWS', windows)
     project, task, dirs = work
     pid, tid = project['project_id'], task['task_id']
     source = dirs['sources_dir']
-    docs = {f'{source}/文档/Build/报价.md', f'{source}/文档/NODE_MODULES/清单.txt'}
+    docs = {f'{source}/文档/Build/报价.md', f'{source}/文档/Node_Modules/清单.txt', f'{source}/文档/DIST/资料.md'}
     paths = docs | {f'{source}/{name}' for name in ('build', 'dist', 'target')}
     for path in paths:
         file = workspace.path(path)
@@ -260,18 +262,21 @@ def test_ignore_rules_match_only_exact_directory_names(workspace, work):
     files = Files(workspace)
     files.save_task_baseline(tid, pid)
     Retrieval(workspace).update_index(pid)
+    tracked = paths - docs if windows else paths
     with workspace.db().connect() as conn:
-        assert {row[0] for row in conn.execute('SELECT rel_path FROM file_snapshots')} == paths
-        assert {row[0] for row in conn.execute('SELECT rel_path FROM doc_files')} == docs
+        assert {row[0] for row in conn.execute('SELECT rel_path FROM file_snapshots')} == tracked
+        assert {row[0] for row in conn.execute('SELECT rel_path FROM doc_files')} == (docs & tracked)
     for path in paths:
         workspace.path(path).unlink()
-    assert files.diff_task_baseline(tid, pid) == [{'path': path, 'change': 'deleted'} for path in sorted(paths)]
+    assert files.diff_task_baseline(tid, pid) == [{'path': path, 'change': 'deleted'} for path in sorted(tracked)]
 
 
-def test_refresh_prunes_old_dependencies_without_reporting_deletions(workspace, work, monkeypatch):
+@pytest.mark.parametrize('dependency_name', ['node_modules', 'Node_Modules'])
+def test_refresh_prunes_old_dependencies_without_reporting_deletions(workspace, work, monkeypatch, dependency_name):
+    monkeypatch.setattr(files_module, 'WINDOWS', dependency_name == 'Node_Modules')
     project, task, dirs = work
     pid, tid = project['project_id'], task['task_id']
-    dependency = workspace.path(dirs['sources_dir']) / '代码/node_modules/pkg/a.md'
+    dependency = workspace.path(dirs['sources_dir']) / f'代码/{dependency_name}/pkg/a.md'
     dependency.parent.mkdir(parents=True)
     dependency.write_bytes(b'olddependency')
     files, retrieval = Files(workspace), Retrieval(workspace)
