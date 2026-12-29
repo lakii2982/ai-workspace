@@ -54,7 +54,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/source" "$TARGET_SHA"
           uv build "$RUNNER_TEMP/source/engine" --out-dir "$PWD/dist"
           python scripts/verify_dist.py build "$VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: verified-dist
           if-no-files-found: error
