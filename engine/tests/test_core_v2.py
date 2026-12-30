@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import re
 import subprocess
 import tarfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -541,6 +543,14 @@ def test_full_and_metadata_backup_restore(workspace, work, tmp_path):
         history = workspace.path(folder + '/.history')
         history.mkdir()
         (history / 'old.md').write_bytes(b'previous')
+    retained = ('feishu.json', 'sessions/a.json', 'history/files/original.tar.gz',
+                'migrations/v1-to-v2-report.json', 'migrations/quarantined/job.json')
+    full_only = ('migrations/v1-backup-old.tar.gz', 'migrations/archive/older.tar.gz',
+                 'next-office/cache/data', 'index/sources.sqlite', 'gate.lock')
+    for name in (*retained, *full_only):
+        path = workspace.state / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'{}')
     excluded = workspace.path('.venv')
     excluded.mkdir()
     (excluded / 'skip').write_bytes(b'skipped')
@@ -551,6 +561,11 @@ def test_full_and_metadata_backup_restore(workspace, work, tmp_path):
             names = archive.getnames()
             manifest = json.load(archive.extractfile('BACKUP_MANIFEST.json'))
         assert manifest['metadata_only'] is meta
+        for name in ('aiws.sqlite', 'config.json', *retained):
+            assert '.workspace/' + name in manifest['files']
+        for name in full_only:
+            assert ('.workspace/' + name in names) is not meta
+        assert ('.workspace/next-office' in names) is not meta
         assert not any(name.startswith(('.venv', '.workspace/locks', '.workspace/backups')) for name in names)
         assert dirs['memory_dir'] + '/note.md' in names
         assert '模板/template.md' in names and '记忆/global.md' in names
@@ -560,12 +575,46 @@ def test_full_and_metadata_backup_restore(workspace, work, tmp_path):
         reloaded = maintenance.restore(backup['path'], tmp_path / ('restored-meta' if meta else 'restored'))
         restored = Workspace(reloaded['workspace'])
         assert reloaded['health']['healthy']
+        for name in retained:
+            assert (restored.state / name).read_bytes() == b'{}'
+        for name in full_only:
+            assert (restored.state / name).exists() is not meta
         assert Projects(restored).get(project['project_id'])['path'] == project['path']
         assert Tasks(restored).get(task['task_id']) == task
         assert restored.path(dirs['memory_dir'] + '/note.md').read_bytes() == b'memory'
         assert restored.path('记忆/global.md').read_bytes() == b'global'
         assert restored.path(dirs['drafts_dir'] + '/work.md').is_file() is not meta
         expect('CONFLICT', maintenance.restore, backup['path'], reloaded['workspace'])
+
+
+def test_large_sqlite_restore_limits(workspace, work, tmp_path):
+    maintenance = Maintenance(workspace)
+    backup = maintenance.backup(metadata_only=True)
+    destination = tmp_path / 'restored'
+    # Simulate large headers while streaming the real small snapshot and verifying its hash.
+    with tarfile.open(backup['path']) as source, patch('tarfile.open') as opener:
+        members = [copy.copy(member) for member in source.getmembers()]
+        db = next(member for member in members if member.name == '.workspace/aiws.sqlite')
+        archive = opener.return_value.__enter__.return_value
+        archive.__iter__.return_value = members
+        archive.extractfile.side_effect = lambda member: source.extractfile(member.name)
+
+        db.size = 4 * 1024**3 + 1
+        with pytest.raises(Error, match='per-file limit') as caught:
+            maintenance.restore(backup['path'], destination)
+        assert caught.value.code == 'INVALID_DATA'
+        assert not destination.exists()
+
+        db.size = 4 * 1024**3
+        result = maintenance.restore(backup['path'], destination)
+        assert result['health']['healthy'] and result['health']['sqlite'] == 'ok'
+        assert Tasks(Workspace(destination)).get(work[1]['task_id']) == work[1]
+
+
+def test_restore_bounds_in_memory_manifest(workspace, tmp_path, monkeypatch):
+    backup = Maintenance(workspace).backup(metadata_only=True)
+    monkeypatch.setattr(maintenance_module, 'MAX_MANIFEST_BYTES', 1)
+    expect('INVALID_DATA', Maintenance(workspace).restore, backup['path'], tmp_path / 'restored')
 
 
 def _archive(path, entries, *, manifest=None):

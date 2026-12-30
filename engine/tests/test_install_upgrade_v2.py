@@ -328,6 +328,18 @@ def test_upgrade_fast_backup_and_candidate_trial_rollback(tmp_path, monkeypatch)
         def __exit__(self, *args):
             self.close()
 
+    calls = []
+    real_cli = upgrader.cli
+
+    def tracked_cli(release, workspace, operation, *args, **kwargs):
+        if release == root and operation == 'restore':
+            raise RuntimeError('Backup exceeds the per-file limit')
+        calls.append((release, operation))
+        return real_cli(release, workspace, operation, *args, **kwargs)
+
+    monkeypatch.setattr(upgrader, 'cli', tracked_cli)
+    put_json(ws / '.workspace/next-office/cache.json', {})
+    put_json(ws / '.workspace/migrations/v1-backup-old.tar.gz', {})
     tar_bytes = _make_release_tar(sha)
     monkeypatch.setattr(upgrader, 'runtime_command', fake_runtime_cmd)
     monkeypatch.setattr(upgrader, 'run', fake_run)
@@ -338,6 +350,11 @@ def test_upgrade_fast_backup_and_candidate_trial_rollback(tmp_path, monkeypatch)
     assert result['target'] == sha
     assert result['backup']['metadata_only'] is True
     assert Path(result['backup']['path']).is_file()
+    assert calls == [(releases / sha, op) for op in ('backup', 'restore', 'init', 'doctor', 'task')]
+    with tarfile.open(result['backup']['path']) as archive:
+        assert '.workspace/aiws.sqlite' in archive.getnames()
+        assert '.workspace/next-office/cache.json' not in archive.getnames()
+        assert '.workspace/migrations/v1-backup-old.tar.gz' not in archive.getnames()
     assert upgrader.current(root, state).name == sha
 
     second = upgrader.upgrade(root, ws, state)

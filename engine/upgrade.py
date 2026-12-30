@@ -249,7 +249,7 @@ def verify(release, workspace, *, hold_migration=False):
     return init_result, health
 
 
-def restore_trial(previous, workspace, backup, trial, *, legacy):
+def restore_trial(candidate, workspace, backup, trial, *, legacy):
     if legacy:
         # The v1 CLI's public restore disables Feishu authority and rejects
         # corrupt mirrors. The candidate must see the exact backed-up input.
@@ -260,7 +260,7 @@ def restore_trial(previous, workspace, backup, trial, *, legacy):
         staged.root.mkdir()
         Maintenance(staged)._extract(backup['path'], staged)
     else:
-        cli(previous, workspace, 'restore', '--params', json.dumps(
+        cli(candidate, workspace, 'restore', '--params', json.dumps(
             dict(archive=backup['path'], destination=str(trial))))
 
 
@@ -352,7 +352,7 @@ def legacy_activation_command(release, workspace, record, operation):
     # the archived input before the final v1 backfill call can change live data.
     with tempfile.TemporaryDirectory(dir=state) as stage:
         trial = Path(stage) / 'trial'
-        restore_trial(previous, workspace, record['backup'], trial, legacy=True)
+        restore_trial(release, workspace, record['backup'], trial, legacy=True)
         verify(release, trial)
     rules_note(release, workspace)
     # This subprocess runs while the original launcher is holding session.lock.
@@ -416,22 +416,26 @@ def upgrade(root, workspace, state):
     prior = None if previous == root else previous.name
     record = dict(schema_version=2, phase='preparing', target=sha, previous=prior, channel=channel)
     put_json(journal, record)
-    try:
-        is_v2_prev = is_v2_release(previous)
-        backup = (
-            cli(previous, workspace, 'backup', '--metadata-only')
-            if is_v2_prev
-            else cli(previous, workspace, 'backup')
-        )
+
+    def create_backup(release, *args):
+        backup = cli(release, workspace, 'backup', *args)
         record.update(phase='backup_created', backup=backup)
         put_json(journal, record)
+
+    try:
+        is_v2_prev = is_v2_release(previous)
+        if not is_v2_prev:
+            create_backup(previous)
         with tempfile.TemporaryDirectory(dir=state) as stage:
             scratch = Path(stage)
             candidate = prepare(root, sha, scratch)
             if not is_v2_release(candidate):
                 raise ValueError('This launcher requires an AI WorkSpace v2 release')
+            # Keep v2 metadata selection and restore limits on the same release.
+            if is_v2_prev:
+                create_backup(candidate, '--metadata-only')
             trial = scratch / 'trial'
-            restore_trial(previous, workspace, backup, trial, legacy=not is_v2_prev)
+            restore_trial(candidate, workspace, record['backup'], trial, legacy=not is_v2_prev)
             verify(candidate, trial)
             archive = candidate / '.archive-sha256'
             if archive.is_file():
