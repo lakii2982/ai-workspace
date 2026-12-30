@@ -20,8 +20,8 @@ from .platform_runtime import is_path_alias, open_shared_read, replace_directory
 MAX_MEMBERS = 50_000
 MAX_FILE_BYTES = 4 * 1024**3
 MAX_TOTAL_BYTES = 16 * 1024**3
-# Unlike regular files, the JSON manifest is loaded into memory in one piece.
-MAX_MANIFEST_BYTES = 200 * 1024**2
+# Restore and doctor load the manifest and workspace config into memory in full.
+MAX_MANIFEST_BYTES = MAX_CONFIG_BYTES = 200 * 1024**2
 _MANIFEST = 'BACKUP_MANIFEST.json'
 _DB_SIDE_CARS = {'.workspace/aiws.sqlite-wal', '.workspace/aiws.sqlite-shm',
                  '.workspace/aiws.sqlite-journal'}
@@ -241,6 +241,8 @@ class Maintenance:
                     raise Error('OUT_OF_ROOT', 'Backup refuses filesystem aliases and special members')
                 if member.size < 0 or member.size > MAX_FILE_BYTES:
                     raise Error('INVALID_DATA', 'Backup exceeds the per-file limit')
+                if member.size > MAX_CONFIG_BYTES and member.name.casefold() == '.workspace/config.json':
+                    raise Error('INVALID_DATA', 'Backup exceeds the workspace config size limit')
                 total += member.size
                 if total > MAX_TOTAL_BYTES:
                     raise Error('INVALID_DATA', 'Backup exceeds the total size limit')

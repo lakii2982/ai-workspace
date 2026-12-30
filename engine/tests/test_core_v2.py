@@ -617,6 +617,20 @@ def test_restore_bounds_in_memory_manifest(workspace, tmp_path, monkeypatch):
     expect('INVALID_DATA', Maintenance(workspace).restore, backup['path'], tmp_path / 'restored')
 
 
+def test_restore_rejects_oversized_config_before_extraction(workspace, tmp_path):
+    config = tarfile.TarInfo('.workspace/config.json')
+    config.size = 200 * 1024**2 + 1
+    destination = tmp_path / 'restored'
+    with patch('tarfile.open') as opener:
+        archive = opener.return_value.__enter__.return_value
+        archive.__iter__.return_value = [config]
+        archive.extractfile.side_effect = AssertionError('Oversized config must not be read')
+        with pytest.raises(Error, match='config size limit') as caught:
+            Maintenance(workspace).restore(tmp_path / 'oversize.tar.gz', destination)
+    assert caught.value.code == 'INVALID_DATA'
+    assert not destination.exists()
+
+
 def _archive(path, entries, *, manifest=None):
     with tarfile.open(path, 'w:gz') as archive:
         hashes = {}
