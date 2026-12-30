@@ -2,6 +2,19 @@
 
 ## [未发布]
 
+## [1.4.0] - 2026-12-30
+
+### 共享工作区的任务登记人（#102）
+
+- 多个 Orca Bot 可共用同一工作区。为每个 Bot 的 MCP 入口指定 `--actor-file` 指向各自的 `bot.json`，也可用 `--actor-id` 和可选的 `--actor-name` 直接绑定身份。通过 `workspace_context.current_actor` 可核对当前登记人。
+- 本地建单时用 `registered_by_id` 和 `registered_by_name` 记录登记人的 ID 和名称。Bot 改名、任务交接或飞书同步不会改写原记录。旧版 v2 工作区首次本地建单时自动补列，历史任务和导入任务不补填。
+- 未绑定身份仍可建单。指定的身份文件无法读取或无效时会发出警告，登记人留空，不回退到其他身份。
+
+### 依赖与发布
+
+- 升级 PDF 解析库 `pypdf` 至 7.4.2、测试依赖 `reportlab` 至 5.2.0，并同步锁文件（#101）。
+- CI 的 `actions/setup-node` 和发布工作流的 `actions/upload-artifact` 均从 v4 升至 v7（#98、#96）。
+
 ## [1.3.0] - 2026-12-28
 
 ### 项目决策与交稿（#93）
