@@ -1,4 +1,4 @@
-"""One-time v1 migration from local metadata and the active Feishu tables."""
+"""Additive v2 schema changes and one-time v1 migration from local metadata and Feishu."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -33,6 +33,14 @@ _KINDS = {'project': 'fact', 'reference': 'fact', 'feedback': 'preference', 'use
 _STATE_EXCLUDED = {'index', 'backups', 'locks', 'migrations', 'gate.lock'}
 _TASK_LISTS = ('completed', 'next_steps', 'open_issues', 'decisions', 'acceptance')
 _UNDO_DIR = Path('.workspace/migrations/v1-to-v2-undo')
+
+
+def ensure_registration_columns(conn) -> None:
+    """Extend an existing v2 database inside the locked task creation transaction."""
+    columns = {row['name'] for row in conn.execute('PRAGMA table_info(tasks)')}
+    for name in ('registered_by_id', 'registered_by_name'):
+        if name not in columns:
+            conn.execute(f'ALTER TABLE tasks ADD COLUMN {name} TEXT NULL')
 
 
 def _raise_scan_error(error: OSError) -> None:

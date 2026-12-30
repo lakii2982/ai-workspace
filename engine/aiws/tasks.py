@@ -79,11 +79,15 @@ def _hide_retired(context, retired, publications):
 class Tasks:
     VALID_STATUSES = VALID_STATUSES
 
-    def __init__(self, w: Workspace):
+    def __init__(self, w: Workspace, *, actor: dict[str, str] | None = None):
         self.w = w
+        self.actor = actor
 
     def create(self, project_id, title, goal='', status='in_progress', acceptance=None,
                next_steps=None, metadata=None, agent='agent', session_id=None, include_dormant=False) -> dict:
+        from .migration import ensure_registration_columns
+
+        actor = self.actor or {}
         title = _title(title)
         _validate_status(status)
         require_text(goal, 'Goal')
@@ -99,6 +103,7 @@ class Tasks:
             project = Projects(self.w).get(project_id)
             try:
                 with db.connect(write=True) as conn:
+                    ensure_registration_columns(conn)
                     tid = db.next_id(conn, 'JOB', 'next_task_num')
                     dir_name = task_directory_name(tid, title)
                     directories = files.task_directories(
@@ -109,9 +114,10 @@ class Tasks:
                     conn.execute(
                         'INSERT INTO tasks(task_id, project_id, title, goal, status, directory_name, '
                         'acceptance_json, next_steps_json, metadata_json, last_agent, created_at, '
-                        'updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                        'updated_at, registered_by_id, registered_by_name) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                         (tid, project_id, title, goal, status, dir_name, acceptance, steps,
-                         metadata, agent, stamp, stamp),
+                         metadata, agent, stamp, stamp, actor.get('id'), actor.get('name')),
                     )
                     if status == 'handed_off':
                         mark_handoff(conn, tid, stamp)
@@ -278,6 +284,7 @@ class Tasks:
         from .memories import Memories
 
         result = self._resolve_context(project, task_id, session_id, query, limit)
+        result['current_actor'] = self.actor
         pid = result.get('project', {}).get('project_id')
         memory = Memories(self.w)
         card_texts = set()

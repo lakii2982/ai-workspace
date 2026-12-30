@@ -18,7 +18,7 @@ from mcp.client.streamable_http import streamable_http_client
 import pytest
 
 from aiws.core import put_json
-from aiws.mcp_server import parse_args
+from aiws.mcp_server import build_server, parse_args
 from aiws.service import Service
 
 EXPECTED_AGENT_TOOLS = {
@@ -69,7 +69,8 @@ def _run_cli(workspace: Path, *argv: str, stdin_text: str | None = None, check: 
     return json.loads(proc.stdout)
 
 
-def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
+def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path, monkeypatch):
+    monkeypatch.delenv('AIWS_ACTOR_ID', raising=False)
     workspace = tmp_path / 'ws'
     Service(workspace).call('init', {})
 
@@ -90,6 +91,7 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
                 initial = _payload(await session.call_tool('workspace_context', {}))
                 assert initial['ok'] is True
                 assert initial['result']['status'] == 'candidates'
+                assert initial['result']['current_actor'] is None
                 assert workspace.samefile(initial['result']['workspace'])
 
                 created_proj = _payload(await session.call_tool(
@@ -103,10 +105,14 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
 
                 created_task = _payload(await session.call_tool(
                     'manage_task',
-                    {'action': 'create', 'project_id': pid, 'title': '整理报价', 'session_id': 'chat-1'},
+                    {'action': 'create', 'project_id': pid, 'title': '整理报价', 'session_id': 'chat-1',
+                     'metadata': {'registered_by_id': None, 'registered_by_name': '扩展'}},
                 ))
                 assert created_task['ok'] is True
-                tid = created_task['result']['task']['task_id']
+                task = created_task['result']['task']
+                assert 'registered_by_id' not in task and 'registered_by_name' not in task
+                assert task['metadata'] == {'registered_by_id': None, 'registered_by_name': '扩展'}
+                tid = task['task_id']
                 drafts_dir = Path(created_task['result']['directories']['abs']['drafts_dir'])
                 sources_dir = Path(created_task['result']['directories']['abs']['sources_dir'])
 
@@ -126,7 +132,10 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
                     },
                 ))
                 assert updated['ok'] is True
-                assert updated['result']['task']['metadata'] == {'custom': {'step': 1}, 'name_key': 'keep', 'feishu_record_id': None}
+                assert updated['result']['task']['metadata'] == {
+                    'custom': {'step': 1}, 'name_key': 'keep', 'feishu_record_id': None,
+                    'registered_by_id': None, 'registered_by_name': '扩展',
+                }
 
                 # Add another file after checkpoint so diff_task_baseline spots it on resume.
                 (drafts_dir / '补充说明.md').write_text('补充条款\n', encoding='utf-8')
@@ -195,6 +204,7 @@ def test_mcp_default_agent_profile_zero_conflict_and_workflow(tmp_path):
 
 
 def test_mcp_legacy_output_matches_cli_context(tmp_path, monkeypatch):
+    monkeypatch.delenv('AIWS_ACTOR_ID', raising=False)
     workspace = tmp_path / 'ws'
     svc = Service(workspace)
     svc.call('init', {})
@@ -205,6 +215,8 @@ def test_mcp_legacy_output_matches_cli_context(tmp_path, monkeypatch):
     cli = _run_cli(workspace, 'call', 'workspace_context', '--params', json.dumps(args))
     assert 'name_key' in cli['result']['project'] and 'feishu_record_id' in cli['result']['task']
     assert 'drafts_dir' in cli['result']['directories']
+    assert cli['result']['current_actor'] is None
+    assert cli['result']['task']['registered_by_id'] is cli['result']['task']['registered_by_name'] is None
     assert cli['result']['memory_index'][0]['scope'] == 'project'
     from aiws.memories import Memories
     cli['result']['memory_index'] = Memories(svc.w).list_index(pid)
@@ -221,6 +233,85 @@ def test_mcp_legacy_output_matches_cli_context(tmp_path, monkeypatch):
                 assert response.structuredContent == json.loads(response.content[0].text) == cli
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=30))
+
+
+def test_actor_options_cli_and_stdio(tmp_path, monkeypatch):
+    workspace = tmp_path / 'ws'
+    svc = Service(workspace)
+    svc.call('init')
+    pid = svc.call('manage_project', {'action': 'create', 'name': '共享'})['project_id']
+    monkeypatch.setenv('AIWS_ACTOR_ID', ' human:Env ')
+    monkeypatch.setenv('AIWS_ACTOR_NAME', ' 默认 ')
+    assert _run_cli(workspace, 'call', 'workspace_context')['result']['current_actor'] == {
+        'id': 'human:Env', 'name': '默认'}
+    create = ['create', '--project', pid, '--title', '报价']
+    task = _run_cli(workspace, '--actor-id', ' bot:One ', 'job', *create)['result']['task']
+    assert (task['registered_by_id'], task['registered_by_name']) == ('bot:One', '默认')
+    task = _run_cli(workspace, '--actor-name', ' 指定 ', 'task', *create)['result']['task']
+    assert (task['registered_by_id'], task['registered_by_name']) == ('human:Env', '指定')
+
+    path = tmp_path / 'Orca Bots' / 'bot.json'
+    put_json(path, {'id': ' bot:Case ', 'name': ' 文件 '})
+    options = ['--actor-id', 'bot:Two', '--actor-name', '指定', '--actor-file', str(path)]
+    ctx = _run_cli(workspace, *options, 'call', 'workspace_context')['result']
+    assert ctx['current_actor'] == {'id': 'bot:Case', 'name': '文件'}
+
+    async def exercise():
+        params = _mcp_params(workspace)
+        params.args.extend(options)
+        async with stdio_client(params) as streams:
+            async with ClientSession(*streams) as session:
+                await session.initialize()
+                initial = _payload(await session.call_tool('workspace_context', {}))['result']
+                assert initial['current_actor'] == ctx['current_actor']
+                put_json(path, {'id': 'ABC', 'name': '新名'})
+                args = {'action': 'create', 'project_id': pid, 'title': '交期'}
+                task = _payload(await session.call_tool('manage_task', args))['result']['task']
+                assert (task['registered_by_id'], task['registered_by_name']) == ('orca:abc', '新名')
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=30))
+    monkeypatch.delenv('AIWS_ACTOR_ID')
+    assert _run_cli(workspace, '--actor-name', '仅名称', 'call', 'workspace_context')['result']['current_actor'] is None
+
+
+def test_actor_is_scoped_to_server_and_never_a_tool_argument(tmp_path, monkeypatch):
+    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
+    monkeypatch.setenv('AIWS_ACTOR_ID', 'bot:env')
+    monkeypatch.delenv('AIWS_ACTOR_NAME', raising=False)
+    svc = Service(tmp_path)
+    svc.call('init')
+    pid = svc.call('manage_project', {'action': 'create', 'name': '共享'})['project_id']
+    first = build_server()
+    second = build_server(actor_id='bot:second', actor_name='乙')
+    assert os.environ['AIWS_ACTOR_ID'] == 'bot:env' and 'AIWS_ACTOR_NAME' not in os.environ
+    monkeypatch.setenv('AIWS_ACTOR_ID', 'bot:changed')
+
+    async def call(app, tool, **args):
+        block, = await app.call_tool(tool, args)
+        return json.loads(block.text)['result']
+
+    async def exercise():
+        schemas = {t.name: t.inputSchema for t in await first.list_tools()}
+        assert schemas.keys() == EXPECTED_AGENT_TOOLS
+        assert schemas == {t.name: t.inputSchema for t in await second.list_tools()}
+        for schema in schemas.values():
+            assert not any('actor' in k or 'registered_by' in k for k in schema['properties'])
+        a, b = await asyncio.gather(*(call(app, 'manage_task', action='create', project_id=pid, title=title)
+                                      for app, title in ((first, '甲'), (second, '乙'))))
+        assert a['task']['registered_by_id'] == 'bot:env' and 'registered_by_name' not in a['task']
+        tid = b['task']['task_id']
+        opened = await call(first, 'workspace_context', task_id=tid)
+        assert opened['current_actor'] == {'id': 'bot:env'}
+        overview = await call(second, 'workspace_context', project=pid)
+        assert overview['current_actor'] == {'id': 'bot:second', 'name': '乙'}
+        updated = await call(first, 'manage_task', action='update', task_id=tid, agent='甲')
+        direct = await call(first, 'manage_task', action='get', task_id=tid)
+        listed = await call(first, 'manage_task', action='list', query=tid)
+        for row in (b['task'], opened['task'], updated['task'], direct, listed['items'][0],
+                    next(t for t in overview['tasks'] if t['task_id'] == tid)):
+            assert (row['registered_by_id'], row['registered_by_name']) == ('bot:second', '乙')
+
+    asyncio.run(exercise())
 
 
 def test_mcp_with_fs_exposes_sandbox_file_tools(tmp_path):
@@ -471,7 +562,7 @@ def test_http_bearer_auth_and_concurrent_tools(monkeypatch, legacy):
         parse_args([*args, '0.0.0.0', '--auth-token', ' '])
     started, release = threading.Event(), threading.Event()
 
-    def invoke(operation, params):
+    def invoke(operation, params, actor_options=None):
         if operation == 'sync_feishu':
             started.set()
             assert release.wait(5), 'other requests blocked behind the synchronous worker'

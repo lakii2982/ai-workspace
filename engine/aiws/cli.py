@@ -18,6 +18,9 @@ from .service import Service
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='aiws', description='Local AI WorkSpace v2 CLI')
     parser.add_argument('--workspace', default=os.environ.get('AIWS_WORKSPACE'))
+    parser.add_argument('--actor-file', help='Bot JSON file with id and optional name')
+    parser.add_argument('--actor-id', help='Task registration ID')
+    parser.add_argument('--actor-name', help='Task registration display name')
     parser.add_argument('--debug', action='store_true', help='Print traceback to stderr on failure')
     parser.add_argument('--fast', action='store_true', help='Skip snapshot rehashing in doctor')
     parser.add_argument('--metadata-only', action='store_true', help='Only archive metadata in backup')
@@ -138,7 +141,9 @@ def main(argv: list[str] | None = None) -> None:
             op, payload = _resolve_command(parsed, args)
             if not op:
                 raise Error('INVALID_ARGUMENT', 'Operation name is required')
-            result = Service(parsed.workspace).call(op, payload)
+            service = Service(parsed.workspace, actor_file=parsed.actor_file, actor_id=parsed.actor_id,
+                              actor_name=parsed.actor_name)
+            result = service.call(op, payload)
         print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False, indent=2))
     except Error as exc:
         if parsed.debug:

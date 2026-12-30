@@ -15,6 +15,7 @@ from aiws.files import Files
 from aiws.maintenance import Maintenance
 from aiws.projects import Projects
 from aiws.retrieval import Retrieval
+from aiws.service import Service
 from aiws.tasks import Tasks
 
 
@@ -84,6 +85,48 @@ def test_project_directory_conflict_leaves_counter_unchanged(workspace):
     expect('CONFLICT', projects.create, '已有')
     assert occupied.is_dir()
     assert projects.create('新项目')['project_id'] == 'PRJ-0001'
+
+
+def test_registration_snapshot_survives_rename_handoff_and_restore(workspace, tmp_path):
+    pid = Projects(workspace).create('协作')['project_id']
+    path = tmp_path / 'bot.json'
+    bot = Service(workspace.root, actor_file=path)
+    create = {'action': 'create', 'project_id': pid, 'title': '报价'}
+    put_json(path, {'id': ' AbC ', 'name': ' 初名 '})
+    first = bot.call('manage_task', create)['task']
+    tid = first['task_id']
+    put_json(path, {'id': 'AbC', 'name': '新名'})
+    second = bot.call('manage_task', create)['task']
+    assert (second['registered_by_id'], second['registered_by_name']) == ('orca:abc', '新名')
+    context = bot.call('workspace_context', {'task_id': tid})
+    assert context['current_actor'] == {'id': 'orca:abc', 'name': '新名'}
+    assert context['task'] == first
+
+    other = Service(workspace.root, actor_id='human:reviewer', actor_name='复核人')
+    updated = other.call('manage_task', {'action': 'update', 'task_id': tid, 'agent': '复核',
+                                         'handoff_note': '含税'})['task']
+    assert updated['last_agent'] == '复核' and updated['status'] == 'handed_off'
+    Files(workspace).write_file(pid, 'draft.md', b'draft', task_id=tid)
+    other.call('publish_deliverable', {'action': 'publish', 'project_id': pid, 'task_id': tid,
+                                       'source': 'draft.md', 'confirm_handoff': True})
+    maintenance = Maintenance(workspace)
+    restored = maintenance.restore(maintenance.backup()['path'], tmp_path / 'restored')
+    for row in (first, updated, Tasks(Workspace(restored['workspace'])).get(tid)):
+        assert (row['registered_by_id'], row['registered_by_name']) == ('orca:abc', '初名')
+
+
+@pytest.mark.parametrize('contents', [None, b'{', b'[]', b'{"name":"bot"}', b'{"id":" "}', b'\xff'])
+def test_invalid_actor_file_warns_and_creates_unbound(workspace, tmp_path, contents, caplog):
+    path = tmp_path / 'bot.json'
+    if contents is not None:
+        path.write_bytes(contents)
+    svc = Service(workspace.root, actor_file=path, actor_id='bot:other')
+    pid = Projects(workspace).create('协作')['project_id']
+    assert svc.call('workspace_context')['current_actor'] is None
+    caplog.clear()
+    task = svc.call('manage_task', {'action': 'create', 'project_id': pid, 'title': '照常建单'})['task']
+    assert task['registered_by_id'] is task['registered_by_name'] is None
+    assert '--actor-file' in caplog.text
 
 
 def test_task_create_merge_and_filters(workspace, work):

@@ -9,6 +9,13 @@
 - 默认 MCP 的任务列表、建单、更新、上下文会省略空文本、空扩展字段及空业务列表，调用者按空值处理。建单不重复返回项目相对路径、项目时间、任务目录名、与创建时间相同的更新时间、空文件清单及 `directories.abs` 的 `project_dir` 和 `memory_dir`，项目根目录见 `project.abs_path`，保留资料、任务、工作稿、过程材料、成果目录。
 - 依赖旧字段或结构化输出的客户端可在启动 MCP 服务时设置 `AIWS_MCP_LEGACY_OUTPUT=1` 恢复原有字段和双份输出，包括按更新时间列出最多 50 条项目记忆的旧版 `memory_index`。CLI 与 Service 默认使用 L0 简报，其余项目、任务和目录字段保持原样。
 
+### 建单身份
+
+- MCP 在 `--mcp` 之后、CLI 在 `task`、`job` 或 `call` 之前传身份参数。优先级为 `--actor-file`、`--actor-id` / `--actor-name`、进程环境变量 `AIWS_ACTOR_ID` / `AIWS_ACTOR_NAME`。ID 与名称去除两端空白，未指定的参数沿用对应环境变量。身份按服务实例绑定，同一 HTTP 服务的客户端共享该身份。工具入参不变。
+- 每次查询上下文或建单时重读指定的 JSON 文件。文件必须提供非空字符串 `id`，无冒号时转为 `orca:<小写 id>`，已有前缀时原样保留。`name` 可选，缺省时沿用参数或环境中的名称。文件不可读、格式错误或缺少有效 ID 时只记警告，按无身份处理，不回退到其他 ID。未绑定或仅有名称也可正常建单。
+- `workspace_context.current_actor` 始终返回当前身份，例如 `{"id":"orca:abc","name":"售前"}`，无名称时省略 `name`，无身份时返回 `null`。
+- 任务对象的只读字段 `registered_by_id` 和 `registered_by_name` 保存本地建单时的快照。旧 v2 库首次本地建单在事务内补齐可空列。历史任务、v1 导入和飞书拉入的任务留空。后续更新、交接、发布与飞书同步均保留原值。默认 MCP 仅省略值为 `null` 的归属字段，保留 `metadata` 内的同名键。CLI、Service 和 `AIWS_MCP_LEGACY_OUTPUT=1` 保留空值。
+
 ### MCP 启动参数
 - 默认：`aiws --mcp`（等价 `stdio` 传输，8 个核心领域工具；附加 `--with-fs` 启用 2 个沙箱文件工具）。
 - 常驻共享 HTTP 模式：`aiws --mcp --transport streamable-http --host 127.0.0.1 --port 18761 [--path /mcp] [--with-fs]`（默认无状态 `stateless_http=True`，平滑重启升级不失效客户端会话；如需有状态会话可加 `--stateful-http`）。亦支持通过环境变量 `AIWS_MCP_TRANSPORT`、`AIWS_MCP_HOST`、`AIWS_MCP_PORT`、`AIWS_MCP_PATH`、`AIWS_MCP_STATEFUL_HTTP` 配置。

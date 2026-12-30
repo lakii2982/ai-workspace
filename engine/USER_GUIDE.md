@@ -20,6 +20,16 @@
 6. **发布定稿与发送记录**：确认终稿后由 Agent 调用 `publish_deliverable(action='publish', ...)` 移交到 `成果/JOB-0001_.../`（旧版自动归档进 `历史版本/`）；发出后可用 `record_sent` 记录发送对象与时间。
 7. **项目记忆与工作模板**  项目内的 `记忆/` 存放项目约定，工作区顶层的 `记忆/` 存放通用规则。两处都支持手写 Markdown。可复用模板放在顶层 `模板/` 并在文件头标明 `kind: template`。旧版在这里保存的其他笔记仍可读取。删除会标记为归档，按需可找回。
 
+### 查看谁登记了任务
+
+`workspace_context.current_actor` 显示当前入口的身份。任务的 `registered_by_id` 和 `registered_by_name` 只记录建单时的 ID 与名称。Bot 改名后，新单使用新名，旧单保留原名。交接或更换执行者只影响后续工作记录。未绑定仍可建单，空的归属字段在默认 MCP 中省略，在 CLI 和兼容模式中显示为 `null`。
+
+```sh
+./aiws --actor-id human:lin --actor-name "小林" task create --project PRJ-0001 --title "核对交期"
+```
+
+Orca 多 Bot 的独立入口配置见[安装指南](INSTALL.md#orca-多-bot-共用工作区)。
+
 ## 2. 飞书多维表格可选同步
 
 本地工作空间永远是唯一主权威；需要团队看板同步时（依赖本机已登录的 `lark-cli`）：

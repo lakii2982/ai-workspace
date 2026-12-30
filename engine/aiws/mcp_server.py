@@ -20,7 +20,7 @@ from starlette.responses import Response
 
 from .core import Error
 from .platform_runtime import configure_utf8_stdio
-from .service import Service
+from .service import Service, actor_defaults
 
 INSTRUCTIONS = (
     'On the first project request, call workspace_context to resolve the project or task '
@@ -36,13 +36,14 @@ INSTRUCTIONS = (
 )
 
 
-def invoke(operation: str, args: dict[str, Any]) -> dict[str, Any]:
+def invoke(operation: str, args: dict[str, Any], actor_options: dict | None = None) -> dict[str, Any]:
     """Dispatch an MCP tool directly in-process to the workspace Service."""
     workspace = os.environ.get('AIWS_WORKSPACE')
     if not workspace:
         return {'ok': False, 'error': {'code': 'ENTRY_UNAVAILABLE', 'message': 'AIWS_WORKSPACE is not set'}}
     try:
-        service = Service(workspace, legacy_output=os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1')
+        service = Service(workspace, legacy_output=os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1',
+                          **(actor_options or {}))
         return {'ok': True, 'result': service.call(operation, args)}
     except Error as exc:
         return {'ok': False, 'error': {'code': exc.code, 'message': exc.message}}
@@ -64,6 +65,9 @@ def _compact_result(operation: str, result: dict) -> None:
         rows.extend(result.get(field, ()))
     for row in rows:
         row.pop('name_key', None)
+        for field in ('registered_by_id', 'registered_by_name'):
+            if row.get(field) is None:
+                row.pop(field, None)
         for field in ('feishu_record_id', 'feishu_synced_hash', 'feishu_synced_at'):
             if not row.get(field):
                 row.pop(field, None)
@@ -190,6 +194,9 @@ def build_server(
     streamable_http_path: str = '/mcp',
     stateless_http: bool = True,
     auth_token: str = '',
+    actor_file: str | None = None,
+    actor_id: str | None = None,
+    actor_name: str | None = None,
 ) -> _WorkspaceServer:
     """Create the FastMCP server exposing 8 domain tools (plus 2 FS tools when with_fs=True)."""
     app = _WorkspaceServer(
@@ -202,6 +209,8 @@ def build_server(
     )
 
     app.auth_token = auth_token
+    actor_id, actor_name = actor_defaults(actor_id, actor_name)
+    actor_options = dict(actor_file=actor_file, actor_id=actor_id, actor_name=actor_name)
     legacy = os.environ.get('AIWS_MCP_LEGACY_OUTPUT') == '1'
 
     def tool(*, annotations: ToolAnnotations):
@@ -242,6 +251,7 @@ def build_server(
             'workspace_context',
             {'project': project, 'task_id': task_id, 'session_id': session_id, 'query': query, 'limit': limit,
              'include_dormant': include_dormant},
+            actor_options,
         )
 
     @tool(annotations=ToolAnnotations(destructiveHint=False))
@@ -337,7 +347,7 @@ def build_server(
         }
         if status is not None:
             args['status'] = status
-        return invoke('manage_task', args)
+        return invoke('manage_task', args, actor_options)
 
     @tool(annotations=ToolAnnotations(destructiveHint=True))
     def manage_memory(
@@ -545,6 +555,9 @@ server = build_server(with_fs=False)
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog='aiws-mcp', add_help=True)
+    parser.add_argument('--actor-file', help='Bot JSON file with id and optional name')
+    parser.add_argument('--actor-id', help='Task registration ID')
+    parser.add_argument('--actor-name', help='Task registration display name')
     parser.add_argument(
         '--with-fs',
         action='store_true',
@@ -612,6 +625,7 @@ def main(argv: list[str] | None = None) -> None:
         streamable_http_path=parsed.path,
         stateless_http=not parsed.stateful_http,
         auth_token=parsed.auth_token,
+        actor_file=parsed.actor_file, actor_id=parsed.actor_id, actor_name=parsed.actor_name,
     )
     if parsed.idle_seconds:
         anyio.run(app.run_idle_stdio, parsed.idle_seconds)
