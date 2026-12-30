@@ -35,7 +35,7 @@ def _worker(root, project, task, action, writer):
         (w.root / writer).touch()
         _wait_for(w.root / 'start')
     if action == 'tasks':
-        tasks = Tasks(w)
+        tasks = Tasks(w, actor={'id': f'bot:{writer}', 'name': writer.upper()})
         for i in range(COUNT):
             title = f'{writer}-{i}'
             created = tasks.create(project, title)['task']
@@ -54,7 +54,7 @@ def _worker(root, project, task, action, writer):
             os._exit(CRASH)  # Ledger INSERT and intent DELETE have not committed.
 
         files._finish_publication = interrupt
-        files.publish(project, task, 'draft.md')
+        files.publish(project, task, 'draft.md', handoff_note='完成')
     elif action == 'recover':
         for _ in range(2):
             result = files.list_publications(project)
@@ -67,7 +67,7 @@ def _setup(tmp_path):
     w = Workspace(tmp_path)
     w.init()
     project = Projects(w).create('shared')['project_id']
-    task = Tasks(w).create(project, 'common')['task']['task_id']
+    task = Tasks(w, actor={'id': 'bot:creator', 'name': '原名'}).create(project, 'common')['task']['task_id']
     return w, project, task
 
 
@@ -99,11 +99,20 @@ def _check_db(conn):
 
 def test_two_process_task_creates_and_shared_updates(tmp_path):
     w, project, task = _setup(tmp_path)
+    with w.db().connect(write=True) as conn:
+        conn.execute('ALTER TABLE tasks DROP COLUMN registered_by_id')
+        conn.execute('ALTER TABLE tasks DROP COLUMN registered_by_name')
     _race(w, project, task, 'tasks')
     expected = {f'{writer}-{i}' for writer in WRITERS for i in range(COUNT)}
     with w.db().connect() as conn:
         _check_db(conn)
-        rows = conn.execute('SELECT task_id, title, goal FROM tasks').fetchall()
+        rows = conn.execute('SELECT task_id, title, goal, registered_by_id, registered_by_name FROM tasks').fetchall()
+    for row in rows:
+        if row['task_id'] == task:
+            assert row['registered_by_id'] is row['registered_by_name'] is None
+        else:
+            writer = row['title'].split('-')[0]
+            assert (row['registered_by_id'], row['registered_by_name']) == (f'bot:{writer}', writer.upper())
     assert len(rows) == len(expected) + 1
     assert {r['task_id'] for r in rows} == {f'JOB-{i:04d}' for i in range(1, len(rows) + 1)}
     assert {r['title']: r['goal'] for r in rows if r['task_id'] != task} == {
@@ -156,6 +165,9 @@ def test_exit_inside_ledger_transaction_recovers_once_in_another_process(tmp_pat
         _check_db(conn)
         assert not conn.execute('SELECT * FROM publication_intents').fetchall()
         row, = conn.execute('SELECT * FROM publications').fetchall()
+    recovered = Tasks(w).get(task)
+    assert recovered['status'] == 'handed_off'
+    assert (recovered['registered_by_id'], recovered['registered_by_name']) == ('bot:creator', '原名')
     assert row['pub_id'] == intent['pub_id']
     assert digest(w.path(row['target_path'])) == row['file_hash'] == source['sha256']
 

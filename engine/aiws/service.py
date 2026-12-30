@@ -3,9 +3,22 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
+import logging
+import os
+from pathlib import Path
 from typing import Any
 
 from .core import Error, Workspace, load_json
+from .platform_runtime import read_utf8
+
+_log = logging.getLogger(__name__)
+
+
+def actor_defaults(actor_id, actor_name):
+    """Capture process defaults for one service or server instance."""
+    return (os.getenv('AIWS_ACTOR_ID', '') if actor_id is None else actor_id,
+            os.getenv('AIWS_ACTOR_NAME', '') if actor_name is None else actor_name)
 
 
 def _require(args: dict[str, Any], *keys: str) -> None:
@@ -45,9 +58,36 @@ def _maybe_push_feishu(workspace: Workspace, entity: str, identity: str) -> str 
 class Service:
     """Stateless per-request service dispatcher for AIWS v2."""
 
-    def __init__(self, root, *, legacy_output=False):
+    def __init__(self, root, *, legacy_output=False, actor_file=None, actor_id=None, actor_name=None):
         self.legacy_output = legacy_output
         self.w = Workspace(root)
+        self.actor_file = actor_file
+        self.actor_id, self.actor_name = actor_defaults(actor_id, actor_name)
+
+    def _current_actor(self) -> dict[str, str] | None:
+        actor_id, actor_name = self.actor_id.strip(), self.actor_name.strip()
+        if self.actor_file is not None:
+            try:
+                path = Path(self.actor_file)
+                if not path.is_file():
+                    raise ValueError('not a regular file')
+                data = json.loads(read_utf8(path))
+                if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id'].strip():
+                    raise ValueError('missing or invalid id')
+                actor_id = data['id'].strip()
+                if ':' not in actor_id:
+                    actor_id = 'orca:' + actor_id.lower()
+                if isinstance(data.get('name'), str):
+                    actor_name = data['name'].strip() or actor_name
+                # JSON can contain lone surrogates that SQLite cannot store.
+                (actor_id + actor_name).encode('utf-8')
+            except (OSError, ValueError, RecursionError) as exc:
+                _log.warning('Cannot load --actor-file %s (%s), continuing unbound', self.actor_file, exc)
+                return None
+        if not actor_id:
+            _log.warning('No actor ID configured, continuing unbound')
+            return None
+        return {'id': actor_id, **({'name': actor_name} if actor_name else {})}
 
     def call(self, operation: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         if operation not in ('workspace_context', 'manage_task', 'publish_deliverable'):
@@ -103,7 +143,7 @@ class Service:
         if operation == 'workspace_context':
             from .tasks import Tasks
 
-            return Tasks(w).workspace_context(
+            return Tasks(w, actor=self._current_actor()).workspace_context(
                 legacy_output=self.legacy_output,
                 include_dormant=_opt_bool(params, 'include_dormant', False),
                 project=params.get('project'),
@@ -230,12 +270,11 @@ class Service:
             return result
         raise Error('INVALID_ARGUMENT', 'manage_project action must be create, update, get, or list')
 
-    @staticmethod
-    def _manage_task(w: Workspace, params: dict[str, Any]) -> dict[str, Any]:
+    def _manage_task(self, w: Workspace, params: dict[str, Any]) -> dict[str, Any]:
         from .tasks import Tasks
 
         action = params.get('action')
-        tasks = Tasks(w)
+        tasks = Tasks(w, actor=self._current_actor() if action == 'create' else None)
         if action == 'list':
             return tasks.list(
                 project_id=params.get('project_id'),

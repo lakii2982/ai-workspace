@@ -465,6 +465,7 @@ def test_pull_creates_missing_records_and_dirs(tmp_path):
     task = sync._get_task('JOB-0001')
     assert task['project_id'] == 'PRJ-0001'
     assert task['feishu_record_id'] == 'rec-task'
+    assert task['registered_by_id'] is task['registered_by_name'] is None
     assert (base / '工作' / task['directory_name'] / '工作稿').is_dir()
     assert (base / '工作' / task['directory_name'] / '过程材料').is_dir()
     assert (base / '成果' / task['directory_name']).is_dir()
@@ -563,7 +564,7 @@ def test_pull_applies_human_task_edits_without_drift(tmp_path):
 
 
 def test_handed_off_sync_and_remote_confirmation(tmp_path):
-    service = Service(tmp_path)
+    service = Service(tmp_path, actor_id='bot:original', actor_name='登记人')
     service.call('init')
     pid = service.call('manage_project', {'action': 'create', 'name': '交稿'})['project_id']
     task = service.call('manage_task', {'action': 'create', 'project_id': pid, 'title': '成本'})['task']
@@ -572,12 +573,21 @@ def test_handed_off_sync_and_remote_confirmation(tmp_path):
     fake = FakeLark()
     sync = make_sync(service.w, fake)
     sync.push()
-    row = fake.tables['jobs'][sync._get_task(tid)['feishu_record_id']]
+    stored = sync._get_task(tid)
+    row = fake.tables['jobs'][stored['feishu_record_id']]
     assert row['状态'] == ['已交稿']
+    legacy = {k: v for k, v in stored.items() if k not in ('registered_by_id', 'registered_by_name')}
+    fields = sync._task_fields(legacy, row['所属项目ID'][0]['id'])
+    assert sync._fields_hash(fields) == stored['feishu_synced_hash']
+    row['执行者'] = '复核人'
     row['状态'] = ['已完成']
     assert sync.pull()['updated_tasks'] == 1
     opened = service.call('workspace_context', {'task_id': tid})
     assert opened['task']['status'] == 'completed' and not opened['pending_confirm']
+    assert opened['task']['last_agent'] == '复核人'
+    assert opened['task']['registered_by_id'] == 'bot:original'
+    assert opened['task']['registered_by_name'] == '登记人'
+    assert sync.push()['pushed_tasks'] == 0
     assert '[confirmed] [JOB-0001] 含税' in opened['project_card']
 
 

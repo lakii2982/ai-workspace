@@ -284,6 +284,7 @@ class Tasks:
         from .memories import Memories
 
         result = self._resolve_context(project, task_id, session_id, query, limit)
+        result['current_actor'] = self.actor
         pid = result.get('project', {}).get('project_id')
         memory = Memories(self.w)
         card_texts = set()
