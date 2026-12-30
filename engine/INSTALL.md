@@ -22,6 +22,16 @@
 - **Claude Desktop / WorkBuddy**：无宿主机文件系统访问权限，安装器自动为 MCP 入口附加 `--with-fs`，额外提供 `workspace_write_file` 与 `workspace_file_op`。
 - 路径守卫仅允许将配置文件写入用户目录、系统临时目录、当前工作空间或默认布局的安装根目录内，拒绝将配置写入符号链接或 junction。
 
+## Orca 多 Bot 共用工作区
+
+在 Orca 中收起全局 `aiws` 入口，为每个 Bot 单独配置 stdio 服务。都使用安装根下的稳定启动器 `aiws_core/aiws` 和同一个工作区，每个 Bot 指向自己的 `bot.json`。在参数文本框里保留路径两侧的内层双引号，避免带空格的路径被拆开。例如：
+
+```sh
+"/Users/example/AI WorkSpace/aiws_core/aiws" --workspace "/Users/example/AI WorkSpace/Workspace" --mcp --actor-file "/Users/example/Orca Bots/sales/bot.json"
+```
+
+分别调用 `workspace_context`，核对 `workspace` 相同、`current_actor.id` 各自正确。不要把服务指向 `.aiws-releases/` 下的具体版本。升级单独执行 `aiws upgrade`，不带身份参数。
+
 ## OpenClaw 多 Agent 接入
 
 多个 Agent 共用同一工作区和权限时，可启动一个常驻进程，在各客户端配置 Streamable HTTP 地址 `http://127.0.0.1:18761/mcp`。升级后重启常驻进程。不同工作区或权限边界请分开运行，分配不同端口和令牌。

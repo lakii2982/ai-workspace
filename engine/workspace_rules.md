@@ -2,6 +2,7 @@
 
 1. **先定归属再干活**：每个新会话首次涉及 AIWS 项目工作或查询时，先调用 `workspace_context` 确定项目与任务，查看 L0 记忆简报；存在多个候选或归属不明时只问用户一次，不私自代选、不跨项目猜测。
 2. **明确项目后直接落地**：用户确定项目或发起新工作后，若尚无对应任务则调用 `manage_task(action='create')` 建立任务并获取工作目录，直接推进首稿。
+   `workspace_context.current_actor` 表示当前入口身份，任务的 `registered_by_id`、`registered_by_name` 是只读的建单快照。未绑定也可建单。默认 MCP 省略空归属字段，CLI 和兼容模式保留 `null`。
 3. **不抢本地工具、各司其职**：
    - 有本机文件工具的 Agent（Codex、Claude Code 等）：在 `workspace_context` 返回的任务目录（`工作/JOB-.../工作稿/` 或 `过程材料/`）下直接用自带工具读写编辑文本、代码与 Office 文件。
    - 无本机文件权限的沙箱客户端：使用 `workspace_write_file` 与 `workspace_file_op` 维护项目资料与工作稿。
