@@ -2,6 +2,14 @@
 
 ## [未发布]
 
+## [1.4.1] - 2026-12-30
+
+### 大型 SQLite 数据库的备份恢复与升级（#104）
+
+- 恢复备份时，解压后单文件上限从 200 MiB 提高到 4 GiB，总大小上限从 2 GiB 提高到 16 GiB。备份清单和 `.workspace/config.json` 各自仍限 200 MiB。
+- `backup --metadata-only` 跳过 `.workspace/migrations/` 下的嵌套归档（`*.tar.gz`），以及 `.workspace/` 下的外部缓存 `next-office/`、旧索引 `index/` 和旧锁文件 `gate.lock`。
+- v2 升级到 v2 时，由候选版本创建元数据备份并演练恢复，避免旧版的大小限制阻断大库升级。
+
 ## [1.4.0] - 2026-12-30
 
 ### 共享工作区的任务登记人（#102）
