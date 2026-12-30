@@ -18,6 +18,42 @@ from aiws.projects import Projects
 from aiws.tasks import Tasks
 
 
+@pytest.mark.parametrize('missing', [
+    ('registered_by_id', 'registered_by_name'), ('registered_by_id',), ('registered_by_name',),
+])
+def test_v2_registration_columns_only_added_on_create(tmp_path, missing):
+    w = Workspace(tmp_path)
+    w.init()
+    pid = Projects(w).create('已有项目')['project_id']
+    tasks = Tasks(w)
+    fields = {'registered_by_id', 'registered_by_name'}
+
+    def columns():
+        with w.db().connect() as conn:
+            assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
+            return {r['name'] for r in conn.execute('PRAGMA table_info(tasks)')
+                    if r['type'] == 'TEXT' and not r['notnull']} & fields
+
+    assert columns() == fields
+    tid = tasks.create(pid, '旧任务')['task']['task_id']
+    with w.db().connect(write=True) as conn:
+        for field in missing:
+            conn.execute(f'ALTER TABLE tasks DROP COLUMN {field}')
+    for row in (tasks.get(tid), tasks.list()['items'][0], tasks.workspace_context(task_id=tid)['task']):
+        assert row['registered_by_id'] is row['registered_by_name'] is None
+    assert columns() == fields.difference(missing)
+
+    bound = Tasks(w, actor={'id': 'bot:a', 'name': '甲'})
+    with pytest.raises(Error, match='Session ID'):
+        bound.create(pid, '回滚', session_id=' ')
+    assert columns() == fields.difference(missing)
+    new = bound.create(pid, '新任务')['task']
+    assert columns() == fields
+    assert (new['task_id'], new['registered_by_id'], new['registered_by_name']) == ('JOB-0002', 'bot:a', '甲')
+    old = tasks.get(tid)
+    assert old['registered_by_id'] is old['registered_by_name'] is None
+
+
 @pytest.fixture
 def v1(tmp_path):
     workspace = Workspace(tmp_path / 'v1')
@@ -137,6 +173,7 @@ def test_forced_migration_preserves_paths_notes_and_publication_history(v1):
     assert Projects(v1).get('PRJ-0005')['name'] == 'CAFÉ (PRJ-0005)'
     assert Projects(v1).get('PRJ-0000')['name'] == '未分配任务'
     task = Tasks(v1).get('JOB-0004')
+    assert task['registered_by_id'] is task['registered_by_name'] is None
     assert task['metadata'] == {'orchestration': graph, 'legacy_scope': original['scope']}
     assert task['resume_note'] == '继续报价' and task['working_on'] == '第一版'
     assert task['acceptance'] == ['实际交付'] and task['completed'] == ['已收集']
