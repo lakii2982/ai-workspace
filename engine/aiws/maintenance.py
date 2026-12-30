@@ -18,8 +18,10 @@ from .files import Files
 from .platform_runtime import is_path_alias, open_shared_read, replace_directory, replace_file
 
 MAX_MEMBERS = 50_000
-MAX_FILE_BYTES = 200 * 1024 * 1024
-MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+MAX_FILE_BYTES = 4 * 1024**3
+MAX_TOTAL_BYTES = 16 * 1024**3
+# Restore and doctor load the manifest and workspace config into memory in full.
+MAX_MANIFEST_BYTES = MAX_CONFIG_BYTES = 200 * 1024**2
 _MANIFEST = 'BACKUP_MANIFEST.json'
 _DB_SIDE_CARS = {'.workspace/aiws.sqlite-wal', '.workspace/aiws.sqlite-shm',
                  '.workspace/aiws.sqlite-journal'}
@@ -167,13 +169,18 @@ class Maintenance:
 
     def _backup_sources(self, metadata_only: bool):
         exclusions = _WORKSPACE_EXCLUDED | _DB_SIDE_CARS
+        if metadata_only:
+            exclusions.update({'.workspace/next-office', '.workspace/index', '.workspace/gate.lock'})
 
         def exclude(path: Path) -> bool:
             rel = path.relative_to(self.w.root)
-            return (rel.as_posix() in exclusions
-                    or (metadata_only and path.name == '.history')
-                    or (not metadata_only
-                        and bool({'.venv', '__pycache__', '.pytest_cache'}.intersection(rel.parts))))
+            if rel.as_posix() in exclusions:
+                return True
+            if metadata_only:
+                return (path.name == '.history'
+                        or (rel.parts[:2] == ('.workspace', 'migrations')
+                            and path.name.endswith('.tar.gz')))
+            return bool({'.venv', '__pycache__', '.pytest_cache'}.intersection(rel.parts))
 
         if not metadata_only:
             for folder in sorted(self.w.root.iterdir()):
@@ -234,6 +241,8 @@ class Maintenance:
                     raise Error('OUT_OF_ROOT', 'Backup refuses filesystem aliases and special members')
                 if member.size < 0 or member.size > MAX_FILE_BYTES:
                     raise Error('INVALID_DATA', 'Backup exceeds the per-file limit')
+                if member.size > MAX_CONFIG_BYTES and member.name.casefold() == '.workspace/config.json':
+                    raise Error('INVALID_DATA', 'Backup exceeds the workspace config size limit')
                 total += member.size
                 if total > MAX_TOTAL_BYTES:
                     raise Error('INVALID_DATA', 'Backup exceeds the total size limit')
@@ -243,6 +252,8 @@ class Maintenance:
                 if member.name == _MANIFEST:
                     if not member.isfile():
                         raise Error('INVALID_DATA', 'Backup manifest must be a file')
+                    if member.size > MAX_MANIFEST_BYTES:
+                        raise Error('INVALID_DATA', 'Backup exceeds the manifest size limit')
                     with tar.extractfile(member) as src:
                         manifest = json.load(src)
                 elif member.isdir():

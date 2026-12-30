@@ -50,9 +50,13 @@ Orca 多 Bot 的独立入口配置见[安装指南](INSTALL.md#orca-多-bot-共�
 ./aiws doctor                 # 全量检查（含刷新文件快照）
 ./aiws doctor --fast          # 快速检查结构与数据库
 ./aiws backup                 # 全量 tar.gz 备份（含业务资料）
-./aiws backup --metadata-only # 仅备份元信息与记忆（秒级）
+./aiws backup --metadata-only # 备份元数据、模板与记忆
 ./aiws restore --params '{"archive":"...","destination":"/tmp/restored"}'
 ```
+
+元数据备份包含 SQLite 快照、工作区配置、会话、发布历史、迁移报告和隔离记录。它跳过 `.workspace/` 下的 `backups/`、`locks/`、`next-office/`、旧索引 `index/`、旧锁 `gate.lock` 和 `migrations/` 内的 `*.tar.gz`。业务文件和记忆、模板的 `.history/` 版本需用全量备份保存。
+
+恢复时按解压后大小校验，单文件最多 4 GiB，合计最多 16 GiB，最多 50,000 个条目，清单和 `.workspace/config.json` 各自最多 200 MiB。大库升级前应为快照、备份包和恢复演练预留磁盘空间。
 
 ## 4. 从 v1 升级到 v2
 
